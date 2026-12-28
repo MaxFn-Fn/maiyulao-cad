@@ -644,6 +644,13 @@ fn transform_insert_conservative(
     let mut bb: Option<[f64; 4]> = None;
     for cell in &corners {
         let child_world = parent_mat.mul(&cell.mat4);
+        // `block_local` is only the XY footprint of the block body: its local Z extent (HATCH /
+        // entity elevation, tilted child OCS) is not tracked. When the insert's placement couples
+        // local Z into world XY (non-+Z INSERT extrusion or 3D parent), projecting the 2D corners
+        // with `apply_xy` would silently drop that Z contribution and may cull visible geometry.
+        if matches!(block_local, ConservativeBounds::Finite(_)) && child_world.projects_z() {
+            return ConservativeBounds::Unbounded;
+        }
         // Always include cell origin so BlockInstanceRow for an empty block is never falsely pruned.
         let (ox, oy) = child_world.apply_xyz_xy(base_pt.x, base_pt.y, base_pt.z);
         if !extend_bb(&mut bb, ox, oy) {

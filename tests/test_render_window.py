@@ -222,6 +222,13 @@ def test_nested_array_skip_reasons(tmp_path, monkeypatch):
                     (template, "attribute_definition"), (attr, "attribute_hidden")]
         if verb == "query":
             expected.append((outside, "xclip_bounds"))
+        else:
+            # Render culls nested geometry spatially at every depth: the xclipped `outside` line
+            # of the right-hand cell lies past the clipped extents and may legitimately be
+            # reported as `outside_window`. It must be the only spatially culled entity.
+            culled = [e for e in skips if e["reason"] == "outside_window"]
+            assert all(e["handle"] == outside.dxf.handle for e in culled), culled
+            skips = [e for e in skips if e["reason"] != "outside_window"]
         assert Counter((e["handle"], tuple(e["path"]), e["reason"]) for e in skips) == Counter(
             (item.dxf.handle, (f"{grid.dxf.handle}[0,{col}]", child.dxf.handle), reason)
             for col in range(2) for item, reason in expected
