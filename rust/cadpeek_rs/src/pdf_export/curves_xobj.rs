@@ -11,21 +11,32 @@ use krilla::surface::Surface;
 use kurbo::{CubicBez, ParamCurve};
 use xxhash_rust::xxh3::xxh3_128;
 
+use super::page_points::{ClosedPoints, STEPS_PER_PT};
 use super::{PdfGraphicKey, PdfViewport};
 
 pub(super) const MIN_SHAPE_XOBJECT_REUSE: usize = 4;
 
 /// Transform world-space cubic Béziers into PDF `Path` segments (`"c"` operator). Like the points
 /// of a polyline, parts outside `clip_rect` are left out and the rest has `PagePoints` rounding.
+/// A closed chain keeps its area (#894): draw the path inside `transform`, and report the shape
+/// as lossy when `keeps_area` is false.
 pub(super) fn build_cubics_path(
     vp: &PdfViewport,
     cubics: &[[[f64; 2]; 4]],
-) -> Option<Path> {
+) -> Option<CubicsPath> {
     let page: Vec<[(f64, f64); 4]> = cubics
         .iter()
         .map(|c| c.map(|p| vp.world_to_pt_f64(p[0], p[1])))
         .collect();
-    let points = vp.stroke_points(page.as_flattened());
+    let closed = page.first().zip(page.last()).is_some_and(|(first, last)| {
+        let gap = (first[0].0 - last[3].0).hypot(first[0].1 - last[3].1);
+        gap < 1. / STEPS_PER_PT
+    });
+    let ClosedPoints { points, keeps_area } = if closed {
+        vp.closed_cubics_points(&page)
+    } else {
+        ClosedPoints { points: vp.stroke_points(page.as_flattened()), keeps_area: true }
+    };
     let mut pb = PathBuilder::new();
     let mut last_end: Option<(f64, f64)> = None;
     let mut any = false;
@@ -53,7 +64,15 @@ pub(super) fn build_cubics_path(
             }
         }
     }
-    any.then(|| pb.finish()).flatten()
+    let path = any.then(|| pb.finish()).flatten()?;
+    Some(CubicsPath { path, transform: points.transform(), keeps_area })
+}
+
+/// A path of cubic curves with the frame its points are in.
+pub(super) struct CubicsPath {
+    pub path: Path,
+    pub transform: Option<Transform>,
+    pub keeps_area: bool,
 }
 
 enum Place {
