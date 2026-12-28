@@ -59,6 +59,31 @@ fn measure(ws: &Path, file: &str) -> Vec<Value> {
 }
 
 #[test]
+fn redraw_keeps_distinct_radii_endpoints_and_block_parameters() {
+    for (i, draw) in [
+        "d.circle(1,2,10); d.circle(1,2,9.9999996);",
+        "d.line(21.0000004,1,21.0000006,1);",
+        "d.block('B', b=>b.line(0,0,100000000,0)); d.insert('B',0,0,{rotation:0.0000004,scale_x:1.0000004});",
+        "d.arc(0,0,1000000,0,0.0000004);",
+    ].iter().enumerate() {
+        let dir = hermetic_tempdir();
+        let ws = dir.path();
+        let code = eval(ws, &format!(
+            "const d=new cad.Drawing({{units:'mm'}}); {draw} d.save('a.dwg'); d.close(); return cad.open('a.dwg').decompile({{include_code:true}}).code;"
+        ));
+        let js = code.as_str().expect("decompiled drawing");
+        eval(ws, &format!("{js}\nd.save('b.dwg'); return true;"));
+        let quantities = |file: &str| {
+            let r = run_json(&["measure", file, "--json"], ws, "measure");
+            (r["total_linear_length"].clone(), r["total_net_area"].clone())
+        };
+        let original = quantities("a.dwg");
+        assert!(original.0.as_f64().is_some_and(|x| x > 0.0));
+        assert_eq!(original, quantities("b.dwg"), "case {i}: {js}");
+    }
+}
+
+#[test]
 fn decompiled_ellipses_keep_their_closure_area_and_exact_span() {
     for ext in ["dwg", "dxf"] {
         for (i, case) in CASES.iter().enumerate() {
