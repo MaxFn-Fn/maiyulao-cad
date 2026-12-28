@@ -10,6 +10,7 @@
 //! its own, centred on the shape and turned along it, which a `cm` puts back on the page.
 use super::PdfViewport;
 use krilla::geom::{PathBuilder, Transform};
+use cad_kernel::KernelMat2D;
 use kurbo::{CubicBez, ParamCurveArea, Point};
 
 pub(super) const STEPS_PER_PT: f64 = 1000.0;
@@ -63,21 +64,23 @@ impl LocalFrame {
         Self { m: [cos, sin, -sin, cos, cx as f32, cy as f32] }
     }
 
-    fn coefficients(&self) -> [f64; 6] {
-        self.m.map(f64::from)
+    /// The matrix as the reader applies it, in `f64`.
+    fn matrix(&self) -> KernelMat2D {
+        let [a, b, c, d, e, f] = self.m.map(f64::from);
+        KernelMat2D { a, b: c, c: b, d, tx: e, ty: f }
     }
 
     /// The point in this frame. It inverts the matrix as written, so the reader gets the point back.
     fn local(&self, (x, y): (f64, f64)) -> (f64, f64) {
-        let [a, b, c, d, e, f] = self.coefficients();
-        let det = a * d - b * c;
-        let (dx, dy) = (x - e, y - f);
-        ((d * dx - c * dy) / det, (a * dy - b * dx) / det)
+        let m = self.matrix();
+        let det = m.det();
+        let (dx, dy) = (x - m.tx, y - m.ty);
+        ((m.d * dx - m.b * dy) / det, (m.a * dy - m.c * dx) / det)
     }
 
     fn page(&self, (x, y): (f64, f64)) -> (f64, f64) {
-        let [a, b, c, d, e, f] = self.coefficients();
-        (a * x + c * y + e, b * x + d * y + f)
+        let m = self.matrix();
+        (m.a * x + m.b * y + m.tx, m.c * x + m.d * y + m.ty)
     }
 
     pub(super) fn transform(&self) -> Transform {

@@ -239,10 +239,14 @@ pub(super) fn emit_cached_shape(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{export_pdf_impl, PdfViewport};
-    use acadrust::{entities::Spline, types::Vector3, CadDocument, DxfWriter, EntityType};
+    use super::super::{export_pdf_impl, PdfExportOutcome, PdfViewport};
+    use acadrust::{
+        entities::{Ellipse, Spline},
+        types::Vector3,
+        CadDocument, DxfWriter, EntityType,
+    };
     use cad_kernel::curves::SplinePlans;
-    use kurbo::{Affine, CubicBez, ParamCurveNearest, Point};
+    use kurbo::{Affine, CubicBez, ParamCurveArea, ParamCurveNearest, Point};
 
     const VIEW: (f64, f64, f64, f64) = (0., 0., 100., 80.);
 
@@ -250,11 +254,16 @@ mod tests {
     fn exported(spline: Spline) -> Vec<CubicBez> {
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Spline(spline)).unwrap();
+        exported_doc(&doc, Some(VIEW)).0
+    }
+
+    /// The curves in the PDF of a drawing, with y up and every `cm` applied, and the outcome.
+    fn exported_doc(doc: &CadDocument, view: Option<(f64, f64, f64, f64)>) -> (Vec<CubicBez>, PdfExportOutcome) {
         let dir = tempfile::tempdir().unwrap();
         let [dxf, pdf] = ["a.dxf", "a.pdf"].map(|name| dir.path().join(name));
-        DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
-        export_pdf_impl(
-            dxf.to_str().unwrap(), pdf.to_str().unwrap(), "Model", false, "bw", Some(VIEW), None, None, false,
+        DxfWriter::new(doc).write_to_file(&dxf).unwrap();
+        let outcome = export_pdf_impl(
+            dxf.to_str().unwrap(), pdf.to_str().unwrap(), "Model", false, "bw", view, None, None, false,
         )
         .unwrap();
         let pdf = lopdf::Document::load(&pdf).unwrap();
@@ -276,7 +285,7 @@ mod tests {
                 _ => {}
             }
         }
-        curves
+        (curves, outcome)
     }
 
     fn on_page(p: Point) -> Point {
@@ -305,6 +314,39 @@ mod tests {
         // At a knot between equal intervals, a cubic B-spline is at (a + 4b + c) / 6.
         let middle = Point::new((30. + 4. * 55. + 70.) / 6., (60. + 4. * 5. + 75.) / 6.);
         assert!(curves[1].p3.distance(on_page(middle)) < 0.001);
+    }
+
+    /// #894: `d.ellipse([0,0],100,m)` in millimetres, with the major axis along x or along y.
+    fn ellipse(minor: f64, along_y: bool) -> CadDocument {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let mut el = Ellipse::default();
+        el.major_axis = if along_y { Vector3::new(0., 100., 0.) } else { Vector3::new(100., 0., 0.) };
+        el.minor_axis_ratio = minor / 100.;
+        el.start_parameter = 0.;
+        el.end_parameter = std::f64::consts::TAU;
+        doc.add_entity(EntityType::Ellipse(el)).unwrap();
+        doc
+    }
+
+    #[test]
+    fn a_flat_ellipse_keeps_its_area_in_the_pdf() {
+        for along_y in [false, true] {
+            for minor in [10., 0.01, 0.001, 0.0002, 0.000_05, 0.000_01] {
+                let (curves, outcome) = exported_doc(&ellipse(minor, along_y), None);
+                let page = &outcome.pages[0];
+                let mm_per_pt = page.model_mm_per_paper_mm.unwrap() * 25.4 / 72.;
+                let area: f64 = curves.iter().map(ParamCurveArea::signed_area).sum();
+                let area = area.abs() * mm_per_pt * mm_per_pt;
+                let exact = std::f64::consts::PI * 100. * minor;
+                assert!((area - exact).abs() <= 2e-3 * exact, "m={minor} along_y={along_y}: {area} is not {exact}");
+                assert!(
+                    !outcome.degraded_reasons.iter().any(|r| r.starts_with("pdf_closed_shape_area_lossy")),
+                    "{:?}",
+                    outcome.degraded_reasons
+                );
+            }
+        }
     }
 
     #[test]
