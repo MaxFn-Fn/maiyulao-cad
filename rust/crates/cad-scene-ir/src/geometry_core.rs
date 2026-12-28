@@ -2814,6 +2814,19 @@ const BBOX_SIGNIFICANT_DIGITS: i32 = 4;
 /// Coarsest and finest decimal places a serialized bbox coordinate may carry.
 const BBOX_MIN_DECIMALS: i32 = 2;
 const BBOX_MAX_DECIMALS: i32 = 6;
+/// Fraction of one grid step within which a bound counts as already lying on that grid value.
+///
+/// Scene IR coordinates come out of affine chains (INSERT rotation/mirror/scale, OCS->WCS),
+/// and `cos(270 deg)` is `-1.8e-16`, not `0`: a block corner that is exactly `102.5` arrives as
+/// `102.50000000000001`. Directed rounding without this snap turns that one-ulp artefact into a
+/// whole extra grid step (`102.51`), so the published box drifts with the insert angle and
+/// `inspect` stops agreeing with the per-entity bounds (#895 CI). `1e-7` of a step is far above
+/// accumulated transform error at CAD magnitudes (|v| up to ~1e7 at 2 decimals) and far below
+/// any visible geometry (1e-9 drawing units at the default 2 decimals), so the contract stays
+/// "contains the exact box" up to floating-point noise, never up to real geometry.
+const BBOX_GRID_NOISE_STEPS: f64 = 1e-7;
+// The snap window must stay far inside half a step, or it would decide like nearest rounding.
+const _: () = assert!(BBOX_GRID_NOISE_STEPS > 0.0 && BBOX_GRID_NOISE_STEPS < 1e-3);
 
 /// Decimal places for one bbox axis, chosen from **that axis' own extent** (#889).
 ///
@@ -2840,8 +2853,10 @@ enum BBoxEdge {
 ///
 /// The decision is made on the decoded `f64` rather than on `v * 10^dec`, so a value whose
 /// nearest decimal already lies on the outer side (including `v` itself, e.g. `297.1`, whose
-/// scaled form is `29710.000000000004`) keeps that decimal, and no tolerance constant is
-/// needed: containment is checked exactly with `<=` / `>=`.
+/// scaled form is `29710.000000000004`) keeps that decimal. A value whose nearest decimal lies
+/// inside by no more than [`BBOX_GRID_NOISE_STEPS`] of a step is floating-point noise around
+/// that decimal (e.g. `102.50000000000001` from a 270 deg INSERT) and also keeps it; anything
+/// farther out is real geometry and moves to the next grid value outward.
 fn round_bbox_bound(v: f64, dec: i32, edge: BBoxEdge) -> f64 {
     let factor = 10_f64.powi(dec);
     let scaled = v * factor;
@@ -2853,7 +2868,9 @@ fn round_bbox_bound(v: f64, dec: i32, edge: BBoxEdge) -> f64 {
         BBoxEdge::Upper => c >= v,
     };
     let nearest = scaled.round() / factor;
-    if outward(nearest) {
+    // Compare in scaled units: `|scaled - round(scaled)|` is the distance in grid steps.
+    let on_grid = (scaled - scaled.round()).abs() <= BBOX_GRID_NOISE_STEPS;
+    if outward(nearest) || on_grid {
         // `+ 0.0` folds -0.0 into 0.0 so JSON never carries a signed zero.
         return nearest + 0.0;
     }
@@ -3379,6 +3396,45 @@ mod bbox_dict_contract_tests {
         assert_eq!(exact(&b), [0.0, 0.0, 841.0, 594.0, 841.0, 594.0]);
         let b = BBoxDict::from_bounds(0.1 + 0.2, 0.0, 1000.0, 10.0);
         assert_eq!(b.xmin, 0.3, "0.3 <= 0.30000000000000004 already lies outward");
+    }
+
+    #[test]
+    fn transform_noise_does_not_add_a_grid_step_895() {
+        // #895 CI: a MULTILEADER inside a block inserted at 270 deg. `cos(270 deg)` is not 0,
+        // so the block corner at x = 102.5 arrives one ulp above it and used to publish 102.51.
+        let (s, c) = 270_f64.to_radians().sin_cos();
+        let rotated = 70.0 + c * -40.0 - s * 32.5;
+        assert!((rotated - 102.5).abs() < 1e-12, "the input really is 102.5 plus noise: {rotated}");
+        let b = BBoxDict::from_bounds(70.0, 21.3, rotated, 90.0);
+        assert_eq!(exact(&b), [70.0, 21.3, 102.5, 90.0, 32.5, 68.7]);
+        // Deterministic one-ulp noise on every side, both directions.
+        let up = |v: f64| f64::from_bits(v.to_bits() + 1);
+        let down = |v: f64| f64::from_bits(v.to_bits() - 1);
+        let b = BBoxDict::from_bounds(down(70.0), down(21.3), up(102.5), up(90.0));
+        assert_eq!(exact(&b), [70.0, 21.3, 102.5, 90.0, 32.5, 68.7]);
+        let b = BBoxDict::from_bounds(up(70.0), up(21.3), down(102.5), down(90.0));
+        assert_eq!(exact(&b), [70.0, 21.3, 102.5, 90.0, 32.5, 68.7]);
+        // `0.1 + 0.2` as an upper bound is 0.3 plus noise, not 0.31.
+        let b = BBoxDict::from_bounds(0.0, 0.0, 0.1 + 0.2, 10.0);
+        assert_eq!(exact(&b), [0.0, 0.0, 0.3, 10.0, 0.3, 10.0]);
+        // Noise snapping is the same at the finest precision on a thin axis.
+        let b = BBoxDict::from_bounds(-100.0, down(-0.001), 100.0, up(0.001));
+        assert_eq!(exact(&b), [-100.0, -0.001, 100.0, 0.001, 200.0, 0.002]);
+    }
+
+    #[test]
+    fn real_geometry_past_a_grid_value_still_rounds_outward_895() {
+        // Control group: geometry that genuinely crosses a grid value by more than noise must
+        // still widen the box, or `measure --bbox` would clip it (#889 stays fixed).
+        let raw = [70.0 - 1e-6, 21.3 - 1e-6, 102.5 + 1e-6, 90.0 + 1e-6];
+        let b = BBoxDict::from_bounds(raw[0], raw[1], raw[2], raw[3]);
+        assert_contains(raw, &b);
+        assert_eq!(exact(&b)[..4], [69.99, 21.29, 102.51, 90.01]);
+        // At six decimals the snap window is 1e-13 units: 1e-9 past the grid is real.
+        let raw = [-100.0, -0.001 - 1e-9, 100.0, 0.001 + 1e-9];
+        let b = BBoxDict::from_bounds(raw[0], raw[1], raw[2], raw[3]);
+        assert_contains(raw, &b);
+        assert_eq!([b.ymin, b.ymax], [-0.001001, 0.001001]);
     }
 
     #[test]
