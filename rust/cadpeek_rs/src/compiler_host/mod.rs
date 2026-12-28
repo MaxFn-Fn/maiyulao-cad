@@ -88,6 +88,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "booleanPolygons",
     "path",
     "layoutLabels",
+    "exportXlsx",
     "dts",
     "help",
 ];
@@ -114,6 +115,7 @@ const NATIVE_METHODS: &[&str] = &[
     "booleanPolygons",
     "cubicToBulges",
     "layoutLabels",
+    "exportXlsx",
     "dts",
     "sourceLine",
 ];
@@ -595,6 +597,7 @@ impl CadCompilerHost {
             "layoutLabels" => label_layout::eval_layout_labels(args)
                 .map(HostReturn::Json)
                 .map_err(|e| e.to_string()),
+            "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "sourceLine" => Ok(HostReturn::Json(json!(self.traced_line))),
             _ => Err(format!(
@@ -616,6 +619,21 @@ impl CadCompilerHost {
             .and_then(Value::as_str);
         crate::drawing::create_with_version_typed(spec, &out_path, ver_override)
             .map(HostReturn::Json)
+    }
+
+    fn handle_export_xlsx(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let out_raw =
+            req_arg_str(args, 0, "exportXlsx(outPath, spec)").map_err(crate::CadError::from)?;
+        let out_path = PathBuf::from(self.resolve_str(out_raw).map_err(crate::CadError::from)?);
+        let spec = args.get(1).ok_or_else(|| {
+            crate::CadError::invalid_args(
+                "exportXlsx(outPath, spec) requires a workbook spec object",
+            )
+        })?;
+        crate::xlsx_export::export_xlsx_spec(&out_path, spec, |raw| {
+            self.resolve_path(raw).map_err(crate::CadError::from)
+        })
+        .map(HostReturn::Json)
     }
 
     fn handle_history_op(
