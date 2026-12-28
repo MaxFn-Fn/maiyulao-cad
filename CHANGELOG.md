@@ -4,6 +4,10 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### 修复
+
+- **`measure --xlsx` 与 `cad.exportXlsx` 合计行缓存值不再为 0 (`#876`)**: 自动合计行（`SUM` / `AVERAGE` / `COUNTA` / `MIN` / `MAX`）保留动态公式，同时按已写入明细以 Excel 引用语义（跳过文本/布尔/空白、按行序传播首个错误、`AVERAGE` 无数值为 `#DIV/0!`）计算并写入缓存结果；Summary 跨表合计改为按同一明细求值，保证 Summary、Layers/Blocks 合计与重算结果一致；无法预知结果的公式缓存为空串而非伪造的 `0`（openpyxl `data_only`、calamine 等不重算读取器不再误读为真实零，LibreOffice 会重算此类单元格）。
+
 ## [13.4.0] - 2026-12-28
 
 本版汇总 `v13.3.0` 之后的全部 47 项合入更新（含内嵌纯 Rust Web UI 演进、原生 Excel 算量与 QTO 桥接、RTree/HLOD 渲染加速、编译器/反编译器属性保真与多画图保存重构）：
