@@ -1151,18 +1151,10 @@ pub fn build_scene_summary_from_scene(
     let frames_brief = signals.frames_brief.clone();
     let detected_frame_count = frames_brief.len();
 
-    let enabler_reg = crate::plugin_host::default_enabler_registry();
     let custom_classes: Vec<String> = if let Some(d) = doc {
-        d.classes
-            .iter()
-            .filter(|c| {
-                enabler_reg.lookup(&c.dxf_name, &c.cpp_class_name).is_some()
-                    || c.dxf_name.to_ascii_uppercase().contains("PROXY")
-            })
-            .map(|c| c.dxf_name.clone())
-            .take(32)
-            .collect()
+        collect_proxy_custom_classes(d)
     } else {
+        let enabler_reg = crate::plugin_host::default_enabler_registry();
         scene
             .doc_meta
             .custom_classes
@@ -1180,36 +1172,8 @@ pub fn build_scene_summary_from_scene(
 
     // Missing underlays (PDF/DWF/DGN) resolved from scene.doc_meta.underlay_paths
     // relative to the host drawing directory.
-    let mut missing_underlays: Vec<String> = Vec::new();
-    let host_dir = signals
-        .file_path
-        .as_deref()
-        .and_then(|p| p.parent())
-        .map(Path::to_path_buf);
-    for raw in &scene.doc_meta.underlay_paths {
-        let raw = raw.trim();
-        if raw.is_empty() {
-            continue;
-        }
-        let p = Path::new(raw);
-        let exists = p.is_file()
-            || host_dir.as_ref().is_some_and(|dir| {
-                dir.join(raw).is_file()
-                    || raw
-                        .replace('\\', "/")
-                        .rsplit('/')
-                        .find(|seg| !seg.is_empty())
-                        .is_some_and(|bn| {
-                            dir.join(bn).is_file()
-                                || ["underlays", "pdf", "assets", "xrefs"]
-                                    .iter()
-                                    .any(|sub| dir.join(sub).join(bn).is_file())
-                        })
-            });
-        if !exists && !missing_underlays.iter().any(|x| x == raw) {
-            missing_underlays.push(raw.to_string());
-        }
-    }
+    let missing_underlays =
+        resolve_missing_underlays(&scene.doc_meta.underlay_paths, signals.file_path.as_deref());
 
     let r14_high_byte_suspicion = scene.doc_meta.r14_high_byte_suspicion;
     let degraded_reasons = scene.degraded_reasons();
@@ -1257,6 +1221,88 @@ pub fn build_scene_summary_from_scene(
     view
 }
 
+fn collect_proxy_custom_classes(doc: &CadDocument) -> Vec<String> {
+    let enabler_reg = crate::plugin_host::default_enabler_registry();
+    doc.classes
+        .iter()
+        .filter(|c| {
+            enabler_reg.lookup(&c.dxf_name, &c.cpp_class_name).is_some()
+                || c.dxf_name.to_ascii_uppercase().contains("PROXY")
+        })
+        .map(|c| c.dxf_name.clone())
+        .take(32)
+        .collect()
+}
+
+fn resolve_missing_underlays(underlay_paths: &[String], file_path: Option<&Path>) -> Vec<String> {
+    let mut missing = Vec::new();
+    let host_dir = file_path.and_then(|p| p.parent());
+    for raw in underlay_paths {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let p = Path::new(raw);
+        let exists = p.is_file()
+            || host_dir.is_some_and(|dir| {
+                dir.join(raw).is_file()
+                    || raw
+                        .replace('\\', "/")
+                        .rsplit('/')
+                        .find(|seg| !seg.is_empty())
+                        .is_some_and(|bn| {
+                            dir.join(bn).is_file()
+                                || ["underlays", "pdf", "assets", "xrefs"]
+                                    .iter()
+                                    .any(|sub| dir.join(sub).join(bn).is_file())
+                        })
+            });
+        if !exists && !missing.iter().any(|x| x == raw) {
+            missing.push(raw.to_string());
+        }
+    }
+    missing
+}
+
+/// Lightweight [`SceneSummaryView`] backed directly by `CadDocument` metadata without expanding
+/// blocks or running spatial/wipeout passes (`VerbKind::Render` only triggers Scenario 8).
+fn build_light_diagnostic_summary(
+    doc: &CadDocument,
+    signals: &SceneSummarySignals,
+    need_domain: bool,
+) -> SceneSummaryView {
+    let meta = crate::scene_ir::DocDiagnosticMeta::from_doc_raw(doc);
+    let missing_underlays =
+        resolve_missing_underlays(&meta.underlay_paths, signals.file_path.as_deref());
+    let custom_classes = collect_proxy_custom_classes(doc);
+    let frames_brief = signals.frames_brief.clone();
+    let detected_frame_count = frames_brief.len();
+    let mut view = SceneSummaryView {
+        sheet_bbox: signals.sheet_bbox,
+        insunits: doc.header.insertion_units,
+        calibrating_dim_stats: CalibratedDimStats {
+            overridden_dims: signals.overridden_dims,
+            median_dim_ratio: signals.median_dim_ratio,
+            calibrated_unit_hint: signals.calibrated_unit_hint.clone(),
+            ..CalibratedDimStats::default()
+        },
+        missing_shx_fonts: signals.missing_shx_fonts.clone(),
+        blocked_xrefs: signals.blocked_xrefs.clone(),
+        missing_underlays,
+        dwg_codepage: meta.code_page,
+        r14_high_byte_suspicion: meta.r14_high_byte_suspicion,
+        detected_frame_count,
+        frames_brief,
+        headerless_titleblock_cells: signals.headerless_titleblock_cells.clone(),
+        custom_classes,
+        ..SceneSummaryView::default()
+    };
+    if need_domain {
+        view.domain_scores = crate::plugin_host::default_domain_analyzer_registry().score_all(&view);
+    }
+    view
+}
+
 /// Build a [`SceneSummaryView`] from `doc` and strongly-typed [`SceneSummarySignals`],
 /// reusing any request-scoped [`NormalizedScene`] or constructing one for the active layout.
 pub fn build_scene_summary(
@@ -1278,6 +1324,12 @@ pub fn build_scene_summary(
         return build_scene_summary_from_scene(Some(doc), &scene, signals, questions, pack);
     }
 
+    // `VerbKind::Render` elicitation only evaluates Scenario 8 (`missing_assets_or_encoding`);
+    // bypass the expensive full `NormalizedScene` construction when not already cached.
+    if matches!(questions, Some(VerbKind::Render)) {
+        return build_light_diagnostic_summary(doc, signals, false);
+    }
+
     // Reuse any unrotated scene already cached in `REQUEST_SNAPSHOT.doc_scene_cache` or
     // `ACTIVE_DOC_SCENES` (and build purely in-memory with `parent_path: None` on miss so
     // callers like `diff` never trigger duplicate disk XREF child parses).
@@ -1295,33 +1347,8 @@ pub fn build_scene_summary(
         return build_scene_summary_from_scene(Some(doc), &scene, signals, questions, pack);
     }
 
-    let dwg_codepage = {
-        let cp = doc.header.code_page.trim();
-        (!cp.is_empty()).then(|| cp.to_string())
-    };
-    let frames_brief = signals.frames_brief.clone();
-    let detected_frame_count = frames_brief.len();
-    let mut view = SceneSummaryView {
-        sheet_bbox: signals.sheet_bbox,
-        insunits: doc.header.insertion_units,
-        calibrating_dim_stats: CalibratedDimStats {
-            overridden_dims: signals.overridden_dims,
-            median_dim_ratio: signals.median_dim_ratio,
-            calibrated_unit_hint: signals.calibrated_unit_hint.clone(),
-            ..CalibratedDimStats::default()
-        },
-        missing_shx_fonts: signals.missing_shx_fonts.clone(),
-        blocked_xrefs: signals.blocked_xrefs.clone(),
-        dwg_codepage,
-        detected_frame_count,
-        frames_brief,
-        headerless_titleblock_cells: signals.headerless_titleblock_cells.clone(),
-        ..SceneSummaryView::default()
-    };
-    if matches!(questions, None | Some(VerbKind::Measure | VerbKind::Audit)) {
-        view.domain_scores = crate::plugin_host::default_domain_analyzer_registry().score_all(&view);
-    }
-    view
+    let need_domain = matches!(questions, None | Some(VerbKind::Measure | VerbKind::Audit));
+    build_light_diagnostic_summary(doc, signals, need_domain)
 }
 
 #[cfg(test)]
@@ -1790,5 +1817,50 @@ mod tests {
         for neg in ["", "ALUMINUM", "ADMIN", "NOMINAL", "MINERAL WOOL", "CLIMAX", "MAXIMUM 20", "100"] {
             assert!(!dim_text_has_tolerance(neg), "unexpected false positive for {neg:?}");
         }
+    }
+
+    #[test]
+    fn render_elicitation_skips_full_scene_build_and_preserves_scenario_8() {
+        use acadrust::entities::{Text, UnderlayType};
+        use acadrust::objects::{ObjectType, UnderlayDefinition};
+        use acadrust::DxfVersion;
+
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1014;
+        doc.header.code_page = "ANSI_1252".into();
+
+        let def_h = doc.allocate_handle();
+        let mut def = UnderlayDefinition::new(UnderlayType::Pdf);
+        def.handle = def_h;
+        def.file_path = "missing_site_plan.pdf".into();
+        doc.objects.insert(def_h, ObjectType::UnderlayDefinition(def));
+
+        for (i, txt) in ["\u{00C4}\u{00D6}A", "\u{00DC}\u{00DF}B"].iter().enumerate() {
+            let mut t = Text::default();
+            t.value = (*txt).into();
+            t.height = 5.0;
+            t.insertion_point = acadrust::types::Vector3::new((i as f64) * 20.0, 0.0, 0.0);
+            doc.add_entity(EntityType::Text(t)).unwrap();
+        }
+
+        let signals = SceneSummarySignals {
+            missing_shx_fonts: vec!["hztxt.shx".into()],
+            blocked_xrefs: vec!["missing_xref.dwg".into()],
+            ..SceneSummarySignals::default()
+        };
+        let pack = RulePack::default();
+        let full = build_scene_summary(&doc, &signals, None, Some(&pack));
+        let fast_render = build_scene_summary(&doc, &signals, Some(VerbKind::Render), Some(&pack));
+
+        assert_eq!(fast_render.missing_underlays, full.missing_underlays);
+        assert_eq!(fast_render.dwg_codepage, full.dwg_codepage);
+        assert_eq!(fast_render.r14_high_byte_suspicion, full.r14_high_byte_suspicion);
+        assert_eq!(fast_render.missing_shx_fonts, full.missing_shx_fonts);
+        assert_eq!(fast_render.blocked_xrefs, full.blocked_xrefs);
+
+        let expected = diagnose_scene_ambiguities_with_pack(VerbKind::Render, &full, &pack);
+        let actual = evaluate_elicitation(VerbKind::Render, &doc, &signals, &pack);
+        assert_eq!(actual, expected);
+        assert!(actual.is_some());
     }
 }

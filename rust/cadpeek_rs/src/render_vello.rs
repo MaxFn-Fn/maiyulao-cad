@@ -260,14 +260,121 @@ fn reset_emitter_for_fallback(emitter: &mut RasterEmitter<'_, '_>, saved_bg: Opt
     }
 }
 
+const PENDING_TEXT_CHUNK: usize = 32;
+
+#[inline]
+fn aabbs_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+fn text_conservative_world_bbox(prim: &RichPrimitive, px_scale: f64) -> Option<[f64; 4]> {
+    let RichPrimitive::PositionedText(d) = prim else {
+        return None;
+    };
+    let h = d.height_world.abs().max(1e-4);
+    let est_w = crate::estimate_cad_text_width(&d.text, h, d.width_factor);
+    let halo_world = 4.0 / px_scale.max(1e-9);
+    let pad = est_w.max(h * 2.5) * 1.35 + h * 1.5 + halo_world;
+    let (ax, ay) = (d.anchor_world[0], d.anchor_world[1]);
+    if !ax.is_finite() || !ay.is_finite() || !pad.is_finite() {
+        return None;
+    }
+    Some([ax - pad, ay - pad, ax + pad, ay + pad])
+}
+
+fn occluder_conservative_world_bbox(prim: &RichPrimitive, px_scale: f64) -> Option<[f64; 4]> {
+    let [x0, y0, x1, y1] = prim.world_bbox()?;
+    let pad = 2.0 / px_scale.max(1e-9);
+    let bb = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
+    bb.iter().all(|v| v.is_finite()).then_some(bb)
+}
+
+/// Godot-style overlap-aware painter's-order batching tracker shared by precheck & execution:
+/// queued text only forces an interleaved GPU/raster flush when a later occluder
+/// (`WipeoutMask`, `FilledContours`, `RasterQuad`) actually intersects a pending text AABB.
+struct TextOccluderTracker {
+    px_scale: f64,
+    pending_boxes: Vec<[f64; 4]>,
+    chunk_aabbs: Vec<[f64; 4]>,
+    has_unbounded_pending: bool,
+    interleave_flushes: usize,
+}
+
+impl TextOccluderTracker {
+    fn new(px_scale: f64) -> Self {
+        Self {
+            px_scale: px_scale.max(1e-9),
+            pending_boxes: Vec::new(),
+            chunk_aabbs: Vec::new(),
+            has_unbounded_pending: false,
+            interleave_flushes: 0,
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_boxes.clear();
+        self.chunk_aabbs.clear();
+        self.has_unbounded_pending = false;
+    }
+
+    fn record_flush(&mut self) {
+        self.interleave_flushes += 1;
+        self.clear_pending();
+    }
+
+    fn observe_text(&mut self, prim: &RichPrimitive) {
+        let Some(bb) = text_conservative_world_bbox(prim, self.px_scale) else {
+            self.has_unbounded_pending = true;
+            return;
+        };
+        let idx = self.pending_boxes.len();
+        self.pending_boxes.push(bb);
+        if idx % PENDING_TEXT_CHUNK == 0 {
+            self.chunk_aabbs.push(bb);
+        } else if let Some(chunk) = self.chunk_aabbs.last_mut() {
+            chunk[0] = chunk[0].min(bb[0]);
+            chunk[1] = chunk[1].min(bb[1]);
+            chunk[2] = chunk[2].max(bb[2]);
+            chunk[3] = chunk[3].max(bb[3]);
+        }
+    }
+
+    fn observe_occluder_needs_flush(&mut self, prim: &RichPrimitive) -> bool {
+        if self.pending_boxes.is_empty() && !self.has_unbounded_pending {
+            return false;
+        }
+        if self.has_unbounded_pending {
+            self.record_flush();
+            return true;
+        }
+        let Some(occ_bb) = occluder_conservative_world_bbox(prim, self.px_scale) else {
+            self.record_flush();
+            return true;
+        };
+        let overlaps = self.chunk_aabbs.iter().enumerate().any(|(ci, &chunk_bb)| {
+            if !aabbs_overlap(occ_bb, chunk_bb) {
+                return false;
+            }
+            let start = ci * PENDING_TEXT_CHUNK;
+            let end = (start + PENDING_TEXT_CHUNK).min(self.pending_boxes.len());
+            self.pending_boxes[start..end]
+                .iter()
+                .any(|&tb| aabbs_overlap(occ_bb, tb))
+        });
+        if overlaps {
+            self.record_flush();
+        }
+        overlaps
+    }
+}
+
 fn precheck_scene_for_vello(emitter: &RasterEmitter<'_, '_>) -> Result<(), VelloFallbackReason> {
     let (w, h) = (emitter.canvas.pixmap.width(), emitter.canvas.pixmap.height());
     if !vello_canvas_dims_allowed(w, h) {
         return Err(VelloFallbackReason::CanvasDimensionOutOfRange);
     }
     let ir = emitter.canvas.ir;
-    let mut has_pending_text = false;
-    let mut interleave_segments = 0usize;
+    let mut tracker = TextOccluderTracker::new(emitter.canvas.proj.px_scale());
 
     for prim in &ir.primitives {
         if let Some(cid) = prim.clip_id() {
@@ -287,25 +394,21 @@ fn precheck_scene_for_vello(emitter: &RasterEmitter<'_, '_>) -> Result<(), Vello
                 {
                     return Err(VelloFallbackReason::OversizedRasterImage);
                 }
-                if has_pending_text {
-                    interleave_segments += 1;
-                    has_pending_text = false;
-                }
+                tracker.observe_occluder_needs_flush(prim);
             }
             RichPrimitive::WipeoutMask { .. } | RichPrimitive::FilledContours { .. } => {
-                if has_pending_text {
-                    interleave_segments += 1;
-                    has_pending_text = false;
-                }
+                tracker.observe_occluder_needs_flush(prim);
             }
             RichPrimitive::PositionedText(pt) => {
-                if !pt.text.is_empty() {
-                    has_pending_text = true;
+                if !pt.text.is_empty()
+                    && ir.styles.get(prim.style_id()).is_some_and(|s| s.alpha != 0)
+                {
+                    tracker.observe_text(prim);
                 }
             }
             _ => {}
         }
-        if interleave_segments > VELLO_MAX_INTERLEAVE_SEGMENTS {
+        if tracker.interleave_flushes > VELLO_MAX_INTERLEAVE_SEGMENTS {
             return Err(VelloFallbackReason::ComplexZOrderInterleave);
         }
     }
@@ -330,10 +433,17 @@ struct VelloDriver<'a> {
     has_flushed_once: bool,
     has_pending_draws: bool,
     pending_text: Vec<&'a RichPrimitive>,
+    tracker: TextOccluderTracker,
 }
 
 impl<'a> VelloDriver<'a> {
-    fn new(width: u16, height: u16, theme: ThemeMode, preserve_existing_canvas: bool) -> Self {
+    fn new(
+        width: u16,
+        height: u16,
+        theme: ThemeMode,
+        preserve_existing_canvas: bool,
+        px_scale: f64,
+    ) -> Self {
         let settings = RenderSettings {
             level: Level::try_detect().unwrap_or(Level::baseline()),
             num_threads: vello_worker_threads(),
@@ -353,6 +463,7 @@ impl<'a> VelloDriver<'a> {
             has_flushed_once: preserve_existing_canvas,
             has_pending_draws: false,
             pending_text: Vec::new(),
+            tracker: TextOccluderTracker::new(px_scale),
         }
     }
 
@@ -471,6 +582,7 @@ impl<'a> VelloDriver<'a> {
         if self.pending_text.is_empty() {
             return Ok(());
         }
+        self.tracker.clear_pending();
         self.flush_vectors_to_pixmap(emitter)?;
         for item in self.pending_text.drain(..) {
             emitter.emit_primitive(item);
@@ -962,7 +1074,7 @@ impl<'a> VelloDriver<'a> {
                 | RichPrimitive::FilledContours { .. }
                 | RichPrimitive::RasterQuad(_)
         );
-        if is_occluder && !self.pending_text.is_empty() {
+        if is_occluder && self.tracker.observe_occluder_needs_flush(prim) {
             self.flush_pending_text(emitter)?;
         }
         let clip_id = prim.clip_id();
@@ -1044,6 +1156,7 @@ impl<'a> VelloDriver<'a> {
             RichPrimitive::PositionedText(pt) => {
                 // Keep SHX strokes and TTF fallback spans in the same clipped placement.
                 if !pt.text.is_empty() && style.alpha != 0 {
+                    self.tracker.observe_text(prim);
                     self.pending_text.push(prim);
                 }
             }
@@ -1069,7 +1182,13 @@ fn render_scene_vello_inner<'a>(
         return Err(VelloFallbackReason::CanvasDimensionOutOfRange);
     };
     let primitives: &'a [RichPrimitive] = &emitter.canvas.ir.primitives;
-    let mut driver = VelloDriver::new(w16, h16, emitter.canvas.lut.theme, preserve_existing_canvas);
+    let mut driver = VelloDriver::new(
+        w16,
+        h16,
+        emitter.canvas.lut.theme,
+        preserve_existing_canvas,
+        emitter.canvas.proj.px_scale(),
+    );
     for prim in primitives {
         driver.emit_primitive(emitter, prim)?;
     }
@@ -1369,5 +1488,150 @@ mod tests {
         assert_eq!(used, "tiny-skia");
         assert_eq!(fallback.as_deref(), Some("inverted_clip_unsupported"));
         assert!(emitter.canvas.drawn >= 1);
+    }
+
+    #[test]
+    fn vello_overlap_aware_batching_unlocks_disjoint_interleaves_and_preserves_overlap() {
+        use crate::render::{PaletteLut, RenderResources, Viewport};
+        use crate::rich_ir::{PositionedTextData, ResolvedColor, RichFillRule, RichSceneIR, StyleTable};
+        use tiny_skia::Pixmap;
+
+        let doc = CadDocument::new();
+        let mut base = crate::rich_ir::build_rich_scene_ir(
+            &doc,
+            Path::new("vello_batching.dxf"),
+            "Model",
+            false,
+            None,
+        )
+        .expect("empty scene");
+        let mut styles = StyleTable::new();
+        let text_st = styles.intern_ref(
+            "0",
+            ResolvedColor::Aci(1),
+            255,
+            None,
+            "continuous",
+            StyleEntry::encode_lt_scale(1.0),
+        );
+        let fill_st = styles.intern_ref(
+            "0",
+            ResolvedColor::Aci(3),
+            255,
+            None,
+            "continuous",
+            StyleEntry::encode_lt_scale(1.0),
+        );
+        base.styles = styles;
+
+        // 1. 40 alternating DISJOINT (text, filled rect) pairs (> VELLO_MAX_INTERLEAVE_SEGMENTS=16):
+        //    must stay cleanly on native Vello with zero fallback!
+        let mut disjoint_ir: RichSceneIR = base.clone();
+        for i in 0..40 {
+            let x = 20.0 + (i as f64) * 30.0;
+            disjoint_ir.primitives.push(RichPrimitive::PositionedText(Box::new(
+                PositionedTextData {
+                    text: format!("T{i}"),
+                    anchor_world: [x, 20.0],
+                    height_world: 4.0,
+                    width_factor: 0.85,
+                    rotation_rad: 0.0,
+                    align_x: 0.0,
+                    align_y: 0.0,
+                    underlined: false,
+                    primary_font: String::new(),
+                    big_font: String::new(),
+                    etype: "TEXT",
+                    handle: None,
+                    is_label: true,
+                    label_group: None,
+                    group_full_text: None,
+                    group_anchor_world: None,
+                    style: text_st,
+                    clip_id: None,
+                },
+            )));
+            disjoint_ir.primitives.push(RichPrimitive::FilledContours {
+                contours: vec![vec![
+                    [x, 80.0],
+                    [x + 15.0, 80.0],
+                    [x + 15.0, 95.0],
+                    [x, 95.0],
+                ]],
+                fill_rule: RichFillRule::EvenOdd,
+                use_fill_palette: false,
+                alpha_override: None,
+                gradient: None,
+                style: fill_st,
+                clip_id: None,
+            });
+        }
+
+        let vp = Viewport::new((0.0, 0.0, 1250.0, 120.0), 1024, 0.0);
+        let lut = PaletteLut::new_with_ctb(ThemeMode::Light, None);
+        let shx = crate::render::cached_shx_registry(None);
+        let mut pix_ve = Pixmap::new(vp.width, vp.height).expect("pix");
+        pix_ve.fill(SkColor::WHITE);
+        let mut cache = std::collections::HashMap::new();
+        let mut emitter_ve = RasterEmitter::new(
+            RenderResources { ir: &disjoint_ir, lut: &lut, shx_registry: &shx, font: None },
+            &vp,
+            pix_ve,
+            &mut cache,
+            false,
+        );
+        let (used, fallback) = render_ir_with_backend(&mut emitter_ve, RenderBackend::Vello);
+        assert_eq!(used, "vello");
+        assert_eq!(fallback, None);
+        assert!(emitter_ve.canvas.drawn >= 40);
+
+        // 2. Overlapping WIPEOUT over queued text MUST still flush to preserve occlusion order!
+        let mut overlap_ir = base;
+        overlap_ir.primitives.push(RichPrimitive::PositionedText(Box::new(
+            PositionedTextData {
+                text: "COVERED".into(),
+                anchor_world: [20.0, 50.0],
+                height_world: 20.0,
+                width_factor: 0.85,
+                rotation_rad: 0.0,
+                align_x: 0.0,
+                align_y: 0.0,
+                underlined: false,
+                primary_font: String::new(),
+                big_font: String::new(),
+                etype: "TEXT",
+                handle: None,
+                is_label: true,
+                label_group: None,
+                group_full_text: None,
+                group_anchor_world: None,
+                style: text_st,
+                clip_id: None,
+            },
+        )));
+        overlap_ir.primitives.push(RichPrimitive::WipeoutMask {
+            polygon: vec![[0.0, 0.0], [300.0, 0.0], [300.0, 200.0], [0.0, 200.0]],
+            style: fill_st,
+            clip_id: None,
+        });
+        let vp_ov = Viewport::new((0.0, 0.0, 300.0, 200.0), 256, 0.0);
+        let mut pix_ov_ve = Pixmap::new(vp_ov.width, vp_ov.height).expect("pix");
+        pix_ov_ve.fill(SkColor::WHITE);
+        let mut cache_ov = std::collections::HashMap::new();
+        let mut em_ov = RasterEmitter::new(
+            RenderResources { ir: &overlap_ir, lut: &lut, shx_registry: &shx, font: None },
+            &vp_ov,
+            pix_ov_ve,
+            &mut cache_ov,
+            false,
+        );
+        let (ov_used, ov_fb) = render_ir_with_backend(&mut em_ov, RenderBackend::Vello);
+        assert_eq!(ov_used, "vello");
+        assert_eq!(ov_fb, None);
+        // Every pixel inside covered zone must remain pure white (not occluded by deferred text).
+        assert!(
+            em_ov.canvas.pixmap.pixels().iter().all(|p| p.red() > 240 && p.green() > 240 && p.blue() > 240),
+            "overlapping WipeoutMask must flush queued text before masking"
+        );
     }
 }

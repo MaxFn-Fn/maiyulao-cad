@@ -1065,7 +1065,16 @@ pub struct DocDiagnosticMeta {
 }
 
 impl DocDiagnosticMeta {
-    pub(super) fn from_doc(doc: &CadDocument, ents: &[&EntityType]) -> Self {
+    pub fn from_doc(doc: &CadDocument, ents: &[&EntityType]) -> Self {
+        Self::from_doc_iter(doc, ents.iter().copied())
+    }
+
+    /// Lightweight metadata scan requiring zero scene/block expansion (used by fast `render` envelope).
+    pub fn from_doc_raw(doc: &CadDocument) -> Self {
+        Self::from_doc_iter(doc, doc.entities())
+    }
+
+    fn from_doc_iter<'a>(doc: &'a CadDocument, ents: impl Iterator<Item = &'a EntityType>) -> Self {
         let code_page = {
             let cp = doc.header.code_page.trim();
             (!cp.is_empty()).then(|| cp.to_string())
@@ -1101,7 +1110,7 @@ impl DocDiagnosticMeta {
             });
         let r14_high_byte_suspicion = if is_legacy_cp {
             let mut hits = 0usize;
-            for &ent in ents.iter().take(2000) {
+            for ent in ents.take(2000) {
                 let raw_txt: Option<&str> = match ent {
                     EntityType::Text(t) => Some(t.value.as_str()),
                     EntityType::MText(m) => Some(m.value.as_str()),

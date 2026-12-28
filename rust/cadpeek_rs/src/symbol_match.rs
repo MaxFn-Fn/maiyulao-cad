@@ -1376,6 +1376,7 @@ pub fn match_symbol_file_paged_rs(
         include_nonplot: false,
         skip_acis_wireframe: false,
         shaded_3d_handles: None,
+        allow_raster_lod: false,
     };
     let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
     let matches = ranked_matches(&ir, sample_bbox, min_score, allow_scale, allow_mirror, layers)?;

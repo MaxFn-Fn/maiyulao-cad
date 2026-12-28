@@ -1706,6 +1706,7 @@ fn page_options(
         include_nonplot: false,
         skip_acis_wireframe: false,
         shaded_3d_handles: None,
+        allow_raster_lod: false,
     }
 }
 

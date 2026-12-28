@@ -3941,12 +3941,13 @@ impl<'a> PreparedFrameRenderBatch<'a> {
             SkColor::from_rgba8(255, 255, 255, 255)
         };
         pixmap.fill(bg);
-        let opts = RichBuildOptions {
+        let ir_opts = RichBuildOptions {
             px_per_unit: vp.scale,
             cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
             view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
             allow_subpixel_cull: true,
             allow_mega_guard: false,
+            allow_raster_lod: true,
             text_only: false,
             expand_complex_linetypes: true,
             generate_hatch_patterns: true,
@@ -3961,7 +3962,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
             self.doc,
             self.path,
             &self.prepared,
-            &opts,
+            &ir_opts,
             self.font.as_deref(),
         );
         ir.check_text_layout()?;
@@ -4311,7 +4312,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
     validate_bbox_override(opts.bbox_override)?;
     let path = Path::new(opts.path);
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare(
+    let prepared = PreparedLayout::prepare_cached(
         &doc,
         path,
         opts.layout,
@@ -4345,6 +4346,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
         view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
         allow_subpixel_cull: true,
+        allow_raster_lod: true,
         shx_dir: opts.shx_dir.map(String::from),
         layer_filter,
         skip_acis_wireframe: zbuf_3d_tris > 0,

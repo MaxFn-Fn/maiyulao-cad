@@ -2983,6 +2983,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         include_nonplot: false,
         skip_acis_wireframe: false,
         shaded_3d_handles: None,
+        allow_raster_lod: false,
     };
     let font = load_tile_font(font_path);
     let fallback_fonts = crate::render::load_fallback_fonts(font_path);

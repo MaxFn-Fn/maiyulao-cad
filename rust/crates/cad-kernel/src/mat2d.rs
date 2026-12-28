@@ -125,6 +125,27 @@ impl KernelMat2D {
         (self.a * vx + self.b * vy, self.c * vx + self.d * vy)
     }
 
+    /// Invert this 2D affine matrix (`None` if degenerate or non-finite).
+    #[inline]
+    pub fn try_inverse(&self) -> Option<Self> {
+        if !self.is_finite() {
+            return None;
+        }
+        let det = self.a * self.d - self.b * self.c;
+        if !det.is_finite() || det.abs() <= 1e-18 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let a = self.d * inv_det;
+        let b = -self.b * inv_det;
+        let c = -self.c * inv_det;
+        let d = self.a * inv_det;
+        let tx = -(a * self.tx + b * self.ty);
+        let ty = -(c * self.tx + d * self.ty);
+        let inv = Self { a, b, c, d, tx, ty };
+        inv.is_finite().then_some(inv)
+    }
+
     #[inline]
     pub fn is_finite(&self) -> bool {
         self.a.is_finite()

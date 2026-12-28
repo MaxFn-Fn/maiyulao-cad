@@ -604,6 +604,8 @@ pub struct RichBuildOptions {
     pub allow_subpixel_cull: bool,
     /// Enable mega-drawing simplification guard (>250,000 entities, e.g. SVG).
     pub allow_mega_guard: bool,
+    /// Enable screen-space pixel error decimation & tiny sub-block HLOD proxies for raster outputs.
+    pub allow_raster_lod: bool,
     /// Fast path for `labels-json`: skip non-text primitives completely.
     pub text_only: bool,
     /// Expand complex linetypes (`---GAS---` / shapes) into inline strokes & texts.
@@ -634,6 +636,7 @@ impl Default for RichBuildOptions {
             view_span_world: 1000.0,
             allow_subpixel_cull: false,
             allow_mega_guard: false,
+            allow_raster_lod: false,
             text_only: false,
             expand_complex_linetypes: true,
             generate_hatch_patterns: true,
