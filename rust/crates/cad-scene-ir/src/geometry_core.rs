@@ -2814,19 +2814,6 @@ const BBOX_SIGNIFICANT_DIGITS: i32 = 4;
 /// Coarsest and finest decimal places a serialized bbox coordinate may carry.
 const BBOX_MIN_DECIMALS: i32 = 2;
 const BBOX_MAX_DECIMALS: i32 = 6;
-/// Fraction of one grid step within which a bound counts as already lying on that grid value.
-///
-/// Scene IR coordinates come out of affine chains (INSERT rotation/mirror/scale, OCS->WCS),
-/// and `cos(270 deg)` is `-1.8e-16`, not `0`: a block corner that is exactly `102.5` arrives as
-/// `102.50000000000001`. Directed rounding without this snap turns that one-ulp artefact into a
-/// whole extra grid step (`102.51`), so the published box drifts with the insert angle and
-/// `inspect` stops agreeing with the per-entity bounds (#895 CI). `1e-7` of a step is far above
-/// accumulated transform error at CAD magnitudes (|v| up to ~1e7 at 2 decimals) and far below
-/// any visible geometry (1e-9 drawing units at the default 2 decimals), so the contract stays
-/// "contains the exact box" up to floating-point noise, never up to real geometry.
-const BBOX_GRID_NOISE_STEPS: f64 = 1e-7;
-// The snap window must stay far inside half a step, or it would decide like nearest rounding.
-const _: () = assert!(BBOX_GRID_NOISE_STEPS > 0.0 && BBOX_GRID_NOISE_STEPS < 1e-3);
 
 /// Decimal places for one bbox axis, chosen from **that axis' own extent** (#889).
 ///
@@ -2853,10 +2840,9 @@ enum BBoxEdge {
 ///
 /// The decision is made on the decoded `f64` rather than on `v * 10^dec`, so a value whose
 /// nearest decimal already lies on the outer side (including `v` itself, e.g. `297.1`, whose
-/// scaled form is `29710.000000000004`) keeps that decimal. A value whose nearest decimal lies
-/// inside by no more than [`BBOX_GRID_NOISE_STEPS`] of a step is floating-point noise around
-/// that decimal (e.g. `102.50000000000001` from a 270 deg INSERT) and also keeps it; anything
-/// farther out is real geometry and moves to the next grid value outward.
+/// scaled form is `29710.000000000004`) keeps that decimal. When the inward decimal and
+/// the input are adjacent floats, preserve the input itself: neither trim a boundary
+/// segment nor inflate a rotated block by a whole decimal step.
 fn round_bbox_bound(v: f64, dec: i32, edge: BBoxEdge) -> f64 {
     let factor = 10_f64.powi(dec);
     let scaled = v * factor;
@@ -2868,30 +2854,23 @@ fn round_bbox_bound(v: f64, dec: i32, edge: BBoxEdge) -> f64 {
         BBoxEdge::Upper => c >= v,
     };
     let nearest = scaled.round() / factor;
-    // Compare in scaled units: `|scaled - round(scaled)|` is the distance in grid steps.
-    let on_grid = (scaled - scaled.round()).abs() <= BBOX_GRID_NOISE_STEPS;
-    if outward(nearest) || on_grid {
+    if outward(nearest) {
         // `+ 0.0` folds -0.0 into 0.0 so JSON never carries a signed zero.
         return nearest + 0.0;
     }
-    let (directed, step) = match edge {
-        BBoxEdge::Lower => (scaled.floor(), -1.0),
-        BBoxEdge::Upper => (scaled.ceil(), 1.0),
+    if nearest.next_up() == v || nearest.next_down() == v {
+        return v + 0.0;
+    }
+    let candidate = match edge {
+        BBoxEdge::Lower => scaled.floor() / factor,
+        BBoxEdge::Upper => scaled.ceil() / factor,
     };
-    let candidate = directed / factor;
-    // Division can land one ulp inside `v`; the next grid step is then strictly outside.
-    let bound = if outward(candidate) {
-        candidate
+    // At large magnitudes the decimal grid can be finer than a single float.
+    if outward(candidate) {
+        candidate + 0.0
     } else {
-        (directed + step) / factor
-    };
-    bound + 0.0
-}
-
-/// Nearest rounding for a length that is already a difference of two grid values.
-fn round_bbox_extent(v: f64, dec: i32) -> f64 {
-    let factor = 10_f64.powi(dec);
-    (v * factor).round() / factor + 0.0
+        v + 0.0
+    }
 }
 
 impl BBoxDict {
@@ -2900,7 +2879,7 @@ impl BBoxDict {
     ///
     /// Contract (#889): each axis keeps [`BBOX_SIGNIFICANT_DIGITS`] of its own extent, the
     /// rounded box contains the exact box (outward rounding), and `width`/`height` are derived
-    /// from the final rounded bounds so `xmin + width == xmax` holds on the published values.
+    /// directly from the published endpoints without a second quantization.
     /// Feeding the published box back into `measure --bbox` therefore never clips visible
     /// geometry.
     pub fn from_bounds(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> Self {
@@ -2916,14 +2895,7 @@ impl BBoxDict {
             round_bbox_bound(ymin, dy, BBoxEdge::Lower),
             round_bbox_bound(ymax, dy, BBoxEdge::Upper),
         );
-        Self {
-            xmin: x0,
-            ymin: y0,
-            xmax: x1,
-            ymax: y1,
-            width: round_bbox_extent(x1 - x0, dx),
-            height: round_bbox_extent(y1 - y0, dy),
-        }
+        Self { xmin: x0, ymin: y0, xmax: x1, ymax: y1, width: x1 - x0, height: y1 - y0 }
     }
 }
 
@@ -3405,21 +3377,17 @@ mod bbox_dict_contract_tests {
         let (s, c) = 270_f64.to_radians().sin_cos();
         let rotated = 70.0 + c * -40.0 - s * 32.5;
         assert!((rotated - 102.5).abs() < 1e-12, "the input really is 102.5 plus noise: {rotated}");
-        let b = BBoxDict::from_bounds(70.0, 21.3, rotated, 90.0);
-        assert_eq!(exact(&b), [70.0, 21.3, 102.5, 90.0, 32.5, 68.7]);
-        // Deterministic one-ulp noise on every side, both directions.
-        let up = |v: f64| f64::from_bits(v.to_bits() + 1);
-        let down = |v: f64| f64::from_bits(v.to_bits() - 1);
-        let b = BBoxDict::from_bounds(down(70.0), down(21.3), up(102.5), up(90.0));
-        assert_eq!(exact(&b), [70.0, 21.3, 102.5, 90.0, 32.5, 68.7]);
-        let b = BBoxDict::from_bounds(up(70.0), up(21.3), down(102.5), down(90.0));
-        assert_eq!(exact(&b), [70.0, 21.3, 102.5, 90.0, 32.5, 68.7]);
-        // `0.1 + 0.2` as an upper bound is 0.3 plus noise, not 0.31.
-        let b = BBoxDict::from_bounds(0.0, 0.0, 0.1 + 0.2, 10.0);
-        assert_eq!(exact(&b), [0.0, 0.0, 0.3, 10.0, 0.3, 10.0]);
-        // Noise snapping is the same at the finest precision on a thin axis.
-        let b = BBoxDict::from_bounds(-100.0, down(-0.001), 100.0, up(0.001));
-        assert_eq!(exact(&b), [-100.0, -0.001, 100.0, 0.001, 200.0, 0.002]);
+        for raw in [
+            [70.0, 21.3, rotated, 90.0],
+            [70_f64.next_down(), 21.3_f64.next_down(), 102.5_f64.next_up(), 90_f64.next_up()],
+            [0.0, 0.0, 0.1 + 0.2, 10.0],
+            [-100.0, (-0.001_f64).next_down(), 100.0, 0.001_f64.next_up()],
+        ] {
+            let [x0, y0, x1, y1] = raw;
+            let b = BBoxDict::from_bounds(x0, y0, x1, y1);
+            assert_contains(raw, &b);
+            assert_eq!(exact(&b), [x0, y0, x1, y1, x1 - x0, y1 - y0]);
+        }
     }
 
     #[test]
@@ -3430,7 +3398,7 @@ mod bbox_dict_contract_tests {
         let b = BBoxDict::from_bounds(raw[0], raw[1], raw[2], raw[3]);
         assert_contains(raw, &b);
         assert_eq!(exact(&b)[..4], [69.99, 21.29, 102.51, 90.01]);
-        // At six decimals the snap window is 1e-13 units: 1e-9 past the grid is real.
+        // A non-adjacent value still rounds outward at six decimals.
         let raw = [-100.0, -0.001 - 1e-9, 100.0, 0.001 + 1e-9];
         let b = BBoxDict::from_bounds(raw[0], raw[1], raw[2], raw[3]);
         assert_contains(raw, &b);
@@ -3440,7 +3408,7 @@ mod bbox_dict_contract_tests {
     #[test]
     fn large_extents_keep_two_decimals_and_round_outward() {
         let b = BBoxDict::from_bounds(-95.536_02, -1.414_21, 100.0, 3.141_59);
-        assert_eq!(exact(&b), [-95.54, -1.415, 100.0, 3.142, 195.54, 4.557]);
+        assert_eq!(exact(&b), [-95.54, -1.415, 100.0, 3.142, 100.0 + 95.54, 3.142 + 1.415]);
     }
 
     #[test]

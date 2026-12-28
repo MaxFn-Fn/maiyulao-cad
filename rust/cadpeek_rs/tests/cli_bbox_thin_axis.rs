@@ -130,6 +130,23 @@ fn assert_backfill_is_lossless(tmp: &Path, tag: &str, src: &Path, exact: [f64; 4
 }
 
 #[test]
+fn adjacent_float_boundary_preserves_every_edge_889() {
+    let tmp = hermetic_tempdir();
+    for (step, perimeter) in [(0.1, 4.0), (0.001, 0.04), (1e-5, 0.0004)] {
+        let (x, y) = (13.0 * step, 7.0 * step);
+        let src = write_dxf(tmp.path(), &format!("rect-{step}.dxf"), &rectangle(0.0, 0.0, x, y));
+        let s = path_str(&src);
+        let ins = run_json(&["inspect", s, "--layout", "Model", "--json"]);
+        let bounds = ["xmin", "ymin", "xmax", "ymax"].map(|k| num(&ins["inspect"]["bbox"], k));
+        assert!(bounds[2] >= x && bounds[3] >= y, "{bounds:?} cuts ({x}, {y})");
+        let whole = measure(s, None);
+        let cropped = measure(s, Some(bounds));
+        assert_eq!(num(&whole, "total_linear_length"), perimeter);
+        assert_eq!(totals(&cropped), totals(&whole), "step {step}, bounds {bounds:?}");
+    }
+}
+
+#[test]
 fn published_bbox_backfills_measure_without_loss_889() {
     let tmp = hermetic_tempdir();
     let (a, b) = (100.0, 0.001);
