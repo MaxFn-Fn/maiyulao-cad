@@ -429,20 +429,46 @@ mod tests {
             .iter()
             .find_map(|(h, o)| matches!(o, ObjectType::TableContent(_)).then_some(*h))
             .unwrap();
+        let owner_of = |doc: &CadDocument, h: Handle| match doc.objects.get(&h) {
+            Some(ObjectType::Field(f)) => Some(f.owner),
+            _ => None,
+        };
         let handle = doc.allocate_handle();
         let field = Field {
             handle,
             owner: content,
             ..Field::default()
         };
-        doc.objects.insert(handle, ObjectType::Field(field));
+        doc.objects.insert(handle, ObjectType::Field(Box::new(field)));
+        // Control: a field the content does not own (here, one of the named
+        // object dictionary's field list) is no carrier and keeps its owner.
+        let other = doc.allocate_handle();
+        let foreign_owner = doc.header.named_objects_dict_handle;
+        let field = Field {
+            handle: other,
+            owner: foreign_owner,
+            ..Field::default()
+        };
+        doc.objects.insert(other, ObjectType::Field(Box::new(field)));
+
         let native = prepare(&doc).unwrap();
-        assert!(
-            matches!(native.doc.objects.get(&handle), Some(ObjectType::Field(f)) if f.owner == table)
-        );
+        assert_eq!(owner_of(&native.doc, handle), Some(table));
+        assert_eq!(owner_of(&native.doc, other), Some(foreign_owner));
+        // The model itself is never touched.
+        assert_eq!(owner_of(&doc, handle), Some(content));
+
         let mut read = native.doc.clone();
         native.align(&doc, &mut read).unwrap();
-        assert!(matches!(read.objects.get(&handle), Some(ObjectType::Field(f)) if f.owner == content));
+        assert_eq!(owner_of(&read, handle), Some(content));
+        assert_eq!(owner_of(&read, other), Some(foreign_owner));
+
+        // A saved drawing whose field was not passed to the table is refused.
+        let mut stale = native.doc.clone();
+        if let Some(ObjectType::Field(f)) = stale.objects.get_mut(&handle) {
+            f.owner = content;
+        }
+        let err = native.align(&doc, &mut stale).unwrap_err();
+        assert!(err.to_string().contains("not owned by it"), "{err}");
     }
 
     #[test]
