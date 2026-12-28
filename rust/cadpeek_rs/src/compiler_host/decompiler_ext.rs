@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::fmt::Write as _;
 
 use super::decompiler::{
-    fmt_num, js_str, quantize_for_fmt, sanitize_single_line_text, Appearance,
+    fmt_num, fmt_num_roundtrip, js_str, quantize_for_fmt, sanitize_single_line_text, Appearance,
 };
 use crate::drawing::{accepts_hatch_boundary, accepts_hatch_gradient};
 
@@ -304,6 +304,40 @@ fn js_opts(opts: &Value, stroke: &str) -> String {
     }
 }
 
+/// The `startParamRad`/`endParamRad` options that redraw the parameter span
+/// `[start, end]` exactly.
+///
+/// A complete turn is judged by the kernel's own rule (`positive_sweep`), the
+/// same one `entities()`, `measure` and the area code use, so the decompiler
+/// never disagrees with them about what is closed. A full ellipse starting at
+/// parameter 0 is the `cad.Drawing` default and writes no parameters at all;
+/// one that starts elsewhere keeps its start and spans exactly `start + TAU`.
+/// Every other span is written with round-trip exact numbers, so a near-full
+/// open arc stays open and a closed one never decays into an arc (#878).
+pub(super) fn ellipse_param_opts(start: f64, end: f64) -> Option<String> {
+    use std::f64::consts::TAU;
+    if !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    if cad_kernel::transform::positive_sweep(start, end) == Some(TAU) {
+        let s0 = start.rem_euclid(TAU);
+        let s0 = if s0 >= TAU { 0.0 } else { s0 };
+        if s0 == 0.0 {
+            return Some(String::new());
+        }
+        return Some(format!(
+            ", startParamRad: {}, endParamRad: {}",
+            fmt_num_roundtrip(s0)?,
+            fmt_num_roundtrip(s0 + TAU)?
+        ));
+    }
+    Some(format!(
+        ", startParamRad: {}, endParamRad: {}",
+        fmt_num_roundtrip(start)?,
+        fmt_num_roundtrip(end)?
+    ))
+}
+
 /// An ELLIPSE keeps its center and major axis in WCS, but a mirrored -Z normal
 /// runs its parameters clockwise in plan view: the point at `t` is the +Z
 /// point at `-t`. Such an ellipse is written as the +Z one over `[-end, -start]`.
@@ -328,8 +362,7 @@ fn emit_ellipse(
     if ratio <= 0.0 || ratio > 1.0 {
         return Err(invalid);
     }
-    let sp = quantize_for_fmt(start).ok_or(invalid)?;
-    let ep = quantize_for_fmt(end).ok_or(invalid)?;
+    let params = ellipse_param_opts(start, end).ok_or(invalid)?;
     let rec = json!({
         "handle": handle,
         "type": "ellipse",
@@ -341,12 +374,10 @@ fn emit_ellipse(
         "end_parameter": end,
     });
     let line = format!(
-        "{}.ellipse({center}, {major}, {}, {{ layer: {}, startParamRad: {}, endParamRad: {}{}{} }});",
+        "{}.ellipse({center}, {major}, {}, {{ layer: {}{params}{}{} }});",
         style.target,
         fmt_num(ratio),
         js_str(safe_layer),
-        fmt_num(sp),
-        fmt_num(ep),
         Appearance::new(&el.common, style.color).js(),
         style.stroke
     );

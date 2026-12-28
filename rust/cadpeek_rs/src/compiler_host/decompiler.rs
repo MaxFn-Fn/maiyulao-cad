@@ -384,6 +384,19 @@ pub(super) fn fmt_num(v: f64) -> String {
     }
 }
 
+/// Shortest decimal that parses back to the very same `f64` (Rust's `Display`
+/// for floats is round-trip exact and never uses exponent notation).
+///
+/// `fmt_num` rounds to six decimals, which is fine for lengths in drawing
+/// units but not for values whose exact bits decide topology: an ellipse that
+/// ends at `6.283185` instead of `2*PI` is an open arc with no area (#878).
+pub(super) fn fmt_num_roundtrip(v: f64) -> Option<String> {
+    if !v.is_finite() {
+        return None;
+    }
+    Some(if v == 0.0 { "0".to_owned() } else { format!("{v}") })
+}
+
 pub(super) fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
 }
