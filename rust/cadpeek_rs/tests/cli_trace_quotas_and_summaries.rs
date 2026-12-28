@@ -117,7 +117,6 @@ return d.save("many.dxf");
 /// #877: an audit asks for every entity event explicitly; the cap and the drops are stated.
 #[test]
 fn full_trace_entity_recording_keeps_every_event_for_audits() {
-    let ws = hermetic_tempdir();
     let script = r#"
 const d = new cad.Drawing({ units: "mm" });
 for (let i = 0; i < 300; i++) d.line([0, i], [100, i]);
@@ -125,6 +124,9 @@ return d.save("full.dxf");
 "#;
     let cases = [("full", 300usize, 0u64), ("300", 300, 0), ("299", 299, 1)];
     for (limit, saved, dropped) in cases {
+        // `save` refuses an existing output (#807), so each run draws into its own workspace;
+        // sharing one would fail every run after the first before its journal could be read.
+        let ws = hermetic_tempdir();
         let log = ws.path().join(format!("limit-{limit}.jsonl"));
         let out = hermetic_cmd()
             .current_dir(ws.path())
