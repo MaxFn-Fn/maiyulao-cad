@@ -2311,6 +2311,47 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
+    fn decompile_entities_carry_own_stroke() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_entities_stroke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.linetype("DASH_X", [5, -2.5]);
+d.line(0, 0, 100, 0, { lineweight: 50, linetype: "DASH_X", linetype_scale: 2 });
+d.line(0, 10, 100, 10);
+d.circle(0, 50, 20, { lineweight: 35 });
+d.text(0, 100, "A", { height: 5, linetype: "DASH_X" });
+d.polyline([[0, 150], [50, 150]], { width: 2 });
+d.polyline([[0, 200], [40, 200], [60, 230]], { widths: [[0, 4], [4, 0], [0, 0]] });
+d.ellipse([120, 50], 20, 10, { lineweight: "ByBlock" });
+d.save("stroke.dxf");
+const doc = cad.open("stroke.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec.entities;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let ents = out["result"].as_array().expect("entities").clone();
+        let of = |ty: &str, n: usize| ents.iter().filter(|e| e["type"] == ty).nth(n).cloned().unwrap_or_else(|| panic!("no {ty} #{n}: {ents:?}"));
+        let line = of("line", 0);
+        assert_eq!((&line["lineweight"], &line["linetype"], &line["linetype_scale"]), (&json!(50), &json!("DASH_X"), &json!(2.0)), "{line}");
+        let plain = of("line", 1);
+        for key in ["lineweight", "linetype", "linetype_scale"] {
+            assert!(plain.get(key).is_none(), "ByLayer and a scale of 1 add nothing: {plain}");
+        }
+        assert_eq!(of("circle", 0)["lineweight"], json!(35));
+        assert_eq!(of("text", 0)["linetype"], json!("DASH_X"));
+        let wide = of("polyline", 0);
+        assert_eq!(wide["width"], json!(2.0), "{wide}");
+        assert!(wide.get("widths").is_none(), "{wide}");
+        assert_eq!(of("polyline", 1)["widths"], json!([[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]));
+        assert_eq!(of("ellipse", 0)["lineweight"], json!("ByBlock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn linetype_scale_rejects_bad_values_and_edits_in_place() {
         let opts = CompilerEvalOpts::default();
         for bad in ["0", "-1", "\"2\""] {
