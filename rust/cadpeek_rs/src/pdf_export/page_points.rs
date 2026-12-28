@@ -9,8 +9,8 @@
 //! because that width is far below the distance to the page origin, it is written in a frame of
 //! its own, centred on the shape and turned along it, which a `cm` puts back on the page.
 use super::PdfViewport;
-use krilla::geom::{PathBuilder, Transform};
 use cad_kernel::KernelMat2D;
+use krilla::geom::{PathBuilder, Transform};
 use kurbo::{CubicBez, ParamCurveArea, Point};
 
 pub(super) const STEPS_PER_PT: f64 = 1000.0;
