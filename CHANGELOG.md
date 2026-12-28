@@ -4,6 +4,10 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### 修复
+
+- **`segmentRelations` 端头短线按裁剪前原生长度判定，分区计长可加和 (`#880`)**: 此前 `collect_seg_vecs` 用 `bbox` 裁剪后的长度判断 `short_cap`，一条 1000 长的孤立直线在 80 宽窗口内会整段落入 `short_cap_len`、`unique_len` 降为 0，按手册剔除端头后分区漏计。现在端头候选只看线段原生长度，被窗口切短的长线仍计入 `main_*`/`unique_*`，各分区 `unique_len` 之和等于整图；裁剪信息单列 `clipped_count`/`clipped_len`/`clipped_src_len`，被裁成短段的长线单列 `clip_short_*`。端头候选再按裁剪前拓扑细分为 `short_cap_bridged_*`（两端均接同层横向线，真封口）、`short_cap_dangling_*`（仅一端相接）与 `short_cap_isolated_*`（孤立短线）；`against_layer` 参照线同样按原生长度判定，裁剪后的长参照线不再被丢弃。手册改为仅把 `short_cap_bridged_len` 当端头扣除。
+
 ## [13.4.0] - 2026-12-28
 
 本版汇总 `v13.3.0` 之后的全部 47 项合入更新（含内嵌纯 Rust Web UI 演进、原生 Excel 算量与 QTO 桥接、RTree/HLOD 渲染加速、编译器/反编译器属性保真与多画图保存重构）：
