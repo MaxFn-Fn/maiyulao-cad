@@ -3555,7 +3555,9 @@ mod tests {
             }
             _ => None,
         }).collect();
-        pieces.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        // Exact boolean clips snap to i_overlay's integer grid (~1e-7 mm), so order on a 1 nm key.
+        let key = |v: f64| (v * 1e6).round();
+        pieces.sort_by(|a, b| key(a.0).total_cmp(&key(b.0)).then(key(a.1).total_cmp(&key(b.1))));
         pieces
     }
 
