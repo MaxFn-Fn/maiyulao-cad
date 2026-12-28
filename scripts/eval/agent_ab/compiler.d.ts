@@ -159,11 +159,32 @@ declare namespace cad {
     boundary_loops_omitted?: boolean;
     loop_count?: number;
   }
+  interface HatchLoopRange { index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number; start: number; count: number; }
+  interface VerticesOmitted { count: number; limit: number; reason: "vertex_limit"; loop_count?: number; fetch: string; }
+  interface HatchPerimeter { outer: number; holes: number; total: number; exact: boolean; }
   interface EntityInfo {
     handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; color: number;
     bbox: [number, number, number, number]; center?: Pt; start?: Pt; end?: Pt; radius?: number;
-    start_angle?: number; end_angle?: number; length: number; area: number; closed: boolean;
-    vertices?: Pt[]; hatch?: HatchInfo; text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
+    start_angle?: number; end_angle?: number;
+    /** Curve length. Not a perimeter for a HATCH: 0 for an unclipped fill, the outline of the visible part when a viewport cuts it. */
+    length: number;
+    area: number; closed: boolean;
+    /** HATCH only. Sum of the loops that bound the filled area for its hatch style, in the same units and XY plane as `area`.
+     * `outer` counts outer, disjoint and island loops. Each loop is added in full, so a shared edge counts twice.
+     * `exact` is false with spline edges, gaps, reversed edges, or loops that overlap or cross: `total` may differ from the visible outline.
+     * `null` with `perimeter_unavailable_reason` in a HATCH clipped by a viewport. */
+    perimeter?: HatchPerimeter | null;
+    perimeter_unavailable_reason?: "viewport_clipped";
+    /** A HATCH lists its loops one after another. Draw each loop on its own: `vertices.slice(start, start + count)`. */
+    vertices?: Pt[];
+    /** HATCH only, present exactly when `vertices` is. `count` includes a repeated closing point.
+     * `index` is the stored path number, as in `hatch.boundary_loops` of query({ include_points: true }).
+     * In a HATCH cut by a viewport it is the position in this list. */
+    loops?: HatchLoopRange[];
+    /** Stands in for `vertices` and `loops` in a row above 512 points, where repeated closing points count.
+     * A row without `vertices` and `vertices_omitted` has no points. */
+    vertices_omitted?: VerticesOmitted;
+    hatch?: HatchInfo; text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
   }
   interface DimInfo {
     handle: string; type: string; layer: string; display_text: string; numeric_text: number | null;
@@ -217,8 +238,10 @@ declare namespace cad {
     summary(opts?: { include_frames?: boolean }): DocSummary;
     hiddenLayers(): HiddenLayerSummary;
     snapshotVersion(): string;
-    /** Expanded scene order by anchor (y descending, x ascending, handle). Use expand_blocks: false for rawEntities behavior. */
-    entities(opts?: DocPageOptions & { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; include_occluded?: boolean; expand_blocks?: boolean }): EntityInfo[];
+    /** Expanded scene order by anchor (y descending, x ascending, handle). Use expand_blocks: false for rawEntities behavior.
+     * include_points: true returns every vertex of rows that would have `vertices_omitted`. It cannot be combined with
+     * expand_blocks: false. On large drawings filter by type, layer or bbox, or page with offset and limit. */
+    entities(opts?: DocPageOptions & { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; include_occluded?: boolean; expand_blocks?: boolean; include_points?: boolean }): EntityInfo[];
     lineage(opts: { id: string } | { handle: string }): (EntityLineage & { children: string[] }) | null;
     /** Top-level entities in drawing order, counting each INSERT once. */
     rawEntities(opts?: DocPageOptions & { lineage?: boolean; type?: string | string[]; layer?: string | string[]; block?: string; include_hidden?: boolean }): RawEntityInfo[];
@@ -584,7 +607,8 @@ declare namespace cad {
   function loadIR(json: object | string): ConstructionIR;
   /** Inspect a drawing file, `.dst` sheet set, or list `.dxf`/`.dwg` files in a directory (read-only). */
   function inspect(fileOrDir: string, opts?: Opts): Result;
-  /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances. */
+  /** source accepts a lineage ID or source_ref for one entity, or a hex handle to list instances.
+   * HATCH rows carry the same `perimeter` as DrawingDoc.entities(), with or without include_points. */
   function query(path: string, opts?: Opts): Result;
   /** source accepts a lineage ID or source_ref to measure one entity. */
   /** rooms:true selects candidates on one layout. Optional layer(s), bbox (centroid), unit,
