@@ -104,6 +104,7 @@ const NATIVE_METHODS: &[&str] = &[
     "compileDrawing",
     "importPdf",
     "drawingCreate",
+    "drawingUsage",
     "commitEdit",
     "historyOp",
     "note",
@@ -574,6 +575,9 @@ impl CadCompilerHost {
                     .map(HostReturn::Json)
             }
             "drawingCreate" => self.handle_drawing_create(args),
+            "drawingUsage" => {
+                Ok(HostReturn::Json(drawing_session::Usage::of(self.sessions.values()).to_json()))
+            }
             "historyOp" => self
                 .handle_history_op(args)
                 .map_err(edit_history::HistoryOpError::into_host_json),
@@ -675,14 +679,11 @@ impl CadCompilerHost {
     }
 
     fn handle_drawing_create(&mut self, args: &[Value]) -> Result<HostReturn, String> {
-        if self.sessions.len() >= drawing_session::MAX_OPEN_SESSIONS {
+        if let Some(message) = drawing_session::Usage::of(self.sessions.values()).limit_message() {
             return Err(json!({
                 "code": "HEAP_LIMIT_EXCEEDED",
                 "name": "RangeError",
-                "message": format!(
-                    "too many open DrawingSession handles (max {}); call save() or close()",
-                    drawing_session::MAX_OPEN_SESSIONS
-                )
+                "message": message,
             })
             .to_string());
         }
@@ -915,7 +916,7 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if !matches!(method, "drawingCreate" | "sourceLine") {
+        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine") {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }
@@ -944,7 +945,7 @@ impl CadVmHost for CadCompilerHost {
                     "ReferenceError: DrawingSession handle '{handle_id}' not found"
                 ))
             };
-            if method == "save" {
+            if method == "save" || (method == "beginSave" && res.is_err()) {
                 let (json_out, err_str) = match &res {
                     Ok(HostReturn::Json(v)) => (Some(v), None),
                     Ok(HostReturn::Handle { .. }) => (None, None),

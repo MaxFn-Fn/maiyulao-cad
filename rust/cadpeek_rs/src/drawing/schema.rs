@@ -33,7 +33,7 @@ pub(super) struct Drawing {
     pub(super) wipeout_frame: Option<i16>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TextStyleSpec {
     pub(super) name: String,
@@ -61,7 +61,7 @@ const fn default_layer_color() -> u8 {
     7
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LineTypeSpec {
     pub name: String,
@@ -364,7 +364,7 @@ pub(super) enum Axis {
     Y,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Style {
     pub name: String,
@@ -381,7 +381,7 @@ pub(super) struct Style {
     pub text_gap: Option<f64>,
     pub decimals: Option<i16>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Sheet {
     pub name: String,
@@ -392,7 +392,7 @@ pub(super) struct Sheet {
     pub plot_offset_mm: Option<Point>,
     pub viewports: Vec<View>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct View {
     #[serde(default)]
