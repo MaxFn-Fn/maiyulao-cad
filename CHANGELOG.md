@@ -10,6 +10,8 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - **保存与多版本说明 (`#813`)**: `eval --help`、`cad_eval` 说明、Skill 与绘图指南补充双格式保存、失败重试、输出文件不覆盖及 `PATH` 中多个版本的检查方法。
 - **与嵌套块定义 (`#795`) 的合并**: `block()` 先检查图是否已关闭或已释放，再运行 builder；名称与参数校验统一由 `__appendBlock` 完成。嵌套子块随每次 `save()` 只写一次，子块因缺少线型等被拒绝后可补定义重试；两个父块内同名子块属于无效内容，重试仍报同一错误且不写文件。
 
+- **填充不再触发缺少 SHX 字体的误报 (#811)**: `HATCH` 不使用字体，`inspect` 与 `render`（PNG/PDF/SVG）不再因图中有填充就把未使用的文字样式计入 `missing_shx_fonts` 降级；文字、`SHAPE` 与复杂线型缺字体时仍照常告警（含与填充同图），`query` 的 `missing_shx_fonts` 仍列出文档引用的全部缺失字体。
+
 ## [13.3.0] - 2026-12-28
 
 > 🎉 **1,000+ GitHub Stars 里程碑致谢**：`maiyulao-cad` 已正式突破 1,000 GitHub Stars！衷心感谢每一位贡献代码、提交 Issue 与测试样图的开发者及工程伙伴：[@yx-elite](https://github.com/yx-elite)、[@wcnzd](https://github.com/wcnzd)、[@suwubee](https://github.com/suwubee)、[@tqsJohn](https://github.com/tqsJohn)、[@shanliuling](https://github.com/shanliuling)、[@Kaleidoscope-XinFang](https://github.com/Kaleidoscope-XinFang)、[@asldja101](https://github.com/asldja101)、[@AXBIAO](https://github.com/AXBIAO)、[@dhb520cat](https://github.com/dhb520cat)、[@xieqing0918](https://github.com/xieqing0918)、[@liujiaqi222](https://github.com/liujiaqi222)、[@Levier007](https://github.com/Levier007)、[@mj8724](https://github.com/mj8724)、[@pipiguai87-alt](https://github.com/pipiguai87-alt)、[@kanalia7355](https://github.com/kanalia7355)，以及上游 [acadrust](https://github.com/hakanaktt/acadrust) / [Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio) 与 [LINUX DO](https://linux.do) / QQ 交流群社区！
