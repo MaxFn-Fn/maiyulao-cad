@@ -61,10 +61,35 @@ All examples below work directly in MCP `cad_eval` (`{"code":"..."}`) or on the 
 ```js
 const doc = cad.open("plan.dwg", { layout: "Model" });
 const summary = doc.summary();
+const vps = doc.viewports({ layout: "all" }); // Fast PaperSpace clip_model_bbox & frozen layers without full loop stitching
 const hiddenTexts = doc.texts({ include_hidden: true }).filter((t) => t.layer_hidden);
 const fakeDims = doc.dimensions().filter((d) => d.is_overridden && Math.abs(d.mismatch_delta) > 1);
 const dups = doc.duplicateSegments();
-return { summary, hiddenCount: hiddenTexts.length, fakeDims, dupCount: dups.length };
+return { summary, vps: vps.length, hiddenCount: hiddenTexts.length, fakeDims, dupCount: dups.length };
+```
+
+### AI × CAD Cross-Discipline Quantity Takeoff Workflow (全专业通用算量母版 + 4 场景规则卡)
+Let Rust handle **exact geometry & viewport isolation** while the AI detects the drawing discipline first and loads the matching rule card (`AEC/Interior`, `MEP`, `Structural/Civil/Landscape`, or `MCAD/Steel BOM`) — see [references/qto-workflow.md](./references/qto-workflow.md) (bundled inside the skill, with **1 Universal Master Prompt + 4 Pluggable Cards**) and [docs/ai-qto-playbook.md](../../docs/ai-qto-playbook.md):
+
+1. **Detect Discipline, Scope & Outliers first (先判专业再锁视口)**: Inspect `doc.summary().layouts`, layers/blocks, and `doc.viewports({ layout: "all" })` to pin each sheet's `clip_model_bbox` and `frozen_layers_in_vp` (or isolate separate mechanical views / zone boundaries). Never run `cad.measure(file, { layout: "all" })` on huge 20+ layout files. Check `scale_source`, `total_net_area_m2` (`null` means uncalibrated), and `doc.dimensions()` `is_overridden` tamper deltas before quoting physical quantities.
+2. **Point, Line & Surface Primitives (点/线/面分步防踩坑)**:
+   - **Blocks (`doc.inserts()`)**: Count blocks, exclude legend templates, and warn if symbols were exploded onto layer `"0"`.
+   - **Linear runs (`doc.segmentRelations()`)**: Pass `parallel_gap` and `max_cap_len` to separate short end-caps, merge collinear duplicates, pair opposite faces (`paired_centerline_approx_len` for walls/double-line ducts/beams), isolate single runs (`unpaired_len`), and check cross-layer overlaps (`against_matched_len`).
+   - **HATCH fills (`cad.booleanPolygons()`)**: Never sum raw `HATCH` areas blindly or flatten mixed patterns in one layer together. Group by `(layer, hatch.pattern.name, color)`, merge each group with `cad.booleanPolygons("union", groupHatches, [])` for net `area` and seam-free `perimeter`, intersect with closed zone boundary polylines when splitting sub-areas, and cross-check unhatched rooms in `doc.loops()`.
+3. **Hidden Dimensions, Schedules & Visual Check (补第三维、对表账、截图核验)**: Bind missing 2D-projected dimensions (ceiling/story heights, MEP vertical risers, slab/plate thicknesses, unit weights, opening exclusions) from `doc.texts()` / `cad.inspect()` tables, inspect `cad.render(..., { max_px: 1200, max_kb: 100, grid: true })`, and explicitly list unverified assumptions rather than guessing.
+
+> **Ready-to-paste Universal QTO Prompt**: Use the copy-paste Chinese & English cross-discipline master templates + 4 pluggable rule cards in [`references/qto-workflow.md`](./references/qto-workflow.md) (or invoke MCP prompt `measure-quantities`).
+
+```js
+// Quick QTO recipe: deduplicate ceiling hatches + decompose double-line partition & finish runs inside a viewport bbox
+const doc = cad.open("plan.dwg");
+const vp = doc.viewports({ layout: "all" })[0];
+const bbox = vp?.clip_model_bbox || doc.summary().bbox;
+const hatches = doc.entities({ type: "HATCH", layer: ["CEIL"], bbox });
+const ceilNet = cad.booleanPolygons("union", hatches, []);
+const wallRel = doc.segmentRelations({ layer: ["WALL"], parallel_gap: [40, 350], max_cap_len: 350, bbox });
+const finishRel = doc.segmentRelations({ layer: ["TILE"], against_layer: ["WALL"], against_max_gap: 350, bbox });
+return { ceilArea: ceilNet.area, ceilPerim: ceilNet.perimeter, wallRel, finishRel };
 ```
 
 Return a render result (`out_path` ending in `.jpg`/`.jpeg`/`.png`) from `cad_eval` to inspect geometry visually:
