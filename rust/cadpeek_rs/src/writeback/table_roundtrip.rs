@@ -334,9 +334,9 @@ mod tests {
     use super::*;
     use acadrust::{objects::Field, DwgReader, DwgWriter, DxfReader, DxfWriter, Vector3};
 
-    /// A drawing with one table, as a DXF of `version` reads: the table has
-    /// its roundtrip carrier.
-    fn from_dxf(version: DxfVersion) -> (CadDocument, Handle) {
+    /// A drawing with one table, written as a DXF of `version` and read back,
+    /// whatever that DXF carries.
+    fn through_dxf(version: DxfVersion) -> (CadDocument, Handle) {
         let mut doc = CadDocument::with_version(version);
         let mut table = Table::new(Vector3::new(10.0, 20.0, 0.0), 2, 3);
         table.rows[0].cells[0].set_text("A1");
@@ -350,6 +350,18 @@ mod tests {
             .unwrap()
             .read()
             .unwrap();
+        (doc, handle)
+    }
+
+    /// A drawing with one table, as a DXF of `version` reads: the table has
+    /// its roundtrip carrier. acadrust writes the carrier from R2007 (AC1021)
+    /// on only, so `version` must be one of those.
+    fn from_dxf(version: DxfVersion) -> (CadDocument, Handle) {
+        assert!(
+            version >= DxfVersion::AC1021,
+            "{version:?}: a DXF before R2007 has no table roundtrip carrier"
+        );
+        let (doc, handle) = through_dxf(version);
         assert!(record_of(&doc, handle).is_some(), "the DXF must carry the table roundtrip record");
         (doc, handle)
     }
@@ -472,12 +484,31 @@ mod tests {
     }
 
     #[test]
+    fn only_an_r2010_dwg_leaves_the_carrier_out() {
+        // A DXF before R2007 has no carrier at all (acadrust writes it from
+        // AC1021 on), so there is nothing to leave out.
+        let (doc, table) = through_dxf(DxfVersion::AC1018);
+        assert!(record_of(&doc, table).is_none());
+        assert_eq!(table_objects(&doc), 0);
+        assert!(prepare(&doc).is_none());
+
+        // An R2007 drawing has the carrier, and a DWG before R2010 keeps it:
+        // its table record has no room for the modern content.
+        let (doc, table) = from_dxf(DxfVersion::AC1021);
+        assert_eq!(table_objects(&doc), 2);
+        assert!(prepare(&doc).is_none());
+
+        // Control: the very same drawing saved as R2010 has its carrier left
+        // out, so the version alone decides.
+        let mut r2010 = doc.clone();
+        r2010.version = DxfVersion::AC1024;
+        let native = prepare(&r2010).expect("an R2010 DWG holds the table content itself");
+        assert!(record_of(&native.doc, table).is_none());
+        assert_eq!(table_objects(&native.doc), 0);
+    }
+
+    #[test]
     fn carriers_the_table_record_cannot_hold_are_kept() {
-        // Before R2010 a DWG keeps the carrier.
-        for version in [DxfVersion::AC1018, DxfVersion::AC1021] {
-            let (doc, _) = from_dxf(version);
-            assert!(prepare(&doc).is_none(), "{version:?}");
-        }
         // A content object the reader could not merge (another shape).
         let (mut doc, _) = from_dxf(DxfVersion::AC1027);
         for object in doc.objects.values_mut() {

@@ -608,11 +608,14 @@ fn stage_drawing_inner(
         if let (true, Some(expected)) = (policy.is_dwg, policy.expected) {
             fidelity::verify_code_page(expected, &reread)?;
             r12_handles::restore_synthesized_handles(expected, &mut reread);
-            if let Some(storage) = policy.storage {
-                storage.align(expected, &mut reread)?;
-            }
+            // Undo the encoder's forms in reverse order of `stage`: the table
+            // carriers were left out last (from the annotation storage form),
+            // so they come back first.
             if let Some(native) = policy.native {
                 native.align(expected, &mut reread)?;
+            }
+            if let Some(storage) = policy.storage {
+                storage.align(expected, &mut reread)?;
             }
         }
         verify(&reread)?;
