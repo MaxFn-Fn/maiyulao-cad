@@ -234,6 +234,10 @@ pub(super) enum Shape {
         row_height: f64,
         column_width: Option<f64>,
         column_widths: Option<Vec<f64>>,
+        #[serde(default)]
+        text_height: Option<f64>,
+        #[serde(default)]
+        style: Option<String>,
     },
     Dimension {
         vertex: Option<Point>,
