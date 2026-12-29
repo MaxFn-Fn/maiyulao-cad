@@ -260,7 +260,14 @@ fn split_frames_rejects_directory_at_expected_file_before_writing_artifacts() {
     assert!(combined.starts_with(b"%PDF-"));
 }
 
-fn paper_fixture(path: &Path, mixed: bool, units: i16) {
+#[derive(PartialEq)]
+enum Views {
+    Separate,
+    Mixed,
+    Oblique,
+}
+
+fn paper_fixture(path: &Path, views: Views, units: i16) {
     use acadrust::entities::{Line, Viewport};
     let mut doc = CadDocument::new();
     doc.header.insertion_units = units;
@@ -303,7 +310,10 @@ fn paper_fixture(path: &Path, mixed: bool, units: i16) {
         vp.view_direction = Vector3::UNIT_Z;
         // A nominal 1:100 label is rounded. Keep the actual fitted transform.
         vp.view_height = vp.height * ratio + if units == 0 { 0.025 } else { 0. };
-        if mixed && idx == 0 {
+        if views == Views::Oblique && idx == 0 {
+            vp.view_direction = Vector3::new(1., 0., 1.);
+        }
+        if views == Views::Mixed && idx == 0 {
             let mut detail = vp.clone();
             detail.id = 4;
             detail.view_height /= 2.;
@@ -335,7 +345,7 @@ fn paper_frames_reopen_with_only_their_model_and_pdf_scale() {
     let root = dir.path();
     std::fs::create_dir(root.join(".git")).unwrap();
     let input = root.join("paper.dxf");
-    paper_fixture(&input, false, 4);
+    paper_fixture(&input, Views::Separate, 4);
     let split = run_json(&[
         "render",
         input.to_str().unwrap(),
@@ -418,7 +428,7 @@ fn mixed_viewports_do_not_reuse_printed_ratio() {
     let root = dir.path();
     std::fs::create_dir(root.join(".git")).unwrap();
     let input = root.join("mixed.dxf");
-    paper_fixture(&input, true, 4);
+    paper_fixture(&input, Views::Mixed, 4);
     let split = run_json(&[
         "render",
         input.to_str().unwrap(),
@@ -452,7 +462,7 @@ fn unitless_paper_scale_requires_a_matching_viewport() {
     let root = dir.path();
     std::fs::create_dir(root.join(".git")).unwrap();
     let input = root.join("unitless.dxf");
-    paper_fixture(&input, false, 0);
+    paper_fixture(&input, Views::Separate, 0);
     let split = run_json(&[
         "render",
         input.to_str().unwrap(),
@@ -479,4 +489,34 @@ fn unitless_paper_scale_requires_a_matching_viewport() {
         assert_eq!(imported["scale_source"], *expected, "{imported}");
         assert_eq!(imported["insertion_units"], if i == 0 { 4 } else { 0 });
     }
+}
+
+#[test]
+fn unsupported_view_fails_the_batch_and_keeps_the_valid_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let input = root.join("oblique.dxf");
+    let output = root.join("cad");
+    paper_fixture(&input, Views::Oblique, 4);
+    let result = run_raw(&[
+        "render",
+        input.to_str().unwrap(),
+        "--layout",
+        "Layout1",
+        "--split-frames",
+        "-o",
+        root.join("thumbs").to_str().unwrap(),
+        "--export-cad-dir",
+        output.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!result.status.success());
+    let bytes = std::fs::read(output.join("frames.json")).unwrap();
+    let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(manifest["ok"], false);
+    let frames = &manifest["items"];
+    assert!(frames[0]["cad_path"].is_null());
+    assert!(frames[0]["error"].as_str().unwrap().contains("viewport"));
+    assert!(Path::new(frames[1]["cad_path"].as_str().unwrap()).is_file());
 }

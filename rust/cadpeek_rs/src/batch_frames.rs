@@ -3553,6 +3553,8 @@ pub fn export_frames_unified_with_cad_rs(
     if outcome.out_dir.is_none() {
         outcome.out_dir = Some(cad_dir_str.to_string());
     }
+    let failed = outcome.items.iter().filter(|item| item.cad_path.is_none()).count();
+    outcome.ok &= failed == 0;
     let frames_json = cad_root.join("frames.json");
     let json_text = serde_json::to_string_pretty(&outcome)
         .map_err(|e| format!("Failed serializing frames.json: {e}"))?;
@@ -3562,17 +3564,15 @@ pub fn export_frames_unified_with_cad_rs(
         outcome.frames_json_path = Some(frames_json.to_string_lossy().into_owned());
     }
 
-    // Never silently succeed (exit 0) when CAD export failed for all frames (or produced zero CAD files).
-    let cad_ok_cnt = outcome.items.iter().filter(|it| it.cad_path.is_some()).count();
-    let cad_err_msgs: Vec<String> = outcome
-        .items
-        .iter()
-        .filter_map(|it| it.error.as_ref().map(|e| format!("frame {}: {e}", it.index)))
-        .collect();
-    if !outcome.items.is_empty() && cad_ok_cnt == 0 && !cad_err_msgs.is_empty() {
+    // Keep successful siblings and a complete manifest, but never signal a complete batch.
+    if failed > 0 {
+        let errors: Vec<_> = outcome.items.iter()
+            .filter(|item| item.cad_path.is_none())
+            .map(|it| format!("frame {}: {}", it.index, it.error.as_deref().unwrap_or("no CAD output")))
+            .collect();
         return Err(format!(
-            "Failed to export any {fmt} frame to '{cad_dir_str}': {}",
-            cad_err_msgs.join("; ")
+            "Failed to export {failed} of {} {fmt} frames to '{cad_dir_str}': {}",
+            outcome.items.len(), errors.join("; ")
         ));
     }
 
