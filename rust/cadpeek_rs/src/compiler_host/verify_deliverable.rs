@@ -249,14 +249,20 @@ fn open_curve_endpoints(scene: &NormalizedScene, layer: Option<&str>, tol: f64) 
             open: !e.closed,
         })
         .collect();
+    // Segment `si` of a curve runs from vertex `si` to vertex `si + 1`; a closed curve also has
+    // its closing segment (last vertex back to the first) as segment `pts.len() - 1`.
+    let seg_end = |c: &Curve<'_>, si: usize| c.pts[(si + 1) % c.pts.len()];
     let seg_tree = RTree::bulk_load(
         curves
             .iter()
             .enumerate()
             .flat_map(|(ci, c)| {
-                c.pts.windows(2).enumerate().map(move |(si, w)| {
-                    GeomWithData::new(Rectangle::from_corners(w[0], w[1]), (ci, si))
-                })
+                let n_segs = if c.open { c.pts.len() - 1 } else { c.pts.len() };
+                (0..n_segs).map(move |si| (ci, si))
+            })
+            .map(|(ci, si)| {
+                let c = &curves[ci];
+                GeomWithData::new(Rectangle::from_corners(c.pts[si], seg_end(c, si)), (ci, si))
             })
             .collect::<Vec<_>>(),
     );
@@ -297,7 +303,7 @@ fn open_curve_endpoints(scene: &NormalizedScene, layer: Option<&str>, tol: f64) 
                         let other = &curves[cj];
                         !incident
                             && other.space == c.space
-                            && crate::geometry_core::dist_pt_seg(p, other.pts[sj], other.pts[sj + 1]) <= tol
+                            && crate::geometry_core::dist_pt_seg(p, other.pts[sj], seg_end(other, sj)) <= tol
                     });
             if !on_segment {
                 count += 1;

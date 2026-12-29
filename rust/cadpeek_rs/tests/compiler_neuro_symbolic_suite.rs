@@ -655,12 +655,20 @@ fn verify_deliverable_zero_open_gaps_measures_contour_endpoints() {
         stub.line([2000, 0], [2000, 1200], { layer: "AREA" });
         stub.save("stub.dxf");
 
+        // A partition whose left end lands on the closed polyline's closing edge (x = 0).
+        const closingT = new cad.Drawing({ units: "mm" });
+        closingT.layer("AREA");
+        closingT.polyline([[0, 0], [4000, 0], [4000, 3000], [0, 3000]], { closed: true, layer: "AREA" });
+        closingT.line([0, 1500], [4000, 1500], { layer: "AREA" });
+        closingT.save("closing_t.dxf");
+
         const badTolRep = cad.verifyDeliverable("closed.dxf", { closed_loops: { layer: "AREA", zero_open_gaps: true, gap_tol: -1 } });
         return {
             closed: cad.verifyDeliverable("closed.dxf", spec),
             gapped: cad.verifyDeliverable("gapped.dxf", spec),
             bridged: cad.verifyDeliverable("gapped.dxf", { closed_loops: { layer: "AREA", zero_open_gaps: true, gap_tol: 400 } }),
             stub: cad.verifyDeliverable("stub.dxf", spec),
+            closingT: cad.verifyDeliverable("closing_t.dxf", spec),
             badTolRep: badTolRep,
         };
         "#,
@@ -680,6 +688,7 @@ fn verify_deliverable_zero_open_gaps_measures_contour_endpoints() {
     assert_eq!(open_count(&r["gapped"]), Some(2), "a single gap leaves two open endpoints: {r}");
     assert_eq!(r["bridged"]["passed"], true, "gap_tol above the gap must close it for both checks: {r}");
     assert_eq!(open_count(&r["stub"]), Some(1), "a dangling stub has exactly one open end: {r}");
+    assert_eq!(open_count(&r["closingT"]), None, "T-junction on a closed polyline's closing edge reported open: {r}");
     assert!(codes(&r["badTolRep"]).iter().any(|c| c == "INVALID_CHECK_SPEC"), "negative gap_tol accepted: {r}");
 }
 
@@ -727,7 +736,8 @@ fn room_graph_unequal_rooms_share_one_wall_and_door_cuts_it() {
             rg.addRoom("A", { x: c[0][0], y: c[0][1], w: c[0][2], h: c[0][3] });
             rg.addRoom("B", { x: c[1][0], y: c[1][1], w: c[1][2], h: c[1][3] });
             rg.connect("A", "B", { width: 900 });
-            rg.addWindow("B", "east", { width: 600 });
+            // An exterior window centered on B's own south side (never on the shared wall).
+            rg.addWindow("B", "south", { width: 600 });
             const wg = rg.toWallGraph();
             const doors = wg._openings.filter(function (o) { return o.kind === "door"; });
             const w = wg._wallById[doors[0].wall_id];
@@ -736,8 +746,15 @@ fn room_graph_unequal_rooms_share_one_wall_and_door_cuts_it() {
                 if (Math.abs(x.from[0] - mid[0]) > 1e-6 || Math.abs(x.to[0] - mid[0]) > 1e-6) return false;
                 return Math.min(x.from[1], x.to[1]) <= mid[1] && Math.max(x.from[1], x.to[1]) >= mid[1];
             }).length;
+            const win = wg._openings.filter(function (o) { return o.kind === "window"; })[0];
+            const ww = wg._wallById[win.wall_id];
+            const wmid = [ww.from[0] + ww.ux * (win.offset + win.width * 0.5), ww.from[1] + ww.uy * (win.offset + win.width * 0.5)];
             const built = wg.build();
-            out[names[k]] = { walls: wg._walls.length, overlaps: overlaps(wg._walls), mid: mid, coversDoor: coversDoor, blocked: solidAt(built.walls.polygons, mid) };
+            out[names[k]] = {
+                walls: wg._walls.length, overlaps: overlaps(wg._walls), mid: mid, coversDoor: coversDoor,
+                blocked: solidAt(built.walls.polygons, mid),
+                windowOff: Math.hypot(wmid[0] - (c[1][0] + c[1][2] * 0.5), wmid[1] - c[1][1]),
+            };
             const d = new cad.Drawing({ units: "mm" });
             rg.emitTo(d);
             d.save(names[k] + ".dxf");
@@ -754,6 +771,7 @@ fn room_graph_unequal_rooms_share_one_wall_and_door_cuts_it() {
         assert_eq!(c["blocked"], false, "{name}: door opening is filled by wall: {r}");
         assert_eq!(c["mid"][0].as_f64(), Some(4000.0), "{name}: {r}");
         assert_eq!(c["mid"][1].as_f64(), Some(mid_y), "{name}: door not centered on the shared stretch: {r}");
+        assert!(c["windowOff"].as_f64().is_some_and(|d| d < 1e-9), "{name}: window not centered on B's south side: {r}");
         assert!(td.path().join(format!("{name}.dxf")).is_file());
     }
 }
