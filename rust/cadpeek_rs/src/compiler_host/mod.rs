@@ -2,6 +2,7 @@
 //! `cadpeek_rs` kernel (zero subprocesses, zero external Node.js, single writeback gate).
 
 mod construction_ir;
+mod count_options;
 mod decompiler;
 mod decompiler_ext;
 mod doc_handle;
@@ -19,9 +20,11 @@ mod segment_relations;
 mod sketch_dm;
 mod sketch_solver;
 
-use crate::command_dispatch::{canonical_query_group, QueryFlagSpec};
+use crate::command_dispatch::{canonical_query_group, QueryFlagSpec, DEFAULT_QUERY_LIMIT};
+use crate::scene_ir::PageCursor;
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
 use construction_ir::{ConstructionIr, IrNodeSpec};
+use count_options::{count_option, page_cursor};
 use doc_handle::{parse_bbox_opt, parse_string_list, resolve_relative, OpenDocHandle};
 use geometry_audit::verify_protected_geometry;
 use log_guard::{
@@ -1141,6 +1144,9 @@ pub(super) fn call_inspect_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    // Checked before the path picks a branch, as the JS wrapper does: a bad count is
+    // an error even where this kind of path does not use it.
+    let max_files = count_option(opts, "max_files")?;
     let p = Path::new(path);
     if crate::project_audit::is_dst_path(p) {
         return crate::project_audit::inspect_dst_path(p).map_err(|e| e.message().to_owned());
@@ -1150,10 +1156,6 @@ pub(super) fn call_inspect_in_process(
             .and_then(|o| o.get("recursive"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let max_files = opts
-            .and_then(|o| o.get("max_files"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize);
         let found = crate::batch_frames::discover_project_files(
             path,
             recursive,
@@ -1278,16 +1280,8 @@ pub(super) fn call_query_in_process(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let raw_group = opts.and_then(|o| o.get("group_by")).and_then(Value::as_str);
-    let offset = opts
-        .and_then(|o| o.get("offset"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(0);
-    let limit = opts
-        .and_then(|o| o.get("limit"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(200);
+    let cursor = page_cursor(opts, DEFAULT_QUERY_LIMIT)?;
+    let PageCursor { offset, limit } = cursor;
     let expected_snapshot = opts
         .and_then(|o| o.get("snapshot_version"))
         .and_then(Value::as_str);
@@ -1341,7 +1335,6 @@ pub(super) fn call_query_in_process(
         .map_err(|e| e.to_string())?;
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
-    let cursor = crate::scene_ir::PageCursor::new(offset, limit);
     if layout.eq_ignore_ascii_case("all") {
         let opts = crate::scene_ir::QueryExecOpts {
             auto_rotate,
@@ -1389,6 +1382,7 @@ fn measure_all_layouts_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
     layers: &[String],
+    PageCursor { offset, limit }: PageCursor,
     priors: (Option<&str>, Option<f64>, bool),
 ) -> Result<Value, crate::CadError> {
     let auto_rotate = !opts
@@ -1404,16 +1398,6 @@ fn measure_all_layouts_in_process(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox"))).map_err(crate::CadError::from)?;
-    let offset = opts
-        .and_then(|o| o.get("offset"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(0);
-    let limit = opts
-        .and_then(|o| o.get("limit"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(200);
     let layout_names =
         crate::list_target_layouts_for_all_file(path).map_err(crate::CadError::from)?;
     if instances && !loops_mode {
@@ -1487,9 +1471,12 @@ pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    let cursor = page_cursor(opts, DEFAULT_QUERY_LIMIT)?;
     if let Some(args) = opts {
         match args.get("rooms") {
-            Some(Value::Bool(true)) => return room_measure::measure(path, args).map_err(String::from),
+            Some(Value::Bool(true)) => {
+                return room_measure::measure(path, args, cursor.limit).map_err(String::from)
+            }
             None | Some(Value::Null | Value::Bool(false)) => {}
             _ => return Err("InvalidArgs: rooms must be a boolean".to_owned()),
         }
@@ -1519,6 +1506,7 @@ pub(super) fn call_measure_in_process(
             path,
             opts,
             &layers,
+            cursor,
             (eff_unit.as_deref(), eff_scale, unit_from_context),
         )
         .map_err(|e| e.to_string());
@@ -1541,11 +1529,6 @@ pub(super) fn call_measure_in_process(
             .and_then(|o| o.get("no_vertices"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let limit = opts
-            .and_then(|o| o.get("limit"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(200);
         let mut out = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
             path,
             layout,
@@ -1554,7 +1537,7 @@ pub(super) fn call_measure_in_process(
             bbox,
             min_area,
             include_vertices,
-            limit,
+            cursor.limit,
             eff_unit.as_deref(),
             eff_scale,
             include_nonplot,
@@ -1588,6 +1571,7 @@ pub(super) fn call_audit_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    let max_files = count_option(opts, "max_files")?;
     let p = Path::new(path);
     if p.is_dir() || crate::project_audit::is_dst_path(p) {
         let has_bbox = opts.and_then(|o| o.get("bbox")).is_some_and(|v| !v.is_null());
@@ -1599,10 +1583,7 @@ pub(super) fn call_audit_in_process(
                 .and_then(|o| o.get("recursive"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
-            max_files: opts
-                .and_then(|o| o.get("max_files"))
-                .and_then(Value::as_u64)
-                .map(|n| n as usize),
+            max_files,
         };
         return crate::project_audit::audit_project_graph_path(p, &audit_opts)
             .map_err(|e| e.message().to_owned());
