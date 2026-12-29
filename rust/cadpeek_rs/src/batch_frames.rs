@@ -2649,89 +2649,12 @@ pub fn detect_frames_from_loaded(
     // room-area table occupying < 35% of the drawing extent when the box coincides with a detected
     // table or is structurally a standalone schedule grid). Never reject a legitimate border/frame
     // merely because external survey markers lie outside it.
-    // The bbox of a lone "frame" rejected as a table; `Some` means it was rejected.
-    let mut rejected_table_bbox: Option<[f64; 4]> = None;
-    if frames.len() == 1 && !frames_truncated && smart_area > 0.0 {
-        let f = &frames[0];
-        let [fx0, fy0, fx1, fy1] = f.bbox;
-        let f_area = ((fx1 - fx0).abs() * (fy1 - fy0).abs()).max(0.0);
-        let area_ratio = f_area / smart_area;
-        if area_ratio < 0.35 && f.title_block.is_none() {
-            let coincides_with_table = inspect
-                .grid_tables
-                .iter()
-                .any(|gt| coincident_table_iou(f.bbox, gt.bbox) >= 0.80)
-                || inspect
-                    .native_tables
-                    .iter()
-                    .any(|nt| coincident_table_iou(f.bbox, nt.bbox) >= 0.80);
-            let fw = (fx1 - fx0).abs();
-            let fh = (fy1 - fy0).abs();
-            let is_border_or_paper = {
-                let ly = f.layer.to_ascii_lowercase();
-                let layer_border = is_localized_border_name(&ly);
-                let src_border = f.source.starts_with("insert:");
-                let asp = if fw.min(fh) > 0.0 {
-                    fw.max(fh) / fw.min(fh)
-                } else {
-                    0.0
-                };
-                layer_border || src_border || is_standard_paper_aspect(asp)
-            };
-            let frame_dim_eps = f64::MIN_POSITIVE * 1e16;
-            let is_structural_table_grid = if !is_border_or_paper && fw > frame_dim_eps && fh > frame_dim_eps {
-                let tol_x = fw * 0.02;
-                let tol_y = fh * 0.02;
-                let mut h_ys: Vec<f64> = Vec::new();
-                let mut v_xs: Vec<f64> = Vec::new();
-                for row in &inspect.entity_rows {
-                    let dt = &row.dxftype;
-                    let (ex0, ey0, ex1, ey1) = (row.xmin, row.ymin, row.xmax, row.ymax);
-                    if !matches!(dt.as_str(), "LINE" | "LWPOLYLINE" | "POLYLINE") {
-                        continue;
-                    }
-                    let ew = (ex1 - ex0).abs();
-                    let eh = (ey1 - ey0).abs();
-                    if ex0 >= fx0 - tol_x
-                        && ex1 <= fx1 + tol_x
-                        && ey0 >= fy0 - tol_y
-                        && ey1 <= fy1 + tol_y
-                    {
-                        if ew >= fw * 0.70
-                            && eh <= fh * 0.02
-                            && ey0 > fy0 + tol_y
-                            && ey1 < fy1 - tol_y
-                        {
-                            let ym = 0.5 * (ey0 + ey1);
-                            if !h_ys.iter().any(|&y| (y - ym).abs() <= tol_y) {
-                                h_ys.push(ym);
-                            }
-                        } else if eh >= fh * 0.70
-                            && ew <= fw * 0.02
-                            && ex0 > fx0 + tol_x
-                            && ex1 < fx1 - tol_x
-                        {
-                            let xm = 0.5 * (ex0 + ex1);
-                            if !v_xs.iter().any(|&x| (x - xm).abs() <= tol_x) {
-                                v_xs.push(xm);
-                            }
-                        }
-                    }
-                }
-                h_ys.len() >= 3 && !v_xs.is_empty()
-            } else {
-                false
-            };
-            if coincides_with_table || is_structural_table_grid {
-                frames.clear();
-                rejected_table_bbox = Some([fx0, fy0, fx1, fy1]);
-            }
-        }
-    }
+    let (single_table_frame_rejected, rejected_table_bbox) =
+        reject_isolated_table_frame(inspect, &mut frames, frames_truncated, smart_area);
 
     let mut sub_views_geom_capped = false;
     let mut orphan: Option<SubViewExtractionResult> = None;
-    if frames.is_empty() && rejected_table_bbox.is_none() {
+    if frames.is_empty() && !single_table_frame_rejected {
         if let Some((fb, geom_capped)) = build_smart_bbox_fallback_frame(inspect) {
             sub_views_geom_capped |= geom_capped;
             frames.push(fb);
@@ -2894,6 +2817,96 @@ fn published_sub_views(
         }
     }
     (o.sub_views, o.truncated, o.total_detected)
+}
+
+fn reject_isolated_table_frame(
+    inspect: &InspectOutput,
+    frames: &mut Vec<FrameInfo>,
+    frames_truncated: bool,
+    smart_area: f64,
+) -> (bool, Option<[f64; 4]>) {
+    if frames.len() != 1 || frames_truncated || smart_area <= 0.0 {
+        return (false, None);
+    }
+    let f = &frames[0];
+    let [fx0, fy0, fx1, fy1] = f.bbox;
+    let f_area = ((fx1 - fx0).abs() * (fy1 - fy0).abs()).max(0.0);
+    let area_ratio = f_area / smart_area;
+    if area_ratio >= 0.35 || f.title_block.is_some() {
+        return (false, None);
+    }
+    let coincides_with_table = inspect
+        .grid_tables
+        .iter()
+        .any(|gt| coincident_table_iou(f.bbox, gt.bbox) >= 0.80)
+        || inspect
+            .native_tables
+            .iter()
+            .any(|nt| coincident_table_iou(f.bbox, nt.bbox) >= 0.80);
+    let fw = (fx1 - fx0).abs();
+    let fh = (fy1 - fy0).abs();
+    let is_border_or_paper = {
+        let ly = f.layer.to_ascii_lowercase();
+        let layer_border = is_localized_border_name(&ly);
+        let src_border = f.source.starts_with("insert:");
+        let asp = if fw.min(fh) > 0.0 {
+            fw.max(fh) / fw.min(fh)
+        } else {
+            0.0
+        };
+        layer_border || src_border || is_standard_paper_aspect(asp)
+    };
+    let frame_dim_eps = f64::MIN_POSITIVE * 1e16;
+    let is_structural_table_grid =
+        if !is_border_or_paper && fw > frame_dim_eps && fh > frame_dim_eps {
+            let tol_x = fw * 0.02;
+            let tol_y = fh * 0.02;
+            let mut h_ys: Vec<f64> = Vec::new();
+            let mut v_xs: Vec<f64> = Vec::new();
+            for row in &inspect.entity_rows {
+                let dt = &row.dxftype;
+                let (ex0, ey0, ex1, ey1) = (row.xmin, row.ymin, row.xmax, row.ymax);
+                if !matches!(dt.as_str(), "LINE" | "LWPOLYLINE" | "POLYLINE") {
+                    continue;
+                }
+                let ew = (ex1 - ex0).abs();
+                let eh = (ey1 - ey0).abs();
+                if ex0 >= fx0 - tol_x
+                    && ex1 <= fx1 + tol_x
+                    && ey0 >= fy0 - tol_y
+                    && ey1 <= fy1 + tol_y
+                {
+                    if ew >= fw * 0.70
+                        && eh <= fh * 0.02
+                        && ey0 > fy0 + tol_y
+                        && ey1 < fy1 - tol_y
+                    {
+                        let ym = 0.5 * (ey0 + ey1);
+                        if !h_ys.iter().any(|&y| (y - ym).abs() <= tol_y) {
+                            h_ys.push(ym);
+                        }
+                    } else if eh >= fh * 0.70
+                        && ew <= fw * 0.02
+                        && ex0 > fx0 + tol_x
+                        && ex1 < fx1 - tol_x
+                    {
+                        let xm = 0.5 * (ex0 + ex1);
+                        if !v_xs.iter().any(|&x| (x - xm).abs() <= tol_x) {
+                            v_xs.push(xm);
+                        }
+                    }
+                }
+            }
+            h_ys.len() >= 3 && !v_xs.is_empty()
+        } else {
+            false
+        };
+    if coincides_with_table || is_structural_table_grid {
+        frames.clear();
+        (true, Some([fx0, fy0, fx1, fy1]))
+    } else {
+        (false, None)
+    }
 }
 
 fn extract_orphan_sub_views(
