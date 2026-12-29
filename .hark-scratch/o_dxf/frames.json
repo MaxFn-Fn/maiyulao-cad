@@ -1,0 +1,222 @@
+{
+  "ok": true,
+  "file": "sheets.dxf",
+  "active_layout": "Layout1",
+  "ucs_deg": 0.0,
+  "frame_count": 2,
+  "total_frames_detected": 2,
+  "frames_truncated": false,
+  "frames": [
+    {
+      "index": 1,
+      "bbox": [
+        0.0,
+        0.0,
+        841.0,
+        594.0
+      ],
+      "width": 841.0,
+      "height": 594.0,
+      "aspect_ratio": 1.416,
+      "source": "lwpolyline",
+      "layer": "0",
+      "drawing_no": null,
+      "drawing_title": null,
+      "text_count": 4,
+      "table_count": 0,
+      "dims_count": 0,
+      "design_notes": [
+        {
+          "header": "PLAN",
+          "bbox": [
+            620.0,
+            20.0,
+            661.4,
+            80.0
+          ],
+          "line_count": 3,
+          "lines": [
+            "PLAN",
+            "SHEET-A",
+            "1:100"
+          ],
+          "text": "PLAN\nSHEET-A\n1:100"
+        }
+      ],
+      "design_note_indices": [
+        0
+      ]
+    },
+    {
+      "index": 2,
+      "bbox": [
+        1000.0,
+        0.0,
+        1841.0,
+        594.0
+      ],
+      "width": 841.0,
+      "height": 594.0,
+      "aspect_ratio": 1.416,
+      "source": "lwpolyline",
+      "layer": "0",
+      "drawing_no": null,
+      "drawing_title": null,
+      "text_count": 4,
+      "table_count": 0,
+      "dims_count": 0,
+      "design_notes": [
+        {
+          "header": "PLAN",
+          "bbox": [
+            1620.0,
+            20.0,
+            1661.4,
+            80.0
+          ],
+          "line_count": 3,
+          "lines": [
+            "PLAN",
+            "SHEET-B",
+            "1:100"
+          ],
+          "text": "PLAN\nSHEET-B\n1:100"
+        }
+      ],
+      "design_note_indices": [
+        1
+      ]
+    }
+  ],
+  "out_dir": "o_dxf",
+  "frames_json_path": "o_dxf/frames.json",
+  "combined_pdf_path": null,
+  "items": [
+    {
+      "index": 1,
+      "bbox": [
+        0.0,
+        0.0,
+        841.0,
+        594.0
+      ],
+      "padded_bbox": [
+        -12.62,
+        -8.91,
+        853.62,
+        602.91
+      ],
+      "drawing_no": null,
+      "drawing_title": null,
+      "text_count": 4,
+      "table_count": 0,
+      "jpg_path": "o_dxf/frame_01_sheet.jpg",
+      "pdf_path": null,
+      "cad_path": "o_dxf/frame_01_sheet.dxf",
+      "error": null,
+      "frame": {
+        "index": 1,
+        "bbox": [
+          0.0,
+          0.0,
+          841.0,
+          594.0
+        ],
+        "width": 841.0,
+        "height": 594.0,
+        "aspect_ratio": 1.416,
+        "source": "lwpolyline",
+        "layer": "0",
+        "drawing_no": null,
+        "drawing_title": null,
+        "text_count": 4,
+        "table_count": 0,
+        "dims_count": 0,
+        "design_notes": [
+          {
+            "header": "PLAN",
+            "bbox": [
+              620.0,
+              20.0,
+              661.4,
+              80.0
+            ],
+            "line_count": 3,
+            "lines": [
+              "PLAN",
+              "SHEET-A",
+              "1:100"
+            ],
+            "text": "PLAN\nSHEET-A\n1:100"
+          }
+        ],
+        "design_note_indices": [
+          0
+        ]
+      }
+    },
+    {
+      "index": 2,
+      "bbox": [
+        1000.0,
+        0.0,
+        1841.0,
+        594.0
+      ],
+      "padded_bbox": [
+        987.38,
+        -8.91,
+        1853.62,
+        602.91
+      ],
+      "drawing_no": null,
+      "drawing_title": null,
+      "text_count": 4,
+      "table_count": 0,
+      "jpg_path": "o_dxf/frame_02_sheet.jpg",
+      "pdf_path": null,
+      "cad_path": "o_dxf/frame_02_sheet.dxf",
+      "error": null,
+      "frame": {
+        "index": 2,
+        "bbox": [
+          1000.0,
+          0.0,
+          1841.0,
+          594.0
+        ],
+        "width": 841.0,
+        "height": 594.0,
+        "aspect_ratio": 1.416,
+        "source": "lwpolyline",
+        "layer": "0",
+        "drawing_no": null,
+        "drawing_title": null,
+        "text_count": 4,
+        "table_count": 0,
+        "dims_count": 0,
+        "design_notes": [
+          {
+            "header": "PLAN",
+            "bbox": [
+              1620.0,
+              20.0,
+              1661.4,
+              80.0
+            ],
+            "line_count": 3,
+            "lines": [
+              "PLAN",
+              "SHEET-B",
+              "1:100"
+            ],
+            "text": "PLAN\nSHEET-B\n1:100"
+          }
+        ],
+        "design_note_indices": [
+          1
+        ]
+      }
+    }
+  ]
+}
