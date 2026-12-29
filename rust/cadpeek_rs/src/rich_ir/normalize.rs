@@ -3674,8 +3674,17 @@ impl<'a> RichBuildCtx<'a> {
                 matches!(label.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
             ),
         };
-        let ap_ok = use_ap
-            && (label.alignment_point.x.abs() > 1e-6 || label.alignment_point.y.abs() > 1e-6);
+        // Center, Middle and Right always anchor at group 11 (DXF 72 = 1, 4, 2),
+        // even when it sits at the block origin. Falling back to the cached start
+        // there would apply the horizontal offset twice.
+        let ap_ok = if matches!(
+            label.horizontal_alignment,
+            AttHAlign::Center | AttHAlign::Middle | AttHAlign::Right
+        ) {
+            label.alignment_point.x.is_finite() && label.alignment_point.y.is_finite()
+        } else {
+            use_ap && (label.alignment_point.x.abs() > 1e-6 || label.alignment_point.y.abs() > 1e-6)
+        };
         let pt = if ap_ok {
             label.alignment_point
         } else {
@@ -7765,6 +7774,41 @@ mod tests {
             hatch_segments_total: 0,
             raster_decoded_bytes: 0,
             block_protos: Default::default(),
+        }
+    }
+
+    #[test]
+    fn anchored_attribute_keeps_origin_anchor_when_its_start_moves_932() {
+        let doc = CadDocument::new();
+        let transform = Mat4::translation(100., 200., 0.);
+        // Group 11 at the block origin is a real anchor for Center, Middle and
+        // Right. Left with a baseline has no group 11 and still draws from group 10.
+        let cases = [
+            (AttHAlign::Center, AttVAlign::Middle, [100., 200.], (0.5, 0.5)),
+            (AttHAlign::Middle, AttVAlign::Baseline, [100., 200.], (0.5, 0.5)),
+            (AttHAlign::Right, AttVAlign::Baseline, [100., 200.], (1., 0.)),
+            (AttHAlign::Left, AttVAlign::Baseline, [84., 195.], (0., 0.)),
+        ];
+        for (h, v, anchor, align) in cases {
+            let mut ctx = test_context(&doc);
+            let walk = WalkCtx {
+                mat: &transform,
+                parent_color: ResolvedColor::Aci(7),
+                parent_lt: "continuous",
+                parent_layer: "0",
+                clip_id: None,
+                depth: 1,
+            };
+            let mut att = AttributeEntity::simple("TAG", "AAAA");
+            att.set_alignment(h, v);
+            att.insertion_point = Vector3::new(-16., -5., 0.);
+            att.alignment_point = Vector3::ZERO;
+            ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut Vec::new());
+            let [RichPrimitive::PositionedText(label)] = ctx.primitives.as_slice() else {
+                panic!("expected a single attribute label for {h:?}");
+            };
+            assert_eq!(label.anchor_world, anchor, "{h:?}");
+            assert_eq!((label.align_x, label.align_y), align, "{h:?}");
         }
     }
 

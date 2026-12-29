@@ -3,7 +3,7 @@
 use super::{properties::check_text, transforms::validate_placement};
 use crate::expander::{as_insert_mut, resolve_insert_block};
 use acadrust::{
-    entities::{AttributeEntity, Insert},
+    entities::{AttributeDefinition, AttributeEntity, HorizontalAlignment, Insert},
     objects::ObjectType,
     CadDocument, EntityType, Handle, Vector3,
 };
@@ -40,6 +40,175 @@ pub(super) fn fresh_identity(doc: &mut CadDocument, ins: &mut Insert) {
     ins.seqend_handle = ins.has_attributes().then(|| doc.allocate_handle());
 }
 
+/// Share of the baseline advance between group 10 and group 11 (DXF 72).
+/// Center (1) and Middle (4) put group 11 halfway along the text, Right (2)
+/// at its end. Left keeps group 10 as the anchor, and Aligned (3) and Fit (5)
+/// change height or width factor instead, so none of those has a start to
+/// shift when only the value changes.
+fn anchor_fraction(alignment: HorizontalAlignment) -> Option<f64> {
+    match alignment {
+        HorizontalAlignment::Center | HorizontalAlignment::Middle => Some(0.5),
+        HorizontalAlignment::Right => Some(1.),
+        _ => None,
+    }
+}
+
+/// Group 11 is the anchor, but a DWG reader may draw from the cached group 10
+/// until the first edit. Replace only the component along the text baseline.
+/// The original offset carries the drawing's own font scale and handedness.
+fn anchored_start(doc: &CadDocument, attr: &AttributeEntity, old: &str, new: &str) -> Vector3 {
+    let start = attr.insertion_point;
+    let fraction = match anchor_fraction(attr.horizontal_alignment) {
+        Some(fraction) if old != new && !attr.is_multiline && attr.embedded_mtext.is_none() => {
+            fraction
+        }
+        _ => return start,
+    };
+    let style = doc.text_styles.get(&attr.text_style);
+    if style.is_some_and(|s| s.is_vertical) {
+        return start;
+    }
+    let (sin, cos) = attr.rotation.sin_cos();
+    let delta = attr.alignment_point - start;
+    let offset = delta.x * cos + delta.y * sin;
+    let decode = crate::decode_ctx::DocDecodeCtx::from_code_page(&doc.header.code_page);
+    let font = style.map_or("", |s| s.font_file.as_str());
+    let advance = |value: &str| {
+        let text = decode.decode_text(value, font);
+        cad_kernel::estimate_cad_text_width(&text, 1., 1.)
+    };
+    // Use the same deterministic relative advances as scene geometry. A STYLE
+    // may name a font that is unavailable or substituted on the writing host.
+    let before = advance(old);
+    let after = advance(new);
+    // A purely vertical displacement may project to round-off at a rotated baseline.
+    let vertical_only = crate::writeback::close(delta.x * cos, -delta.y * sin);
+    let anchor_offset = if before > 0. && !vertical_only {
+        offset * (after / before)
+    } else {
+        // Empty defaults and coincident points have no usable width to scale.
+        let (wf, height) = crate::text_decode::resolve_wf_h(
+            style.map(crate::text_decode::text_style_wf_h),
+            Some(attr.width_factor),
+            attr.height,
+            1.,
+        );
+        let direction = if attr.text_generation_flags & 2 != 0 {
+            -1.
+        } else {
+            1.
+        };
+        direction * fraction * height * wf * after
+    };
+    let shift = offset - anchor_offset;
+    let x = start.x + shift * cos;
+    let y = start.y + shift * sin;
+    if x.is_finite() && y.is_finite() {
+        Vector3::new(x, y, start.z)
+    } else {
+        start
+    }
+}
+
+fn placed(
+    doc: &CadDocument,
+    ins: &Insert,
+    def: &AttributeDefinition,
+    value: Option<String>,
+) -> AttributeEntity {
+    let mut attr = AttributeEntity::from_definition(def, value);
+    // Adjust in definition coordinates, before the signed INSERT transform.
+    let base = cad_kernel::block_base_point(doc, &ins.block_name);
+    attr.insertion_point = anchored_start(doc, &attr, &def.default_value, &attr.value) - base;
+    attr.alignment_point = attr.alignment_point - base;
+    let scale = Vector3::new(ins.x_scale(), ins.y_scale(), ins.z_scale());
+    attr.apply_insert_transform(ins.insert_point, scale, ins.rotation);
+    if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
+        attr.alignment_point = Vector3::ZERO;
+    }
+    attr.rotation = attr.rotation.rem_euclid(std::f64::consts::TAU);
+    attr
+}
+
+/// A file written before #932 can still have the default start with a different
+/// value. A cleared value also loses its width. Recover the original calibration
+/// only for instances that still match the template placement.
+fn template_starts(doc: &CadDocument, ins: &Insert, values: &Values) -> BTreeMap<String, Vector3> {
+    use crate::writeback::{close, near};
+    let mut starts = BTreeMap::new();
+    let targets: BTreeMap<_, _> = ins
+        .attributes
+        .iter()
+        .filter(|a| anchor_fraction(a.horizontal_alignment).is_some())
+        .filter_map(|a| {
+            let tag = a.tag.to_uppercase();
+            let new = values.get(&tag)?;
+            (a.value != *new).then_some((tag, (a, new)))
+        })
+        .collect();
+    if targets.is_empty() {
+        return starts;
+    }
+    let Some(block) = resolve_insert_block(doc, ins) else {
+        return starts;
+    };
+    let mut seen = HashSet::new();
+    for &handle in &block.entity_handles {
+        let Some(EntityType::AttributeDefinition(d)) = doc.get_entity(handle) else {
+            continue;
+        };
+        let tag = d.tag.to_uppercase();
+        let Some(&(a, new)) = targets.get(&tag) else {
+            continue;
+        };
+        if !seen.insert(tag.clone()) {
+            starts.remove(&tag);
+            continue;
+        }
+        if d.is_constant()
+            || d.is_multiline
+            || d.embedded_mtext.is_some()
+            || d.normal != Vector3::UNIT_Z
+            || a.normal != d.normal
+            || a.horizontal_alignment != d.horizontal_alignment
+            || a.vertical_alignment != d.vertical_alignment
+            || a.text_style != d.text_style
+            || a.text_generation_flags != d.text_generation_flags
+            || a.width_factor != d.width_factor
+            || a.oblique_angle != d.oblique_angle
+        {
+            continue;
+        }
+        let original = placed(doc, ins, d, None);
+        if !near(original.alignment_point, a.alignment_point)
+            || !close(original.height, a.height)
+            || !close(original.rotation, a.rotation)
+        {
+            continue;
+        }
+        if near(original.insertion_point, a.insertion_point)
+            || near(
+                placed(doc, ins, d, Some(a.value.clone())).insertion_point,
+                a.insertion_point,
+            )
+        {
+            starts.insert(tag, placed(doc, ins, d, Some(new.clone())).insertion_point);
+        }
+    }
+    starts
+}
+
+fn replace_value(
+    doc: &CadDocument,
+    attr: &mut AttributeEntity,
+    value: String,
+    start: Option<Vector3>,
+) {
+    attr.insertion_point = start.unwrap_or_else(|| anchored_start(doc, attr, &attr.value, &value));
+    attr.set_value(value);
+    attr.common.raw_record = None;
+}
+
 pub(super) fn attach(
     doc: &mut CadDocument,
     ins: &mut Insert,
@@ -54,7 +223,6 @@ pub(super) fn attach(
     {
         return Err("expected static local definition".into());
     }
-    let scale = Vector3::new(ins.x_scale(), ins.y_scale(), ins.z_scale());
     let mut seen = HashSet::new();
     for &handle in &block.entity_handles {
         let Some(EntityType::AttributeDefinition(d)) = doc.get_entity(handle) else {
@@ -71,15 +239,7 @@ pub(super) fn attach(
         {
             return Err("expected unique single-line XY attribute definitions".into());
         }
-        let mut attr = AttributeEntity::from_definition(d, values.remove(&key));
-        let block_bp = cad_kernel::block_base_point(doc, &ins.block_name);
-        attr.insertion_point = attr.insertion_point - block_bp;
-        attr.alignment_point = attr.alignment_point - block_bp;
-        attr.apply_insert_transform(ins.insert_point, scale, ins.rotation);
-        if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
-            attr.alignment_point = Vector3::ZERO;
-        }
-        attr.rotation = attr.rotation.rem_euclid(std::f64::consts::TAU);
+        let attr = placed(doc, ins, d, values.remove(&key));
         ins.attributes.push(attr);
     }
     complete(values)?;
@@ -123,6 +283,7 @@ pub(super) fn updated(doc: &CadDocument, h: Handle, values: Values) -> Result<En
     let ins = as_insert_mut(&mut next).ok_or("attributes require INSERT")?;
     let mut seen = HashSet::new();
     let mut changed = false;
+    let starts = template_starts(doc, ins, &values);
     for a in &mut ins.attributes {
         let tag = a.tag.to_uppercase();
         if !seen.insert(tag.clone()) {
@@ -133,8 +294,7 @@ pub(super) fn updated(doc: &CadDocument, h: Handle, values: Values) -> Result<En
                 return Err("constant attribute".into());
             }
             if a.value != value {
-                a.set_value(value);
-                a.common.raw_record = None;
+                replace_value(doc, a, value, starts.get(&tag).copied());
                 changed = true;
             }
         }
@@ -272,6 +432,7 @@ pub(super) fn updated_in_place(
     let ins_owner = ins.common.owner_handle;
     let mut seen = HashSet::new();
     let mut changed = false;
+    let starts = template_starts(doc, ins, &values);
     for a in &mut ins.attributes {
         let tag = a.tag.to_uppercase();
         if !seen.insert(tag.clone()) {
@@ -280,8 +441,7 @@ pub(super) fn updated_in_place(
         if let Some(value) = values.remove(&tag) {
             check_editable_attrib(doc, h, ins_owner, a, &value)?;
             if a.value != value {
-                a.set_value(value);
-                a.common.raw_record = None;
+                replace_value(doc, a, value, starts.get(&tag).copied());
                 changed = true;
             }
         }
@@ -293,4 +453,90 @@ pub(super) fn updated_in_place(
         ));
     }
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::writeback::near;
+
+    #[test]
+    fn centered_attribute_rotates_along_the_text_baseline_only() {
+        let doc = CadDocument::new();
+        let mut a = AttributeEntity::simple("TAG", "AA");
+        a.horizontal_alignment = HorizontalAlignment::Middle;
+        a.rotation = std::f64::consts::FRAC_PI_2;
+        a.insertion_point = Vector3::new(3., -8., 2.);
+        a.alignment_point = Vector3::new(0., 0., 2.);
+        replace_value(&doc, &mut a, "A".into(), None);
+        assert!(near(a.insertion_point, Vector3::new(3., -4., 2.)));
+        assert_eq!(a.alignment_point, Vector3::new(0., 0., 2.));
+    }
+
+    #[test]
+    fn centered_attribute_without_a_measurable_default_uses_text_scale() {
+        let doc = CadDocument::new();
+        let mut a = AttributeEntity::simple("TAG", "");
+        a.horizontal_alignment = HorizontalAlignment::Center;
+        a.height = 4.;
+        a.width_factor = 1.5;
+        a.text_generation_flags = 2; // Backwards
+        a.insertion_point = Vector3::new(0., -2., 0.);
+        replace_value(&doc, &mut a, "标签".into(), None);
+        assert_eq!(a.insertion_point, Vector3::new(6., -2., 0.));
+        // Left anchors at group 10; Aligned and Fit rescale instead of moving it.
+        for alignment in [
+            HorizontalAlignment::Left,
+            HorizontalAlignment::Aligned,
+            HorizontalAlignment::Fit,
+        ] {
+            a.horizontal_alignment = alignment;
+            assert_eq!(anchored_start(&doc, &a, &a.value, "X"), a.insertion_point);
+        }
+    }
+
+    #[test]
+    fn right_attribute_moves_its_start_by_the_whole_advance() {
+        let doc = CadDocument::new();
+        let mut a = AttributeEntity::simple("TAG", "AA");
+        a.horizontal_alignment = HorizontalAlignment::Right;
+        a.rotation = std::f64::consts::FRAC_PI_2;
+        a.insertion_point = Vector3::new(3., -16., 2.);
+        a.alignment_point = Vector3::new(0., 0., 2.);
+        replace_value(&doc, &mut a, "A".into(), None);
+        // The baseline runs along +Y; the perpendicular X offset of 3 stays.
+        assert!(near(a.insertion_point, Vector3::new(3., -8., 2.)));
+        assert_eq!(a.alignment_point, Vector3::new(0., 0., 2.));
+        replace_value(&doc, &mut a, "AAAA".into(), None);
+        assert!(near(a.insertion_point, Vector3::new(3., -32., 2.)));
+    }
+
+    #[test]
+    fn right_attribute_without_a_measurable_default_uses_the_whole_text_scale() {
+        let doc = CadDocument::new();
+        let mut a = AttributeEntity::simple("TAG", "");
+        a.horizontal_alignment = HorizontalAlignment::Right;
+        a.height = 4.;
+        a.width_factor = 1.5;
+        a.text_generation_flags = 2; // Backwards
+        a.insertion_point = Vector3::new(0., -2., 0.);
+        replace_value(&doc, &mut a, "标签".into(), None);
+        assert_eq!(a.insertion_point, Vector3::new(12., -2., 0.));
+    }
+
+    #[test]
+    fn anchored_start_keeps_group_10_for_unchanged_multiline_or_overflowing_values() {
+        let doc = CadDocument::new();
+        let mut a = AttributeEntity::simple("TAG", "AA");
+        a.horizontal_alignment = HorizontalAlignment::Right;
+        a.insertion_point = Vector3::new(-16., 0., 0.);
+        assert_eq!(anchored_start(&doc, &a, "AA", "AA"), a.insertion_point);
+        a.insertion_point = Vector3::new(-f64::MAX, 0., 0.);
+        a.alignment_point = Vector3::new(f64::MAX, 0., 0.);
+        assert_eq!(anchored_start(&doc, &a, "AA", "A"), a.insertion_point);
+        a.insertion_point = Vector3::new(-16., 0., 0.);
+        a.alignment_point = Vector3::ZERO;
+        a.is_multiline = true;
+        assert_eq!(anchored_start(&doc, &a, "AA", "A"), a.insertion_point);
+    }
 }
