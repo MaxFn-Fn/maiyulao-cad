@@ -240,9 +240,10 @@ impl TextIndex {
     }
 }
 
-/// Match one varying enclosed `Text` label per instance across an accepted closed-boundary block
+/// Match one enclosed `Text` label per instance across an accepted closed-boundary block
 /// cluster. Returns `Some(text_indices)` aligned 1-to-1 with `inst_bboxes_centroids` when every
-/// instance holds exactly one compatible text and at least two distinct values exist.
+/// instance holds exactly one compatible text (both varying tags like `M1`/`M2` and uniform tags
+/// like `GV`/`GV`).
 pub(super) fn match_cluster_varying_texts(
     text_idx: &TextIndex,
     inst_bboxes_centroids: &[([f64; 4], [f64; 2])],
@@ -265,7 +266,7 @@ pub(super) fn match_cluster_varying_texts(
         distinct_vals.insert(tc.value.as_str());
         matched.push(ti);
     }
-    if distinct_vals.len() < 2 {
+    if distinct_vals.is_empty() {
         return None;
     }
     let t0 = &text_idx.items[matched[0]];

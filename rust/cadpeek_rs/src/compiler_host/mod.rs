@@ -20,6 +20,7 @@ mod segment_relations;
 mod sketch_dm;
 mod sketch_solver;
 mod som_overlay;
+mod symbol_cluster;
 mod verify_deliverable;
 
 use crate::command_dispatch::{canonical_query_group, QueryFlagSpec};
@@ -77,6 +78,8 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "diff",
     "render",
     "renderContactSheet",
+    "detectSubViews",
+    "clusterSymbols",
     "create",
     "importPdf",
     "edit",
@@ -112,6 +115,8 @@ const NATIVE_METHODS: &[&str] = &[
     "diff",
     "render",
     "renderContactSheet",
+    "detectSubViews",
+    "clusterSymbols",
     "compileDrawing",
     "importPdf",
     "drawingCreate",
@@ -658,10 +663,34 @@ impl CadCompilerHost {
     fn try_neuro_symbolic(&self, method: &str, args: &[Value]) -> Option<Result<HostReturn, crate::CadError>> {
         match method {
             "renderContactSheet" => Some(self.call_render_contact_sheet(args)),
+            "detectSubViews" => Some(self.call_detect_sub_views(args)),
+            "clusterSymbols" => Some(self.call_cluster_symbols(args)),
             "verifyDeliverable" => Some(self.call_verify_deliverable(args)),
             "planGuidedEdit" => Some(self.call_plan_guided_edit(args)),
             _ => None,
         }
+    }
+
+    fn call_detect_sub_views(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let raw_in = req_arg_str(args, 0, "detectSubViews(path, opts?)").map_err(crate::CadError::from)?;
+        let pi = self.resolve_str(raw_in).map_err(crate::CadError::from)?;
+        symbol_cluster::detect_sub_views_in_process(&pi, args.get(1).and_then(Value::as_object))
+            .map(HostReturn::Json)
+    }
+
+    fn call_cluster_symbols(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let raw_in = req_arg_str(args, 0, "clusterSymbols(path, opts?)").map_err(crate::CadError::from)?;
+        let pi = self.resolve_str(raw_in).map_err(crate::CadError::from)?;
+        let opts = args.get(1).and_then(Value::as_object);
+        let raw_out = opts
+            .and_then(|o| o.get("out_path").or_else(|| o.get("outPath")))
+            .and_then(Value::as_str);
+        let resolved_out = match raw_out {
+            Some(s) => Some(self.resolve_str(s).map_err(crate::CadError::from)?),
+            None => None,
+        };
+        symbol_cluster::cluster_symbols_in_process(&pi, resolved_out.as_deref(), opts)
+            .map(HostReturn::Json)
     }
 
     fn call_plan_guided_edit(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {

@@ -287,6 +287,8 @@ declare namespace cad {
     /** source accepts a lineage ID or source_ref to highlight one entity in a PNG. */
     render(out: string, opts?: Opts): Result;
     renderContactSheet(items: ContactSheetItemSpec[], out: string, opts?: ContactSheetOpts): ContactSheetResult;
+    detectSubViews(opts?: { layout?: string; no_rotate?: boolean }): SubViewsResult;
+    clusterSymbols(opts?: ClusterSymbolsOpts): ClusterSymbolsResult;
     verifyDeliverable(checks: DeliverableChecks, opts?: DeliverableVerifyOpts): DeliverableVerificationResult;
     /** A PDF that decoded to nothing throws EMPTY_DRAWING unless allowEmptyPage is true. */
     saveAs(out: string, opts?: { allowPartialHybrid?: boolean; allowEmptyPage?: boolean; reencode?: true }): Result;
@@ -678,6 +680,54 @@ declare namespace cad {
   function render(path: string, out: string, opts?: Opts & { marks?: RenderMarkSpec[] }): Result;
   /** Render up to 64 world-space ROIs into a single numbered VLM contact sheet (<= max_kb). */
   function renderContactSheet(path: string, items: ContactSheetItemSpec[], out: string, opts?: ContactSheetOpts): ContactSheetResult;
+  interface SubViewItem {
+    id: string;
+    sub_view_id: number;
+    frame_id: number;
+    title: string | null;
+    bbox: BBox4;
+    width: number;
+    height: number;
+    inferred_scale: number | null;
+    entity_count: number;
+    text_count: number;
+    dims_count: number;
+  }
+  interface SubViewsResult {
+    ok: true;
+    file: string;
+    active_layout: string;
+    frame_count: number;
+    used_fallback_frame: boolean;
+    sub_view_count: number;
+    needs_ai_naming: boolean;
+    frames: any[];
+    sub_views: SubViewItem[];
+    marks: RenderMarkSpec[];
+    contact_sheet_items: ContactSheetItemSpec[];
+  }
+  interface ClusterSymbolsOpts {
+    out_path?: string;
+    outPath?: string;
+    include_anonymous?: boolean;
+  }
+  interface ClusterSymbolsResult {
+    ok: true;
+    file: string;
+    out_path: string | null;
+    blocks_recovered: number;
+    inserts_recovered: number;
+    attributes_recovered: number;
+    primitives_replaced: number;
+    exploded_clusters: Array<{ name: string; insert_count: number; entity_count: number; layer: string; sample_insert_handle: string; sample_bbox: BBox4; crop_bbox: BBox4; tag_counts?: Record<string, number> }>;
+    existing_inserts: Array<{ block_name: string; insert_count: number; layer: string; sample_bbox: BBox4; tag_counts?: Record<string, number> }>;
+    singleton_symbols: Array<{ handles: string[]; entity_count: number; layer: string; centroid: Pt; bbox: BBox4; crop_bbox: BBox4 }>;
+    contact_sheet_items: ContactSheetItemSpec[];
+  }
+  /** Detect real frames and frameless multi-view clusters, returning SoM marks and contact-sheet ROIs. */
+  function detectSubViews(path: string, opts?: { layout?: string; no_rotate?: boolean }): SubViewsResult;
+  /** Recover repeated exploded symbols (with uniform or varying TAG attributes) and summarize existing INSERT blocks. */
+  function clusterSymbols(path: string, opts?: ClusterSymbolsOpts): ClusterSymbolsResult;
   function create(spec: object, out: string, opts?: Opts): Result;
   /** Materialize one vector PDF page into AC1027 Model space. Scans require allowPartialHybrid.
    * For an unchanged Model export with trusted drawing units, pass the matching render result's

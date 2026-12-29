@@ -128,7 +128,7 @@ fn delete_handle_op(hex: &str) -> Value {
     json!({ "op": "delete", "handle_hex": hex })
 }
 
-fn entity_2d_bbox(doc: &CadDocument, e: &EntityType) -> Option<[f64; 4]> {
+pub(super) fn entity_2d_bbox(doc: &CadDocument, e: &EntityType) -> Option<[f64; 4]> {
     let mut stack = Vec::new();
     entity_2d_bbox_depth(doc, e, 0, &mut stack)
 }

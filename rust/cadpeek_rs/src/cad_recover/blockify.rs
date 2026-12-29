@@ -41,6 +41,8 @@ pub(crate) struct RecoveredBlockSummary {
     pub sample_insert_handle: String,
     pub sample_bbox: [f64; 4],
     pub crop_bbox: [f64; 4],
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tag_counts: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1151,6 +1153,7 @@ fn materialize_accepted_cluster(
 
     let mut sample_insert_handle = String::new();
     let mut created_inserts = 0usize;
+    let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
     for (idx_pos, (ci, pose)) in valid_insts.iter().enumerate() {
         let inst_cand = &ctx.cands[*ci];
         let mut ins = Insert::new(
@@ -1163,20 +1166,27 @@ fn materialize_accepted_cluster(
         let consumed_text = attdef_handle.zip(matched_texts.as_ref()).map(|(ad_h, t_idxs)| {
             let tc = &ctx.text_idx.items[t_idxs[idx_pos]];
             super::block_attrib::attach_tag_attrib_to_insert(doc, &mut ins, ad_h, &tc.snapshot);
-            tc.handle
+            (tc.handle, tc.value.trim().to_owned())
         });
         if let Ok(ins_h) = doc.add_entity(crate::expander::insert_entity(ins)) {
             ctx.recovery.derive(
                 doc,
                 ins_h,
-                inst_cand.handles.iter().copied().chain(consumed_text),
+                inst_cand
+                    .handles
+                    .iter()
+                    .copied()
+                    .chain(consumed_text.as_ref().map(|(h, _)| *h)),
             );
             if sample_insert_handle.is_empty() {
                 sample_insert_handle = format!("{:X}", ins_h.value());
             }
             created_inserts += 1;
             ctx.report.inserts_recovered += 1;
-            if let Some(th) = consumed_text {
+            if let Some((th, tag_val)) = consumed_text {
+                if !tag_val.is_empty() {
+                    *tag_counts.entry(tag_val).or_insert(0) += 1;
+                }
                 ctx.claimed.insert(th);
                 ctx.doomed.push(th);
                 ctx.report.attributes_recovered += 1;
@@ -1195,6 +1205,7 @@ fn materialize_accepted_cluster(
         sample_insert_handle,
         sample_bbox,
         crop_bbox,
+        tag_counts,
     });
     ctx.report.blocks_recovered += 1;
 }

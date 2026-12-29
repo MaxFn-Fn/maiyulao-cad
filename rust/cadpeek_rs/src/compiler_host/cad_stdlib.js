@@ -2510,6 +2510,13 @@ class DrawingDoc {
     const o = Object.assign({ layout: this.layout }, opts || {});
     return __native.renderContactSheet(this.path, items, out, o);
   }
+  detectSubViews(opts) {
+    const o = Object.assign({ layout: this.layout }, opts || {});
+    return __native.detectSubViews(this.path, o);
+  }
+  clusterSymbols(opts) {
+    return __native.clusterSymbols(this.path, opts || {});
+  }
   verifyDeliverable(checks, opts) {
     const o = Object.assign({ layout: this.layout }, opts || {});
     return verifyDeliverable(this.path, checks, o);
@@ -3656,6 +3663,8 @@ return {
   diff: function (a, b, opts) { return __native.diff(a, b, opts || {}); },
   render: function (path, out, opts) { return __native.render(path, out, opts || {}); },
   renderContactSheet: function (path, items, out, opts) { return __native.renderContactSheet(path, items, out, opts || {}); },
+  detectSubViews: function (path, opts) { return __native.detectSubViews(path, opts || {}); },
+  clusterSymbols: function (path, opts) { return __native.clusterSymbols(path, opts || {}); },
   create: function (spec, out, opts) { return __native.compileDrawing(spec, out, opts || {}); },
   importPdf: function (pdfPath, outPath, opts) { return __native.importPdf(pdfPath, outPath, opts || {}); },
   edit: function (path, tx, out, opts) { return __native.commitEdit(path, tx, out, opts || null); },
