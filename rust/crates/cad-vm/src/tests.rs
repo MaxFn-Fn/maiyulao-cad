@@ -1206,8 +1206,8 @@ fn typescript_enums_fold_constant_and_member_reference_initializers() {
             enum Self { One = 1, Three = Self.One * 3 }
             let calls = 0;
             function seed(): number { calls++; return 40; }
-            enum Computed { A = seed(), B, C = A + B, D }
-            enum Runtime { Base = 3, Scaled = Math.max(Base, 2) * 2, Next }
+            enum Computed { A = seed(), B = A + 1, C = A + B, D = Computed.C + 1 }
+            enum Runtime { Base = 3, Scaled = Math.max(Base, 2) * 2, Next = Scaled + 1 }
             enum NonFinite { Inf = 1 / 0, NegZero = -0, Nan = 0 / 0, AfterNeg = -1 >>> 0 }
             return {
                 shift: [Shift.A, Shift.B, Shift.C, Shift.D, Shift[3], Shift[-3]],
@@ -1219,7 +1219,7 @@ fn typescript_enums_fold_constant_and_member_reference_initializers() {
                 computed: [Computed.A, Computed.B, Computed.C, Computed.D,
                            Computed[40], Computed[82], calls],
                 runtime: [Runtime.Scaled, Runtime.Next, Runtime[7]],
-                nonFinite: [NonFinite.Inf > 1e308, 1 / NonFinite.NegZero === -1 / 0,
+                nonFinite: [NonFinite.Inf > 1e308, 1 / NonFinite.NegZero === 1 / 0,
                             NonFinite.Nan !== NonFinite.Nan, NonFinite.AfterNeg],
             };
             "#,
@@ -1236,17 +1236,44 @@ fn typescript_enums_fold_constant_and_member_reference_initializers() {
             "self": [3, "Three"],
             "computed": [40, 41, 81, 82, "A", "D", 1],
             "runtime": [6, 7, "Next"],
-            "nonFinite": [true, true, true, 4294967295],
+            // `tsc` folds -0 to 0; ToUint32(-1) is beyond i32, so the literal
+            // needs an explicit width.
+            "nonFinite": [true, true, true, 4_294_967_295_u32],
         })
     );
 
-    // Negative: a member without an initializer after a string member is
-    // TypeScript error 1061 and must not silently become 0.
-    let err = vm
-        .eval(r#"enum Bad { S = "s", T } return Bad.T;"#, &mut NoopHost)
-        .expect_err("an initializer-less member after a string member must fail");
-    assert_eq!(err.name, "SyntaxError");
-    assert!(err.message.contains("Enum member must have initializer: Bad.T"), "{err:?}");
+    // Negative: a member without an initializer after a string member or a
+    // computed member is TypeScript error 1061 (as `tsc` reports it) and must
+    // not silently become 0, NaN or undefined.
+    for (source, member) in [
+        (r#"enum Bad { S = "s", T } return Bad.T;"#, "Bad.T"),
+        (r#"enum Bad { S = `t${"s"}`, T } return Bad.T;"#, "Bad.T"),
+        ("enum Rt { A = Math.floor(1.5), B } return Rt.B;", "Rt.B"),
+        ("enum Rt { A = 1, B = [2].length, C, D = 4 } return Rt.D;", "Rt.C"),
+    ] {
+        let err = vm
+            .eval(source, &mut NoopHost)
+            .expect_err("an initializer-less member after a non-numeric constant must fail");
+        assert_eq!(err.name, "SyntaxError", "{source}");
+        assert!(
+            err.message.contains(&format!("Enum member must have initializer: {member}")),
+            "{source}: {err:?}"
+        );
+    }
+
+    // Boundary: the auto-increment keeps counting from any folded number,
+    // including negative, fractional and beyond-i32 constants.
+    let res = vm
+        .eval(
+            "enum Edge { Neg = -2, N1, Frac = 0.5, F1, Big = 2 ** 31, B1, Zero = -0, Z1 }
+             return [Edge.N1, Edge.F1, Edge.B1, Edge.Z1, Edge[-1], Edge[1.5], Edge[2147483649]];",
+            &mut NoopHost,
+        )
+        .expect("auto-increment after folded constants must execute");
+    assert_eq!(
+        res.value,
+        json!([-1, 1.5, 2_147_483_649_u32, 1, "N1", "F1", "B1"])
+    );
 }
 
 #[test]

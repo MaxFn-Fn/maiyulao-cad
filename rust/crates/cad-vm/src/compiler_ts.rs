@@ -496,8 +496,9 @@ enum EnumConst {
 /// What the previous member left behind for an initializer-less successor.
 enum EnumPrev {
     Const(EnumConst),
-    /// A computed member: its value only exists at runtime under this key.
-    Runtime(String),
+    /// A computed member: its value only exists at runtime, so `tsc` rejects
+    /// an initializer-less successor (TS1061) instead of guessing `+ 1`.
+    Runtime,
 }
 
 /// Lower `enum E { A, B = 1 << 1, C, D = "x", RW = B | C, X = f() }` the way
@@ -520,10 +521,11 @@ enum EnumPrev {
 /// Constant initializers (numeric/string literals, templates, parentheses,
 /// unary `+ - ~`, binary `+ - * / % ** << >> >>> & | ^`, and references to
 /// earlier constant members by bare name, `E.A` or `E["A"]`) are folded with
-/// ECMAScript number semantics and inlined. A member without an initializer
-/// takes the previous constant + 1, or `E[prev] + 1` at runtime after a
-/// computed member; after a string member it is a TypeScript error
-/// ("Enum member must have initializer"), raised when the enum is evaluated.
+/// ECMAScript number semantics and inlined; like `tsc`, a folded `-0` is
+/// emitted as `0`. A member without an initializer takes the previous
+/// constant + 1; after a string or a computed member it is TypeScript error
+/// TS1061 ("Enum member must have initializer"), raised when the enum is
+/// evaluated rather than silently becoming `0`, `NaN` or `undefined`.
 fn lower_enum_decl(decl: ast::TsEnumDecl) -> ast::Stmt {
     let span = decl.span;
     let enum_name = decl.id.sym.to_string();
@@ -563,30 +565,32 @@ fn lower_enum_decl(decl: ast::TsEnumDecl) -> ast::Stmt {
     let mut prev: Option<EnumPrev> = None;
     for (key, mspan, init) in members {
         let member_ref = || enum_member_expr(&enum_name, &key, mspan);
-        let folded = match &init {
-            Some(init) => eval_enum_const(init, &known, &enum_name),
+        // Ok: a constant folded at compile time; Err: a computed initializer.
+        let folded: Result<EnumConst, Box<ast::Expr>> = match init {
+            Some(init) => eval_enum_const(&init, &known, &enum_name).ok_or(init),
             None => match &prev {
-                None => Some(EnumConst::Num(0.0)),
-                Some(EnumPrev::Const(EnumConst::Num(n))) => Some(EnumConst::Num(n + 1.0)),
-                Some(EnumPrev::Const(EnumConst::Str(_))) => {
+                None => Ok(EnumConst::Num(0.0)),
+                Some(EnumPrev::Const(EnumConst::Num(n))) => Ok(EnumConst::Num(n + 1.0)),
+                Some(EnumPrev::Const(EnumConst::Str(_)) | EnumPrev::Runtime) => {
                     stmts.push(make_throw_syntax_error(
                         &format!("Enum member must have initializer: {enum_name}.{key}"),
                         mspan,
                     ));
                     break;
                 }
-                Some(EnumPrev::Runtime(_)) => None,
             },
         };
         match folded {
-            Some(EnumConst::Num(n)) => {
+            Ok(EnumConst::Num(n)) => {
+                // `tsc` prints folded constants as number literals, so -0 is 0.
+                let n = if n == 0.0 { 0.0 } else { n };
                 // E[E["K"] = n] = "K"
                 let forward = make_assign(member_ref(), make_number_expr(n, mspan), mspan);
                 stmts.push(enum_reverse_mapping(&enum_name, forward, &key, mspan));
                 known.insert(key.clone(), EnumConst::Num(n));
                 prev = Some(EnumPrev::Const(EnumConst::Num(n)));
             }
-            Some(EnumConst::Str(text)) => {
+            Ok(EnumConst::Str(text)) => {
                 // E["K"] = "text"
                 stmts.push(make_expr_stmt(
                     make_assign(member_ref(), make_str_expr(&text, mspan), mspan),
@@ -595,20 +599,9 @@ fn lower_enum_decl(decl: ast::TsEnumDecl) -> ast::Stmt {
                 known.insert(key.clone(), EnumConst::Str(text.clone()));
                 prev = Some(EnumPrev::Const(EnumConst::Str(text)));
             }
-            None => {
-                let value = match (init, &prev) {
-                    (Some(init), _) => *init,
-                    // E[prev] + 1 for a successor of a computed member.
-                    (None, Some(EnumPrev::Runtime(prev_key))) => ast::Expr::Bin(ast::BinExpr {
-                        span: mspan,
-                        op: ast::BinaryOp::Add,
-                        left: Box::new(enum_member_expr(&enum_name, prev_key, mspan)),
-                        right: Box::new(make_number_expr(1.0, mspan)),
-                    }),
-                    (None, _) => unreachable!("only a computed predecessor leaves no constant"),
-                };
-                // E["K"] = value;
-                stmts.push(make_expr_stmt(make_assign(member_ref(), value, mspan), mspan));
+            Err(init) => {
+                // E["K"] = init;
+                stmts.push(make_expr_stmt(make_assign(member_ref(), *init, mspan), mspan));
                 // if (typeof E["K"] !== "string") E[E["K"]] = "K";
                 stmts.push(ast::Stmt::If(ast::IfStmt {
                     span: mspan,
@@ -626,7 +619,7 @@ fn lower_enum_decl(decl: ast::TsEnumDecl) -> ast::Stmt {
                     alt: None,
                 }));
                 known.remove(&key);
-                prev = Some(EnumPrev::Runtime(key.clone()));
+                prev = Some(EnumPrev::Runtime);
             }
         }
         if bindings.contains(&key) {
