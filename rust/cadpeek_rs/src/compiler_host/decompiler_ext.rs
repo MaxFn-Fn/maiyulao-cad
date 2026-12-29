@@ -244,46 +244,73 @@ fn hatch_gradient(h: &acadrust::entities::Hatch, pattern: &str) -> Option<Value>
     accepts_hatch_gradient(pattern, &gradient).then_some(gradient)
 }
 
-/// What an extended entity carries besides its geometry: target receiver (`"d"`
-/// or `"b"`), explicit ACI color, and `stroke`, the `lineweight` / `linetype`
-/// options it sets itself (empty when both are ByLayer), as a JS option suffix.
-/// `width` / `widths` option of a wide LWPOLYLINE, read the way the renderer
-/// reads it: a non-zero `constant_width` wins over the vertex widths, and
-/// widths are drawn by absolute value. Empty for a thin polyline. `Err` when
-/// the widths cannot be written as stored (a non-finite width, or repeated
-/// vertices that `polyline` would merge), so the caller counts the loss.
-pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Result<String, ()> {
-    const THIN: f64 = 1e-6;
+/// Widths at or below this are drawn as a hairline, so an LWPOLYLINE whose
+/// widths all stay under it is thin and writes no `width` / `widths`.
+pub(super) const LWPOLYLINE_HAIRLINE_WIDTH: f64 = 1e-6;
+
+/// The stroke width an LWPOLYLINE is drawn with.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum LwPolylineWidth {
+    /// Every width is a hairline (or `constant_width` is NaN).
+    Thin,
+    /// A non-zero `constant_width`, by absolute value.
+    Constant(f64),
+    /// One `[start, end]` pair per stored vertex, by absolute value.
+    PerVertex(Vec<[f64; 2]>),
+}
+
+/// Classify an LWPOLYLINE's width the way the renderer reads it: a non-zero
+/// finite `constant_width` wins over the vertex widths, a NaN one draws a thin
+/// polyline, and widths are drawn by absolute value. `None` when a vertex width
+/// that would be drawn is not finite, so the widths cannot be written as stored.
+/// `code` (`lwpolyline_width_opt`) and the `entities` record (`record_stroke`)
+/// both read it from here, so the two never disagree.
+pub(super) fn lwpolyline_width(lp: &acadrust::entities::LwPolyline) -> Option<LwPolylineWidth> {
     let cw = lp.constant_width;
     if cw.is_nan() {
-        return Ok(String::new());
+        return Some(LwPolylineWidth::Thin);
     }
-    if cw.is_finite() && cw.abs() > THIN {
-        let w = finite_parameter(cw.abs()).ok_or(())?;
-        return Ok(format!(", width: {}", fmt_num(w)));
+    if cw.is_finite() && cw.abs() > LWPOLYLINE_HAIRLINE_WIDTH {
+        return Some(LwPolylineWidth::Constant(cw.abs()));
     }
-    if lp.vertices.iter().all(|v| v.start_width.abs() <= THIN && v.end_width.abs() <= THIN) {
-        return Ok(String::new());
+    let hairline = |w: f64| w.abs() <= LWPOLYLINE_HAIRLINE_WIDTH;
+    if lp.vertices.iter().all(|v| hairline(v.start_width) && hairline(v.end_width)) {
+        return Some(LwPolylineWidth::Thin);
     }
+    lp.vertices
+        .iter()
+        .map(|v| Some([finite_parameter(v.start_width.abs())?, finite_parameter(v.end_width.abs())?]))
+        .collect::<Option<Vec<[f64; 2]>>>()
+        .map(LwPolylineWidth::PerVertex)
+}
+
+/// `width` / `widths` option of a wide LWPOLYLINE (see `lwpolyline_width`).
+/// Empty for a thin polyline. `Err` when the widths cannot be written as
+/// stored (a non-finite width, or repeated vertices that `polyline` would
+/// merge), so the caller counts the loss.
+pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Result<String, ()> {
+    let pairs = match lwpolyline_width(lp).ok_or(())? {
+        LwPolylineWidth::Thin => return Ok(String::new()),
+        LwPolylineWidth::Constant(w) => return Ok(format!(", width: {}", fmt_num(w))),
+        LwPolylineWidth::PerVertex(pairs) => pairs,
+    };
     let pts: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.location.x, v.location.y]).collect();
     let bulges: Vec<f64> = lp.vertices.iter().map(|v| v.bulge).collect();
     let kept = super::decompiler::normalize_polyline(&pts, &bulges, lp.is_closed).ok_or(())?;
     if kept.0.len() != lp.vertices.len() {
         return Err(());
     }
-    let mut pairs = Vec::with_capacity(lp.vertices.len());
-    for v in &lp.vertices {
-        let s = finite_parameter(v.start_width.abs()).ok_or(())?;
-        let e = finite_parameter(v.end_width.abs()).ok_or(())?;
-        pairs.push(format!("[{}, {}]", fmt_num(s), fmt_num(e)));
-    }
+    let pairs: Vec<String> = pairs.iter().map(|[s, e]| format!("[{}, {}]", fmt_num(*s), fmt_num(*e))).collect();
     Ok(format!(", widths: [{}]", pairs.join(", ")))
 }
 
 /// Write the stroke an object sets itself onto its `entities` record:
 /// `lineweight` (1/100 mm, or "ByBlock"), `linetype` (its stored name),
 /// `linetype_scale` when not 1, and a wide LWPOLYLINE's `width` or `widths`.
-/// ByLayer, a scale of 1 and a thin polyline add nothing, as in `code`.
+/// ByLayer, a scale of 1 and a thin polyline add nothing, as in `code`. A
+/// value JSON cannot hold (a non-finite scale or width) is left off rather
+/// than written as `null`. `widths` keeps one pair per stored vertex, so it
+/// lines up with the record's `points` even where `code` cannot replay it.
 pub(super) fn record_stroke(e: &EntityType, rec: &mut Value) {
     use acadrust::types::LineWeight;
     let c = e.common();
@@ -296,21 +323,20 @@ pub(super) fn record_stroke(e: &EntityType, rec: &mut Value) {
     if !name.is_empty() && !name.eq_ignore_ascii_case("bylayer") {
         rec["linetype"] = json!(name);
     }
-    let s = c.linetype_scale;
-    if s.is_finite() && s > 0.0 && s != 1.0 {
+    if let Some(s) = finite_parameter(c.linetype_scale).filter(|&s| s > 0.0 && s != 1.0) {
         rec["linetype_scale"] = json!(s);
     }
     let EntityType::LwPolyline(lp) = e else { return };
-    const THIN: f64 = 1e-6;
-    let cw = lp.constant_width;
-    if cw.is_finite() && cw.abs() > THIN {
-        rec["width"] = json!(cw.abs());
-    } else if lp.vertices.iter().any(|v| v.start_width.abs() > THIN || v.end_width.abs() > THIN) {
-        let pairs: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.start_width.abs(), v.end_width.abs()]).collect();
-        rec["widths"] = json!(pairs);
+    match lwpolyline_width(lp) {
+        Some(LwPolylineWidth::Constant(w)) => rec["width"] = json!(w),
+        Some(LwPolylineWidth::PerVertex(pairs)) => rec["widths"] = json!(pairs),
+        Some(LwPolylineWidth::Thin) | None => {}
     }
 }
 
+/// What an extended entity carries besides its geometry: target receiver (`"d"`
+/// or `"b"`), explicit ACI color, and `stroke`, the `lineweight` / `linetype`
+/// options it sets itself (empty when both are ByLayer), as a JS option suffix.
 pub(super) struct ExtStyle<'a> {
     pub target: &'a str,
     pub color: Option<u8>,

@@ -2352,6 +2352,8 @@ d.text(0, 100, "A", { height: 5, linetype: "DASH_X" });
 d.polyline([[0, 150], [50, 150]], { width: 2 });
 d.polyline([[0, 200], [40, 200], [60, 230]], { widths: [[0, 4], [4, 0], [0, 0]] });
 d.ellipse([120, 50], 20, 10, { lineweight: "ByBlock" });
+d.line(0, 300, 100, 300, { linetype: "DASH_X", linetype_scale: 0.5 });
+d.polyline([[0, 320], [50, 320]], { width: 1.25 });
 d.save("stroke.dxf");
 const doc = cad.open("stroke.dxf", { layout: "Model", auto_rotate: false });
 const dec = doc.decompile();
@@ -2361,20 +2363,166 @@ return dec.entities;
         let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
         let ents = out["result"].as_array().expect("entities").clone();
         let of = |ty: &str, n: usize| ents.iter().filter(|e| e["type"] == ty).nth(n).cloned().unwrap_or_else(|| panic!("no {ty} #{n}: {ents:?}"));
+        // The records come back through the JS bridge, which hands a whole
+        // number back as `2`, not `2.0`: compare by numeric value.
         let line = of("line", 0);
-        assert_eq!((&line["lineweight"], &line["linetype"], &line["linetype_scale"]), (&json!(50), &json!("DASH_X"), &json!(2.0)), "{line}");
+        for (key, want) in [("lineweight", json!(50)), ("linetype", json!("DASH_X")), ("linetype_scale", json!(2.0))] {
+            assert!(json_num_eq(&line[key], &want), "{key}: {line}");
+        }
         let plain = of("line", 1);
         for key in ["lineweight", "linetype", "linetype_scale"] {
             assert!(plain.get(key).is_none(), "ByLayer and a scale of 1 add nothing: {plain}");
         }
-        assert_eq!(of("circle", 0)["lineweight"], json!(35));
+        let half = of("line", 2);
+        assert!(json_num_eq(&half["linetype_scale"], &json!(0.5)), "fractional scale: {half}");
+        assert!(half.get("lineweight").is_none(), "{half}");
+        assert!(json_num_eq(&of("circle", 0)["lineweight"], &json!(35)));
         assert_eq!(of("text", 0)["linetype"], json!("DASH_X"));
         let wide = of("polyline", 0);
-        assert_eq!(wide["width"], json!(2.0), "{wide}");
+        assert!(json_num_eq(&wide["width"], &json!(2.0)), "{wide}");
         assert!(wide.get("widths").is_none(), "{wide}");
-        assert_eq!(of("polyline", 1)["widths"], json!([[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]));
+        let tapered = of("polyline", 1);
+        assert!(json_num_eq(&tapered["widths"], &json!([[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]])), "{tapered}");
+        assert!(tapered.get("width").is_none(), "{tapered}");
+        let frac = of("polyline", 2);
+        assert!(json_num_eq(&frac["width"], &json!(1.25)), "{frac}");
         assert_eq!(of("ellipse", 0)["lineweight"], json!("ByBlock"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// JSON has a single number type (RFC 8259 §6), so `2` and `2.0` are the
+    /// same value. Numbers compare by exact `f64` value, everything else
+    /// structurally, so a test does not depend on whether a number crossed
+    /// the JS bridge.
+    fn json_num_eq(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+            (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_num_eq(p, q)),
+            (Value::Object(x), Value::Object(y)) => {
+                x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| json_num_eq(v, w)))
+            }
+            _ => a == b,
+        }
+    }
+
+    #[test]
+    fn json_num_eq_compares_numbers_by_value_only() {
+        assert!(json_num_eq(&json!(2), &json!(2.0)));
+        assert!(json_num_eq(&json!([[0, 4], {"w": 1}]), &json!([[0.0, 4.0], {"w": 1.0}])));
+        assert!(!json_num_eq(&json!(2.0), &json!(2.0_f64.next_up())), "exact value, no tolerance");
+        assert!(!json_num_eq(&json!(2), &json!(2.5)));
+        assert!(!json_num_eq(&json!(2), &json!("2")), "a string is not a number");
+        assert!(!json_num_eq(&json!([1, 2]), &json!([1, 2, 3])), "length matters");
+        assert!(!json_num_eq(&json!({"a": 1}), &json!({"a": 1, "b": 2})), "keys matter");
+        assert!(!json_num_eq(&json!({"a": 1}), &json!({"b": 1})));
+        assert!(!json_num_eq(&Value::Null, &json!(0)), "null is not zero");
+    }
+
+    #[test]
+    fn record_stroke_agrees_with_code_on_width_edges() {
+        use acadrust::entities::{LwPolyline, LwVertex};
+        use acadrust::types::Vector2;
+        use super::decompiler_ext::{lwpolyline_width, lwpolyline_width_opt, record_stroke, LwPolylineWidth, LWPOLYLINE_HAIRLINE_WIDTH};
+        let poly = |pts: &[[f64; 2]], (sw, ew): (f64, f64), cw: f64| {
+            let mut lp = LwPolyline::new();
+            for &[x, y] in pts {
+                let mut v = LwVertex::new(Vector2::new(x, y));
+                v.start_width = sw;
+                v.end_width = ew;
+                lp.vertices.push(v);
+            }
+            lp.constant_width = cw;
+            lp
+        };
+        let record = |lp: &LwPolyline| {
+            let mut rec = json!({"type": "polyline"});
+            record_stroke(&acadrust::EntityType::LwPolyline(lp.clone()), &mut rec);
+            rec
+        };
+        let seg = [[0.0, 0.0], [10.0, 0.0]];
+
+        // NaN constant width: drawn thin, so neither `code` nor the record carries a width.
+        let nan_cw = poly(&seg, (3.0, 3.0), f64::NAN);
+        assert_eq!(lwpolyline_width(&nan_cw), Some(LwPolylineWidth::Thin));
+        assert_eq!(lwpolyline_width_opt(&nan_cw).as_deref(), Ok(""));
+        let rec = record(&nan_cw);
+        assert!(rec.get("width").is_none() && rec.get("widths").is_none(), "{rec}");
+
+        // An infinite constant width falls back to the vertex widths.
+        let inf_cw = poly(&seg, (2.0, 2.0), f64::INFINITY);
+        assert_eq!(lwpolyline_width(&inf_cw), Some(LwPolylineWidth::PerVertex(vec![[2.0, 2.0], [2.0, 2.0]])));
+        assert_eq!(lwpolyline_width_opt(&inf_cw).as_deref(), Ok(", widths: [[2, 2], [2, 2]]"));
+        assert!(json_num_eq(&record(&inf_cw)["widths"], &json!([[2, 2], [2, 2]])));
+
+        // A negative constant width is drawn by absolute value and wins over the vertices.
+        let neg_cw = poly(&seg, (5.0, 5.0), -1.5);
+        assert_eq!(lwpolyline_width_opt(&neg_cw).as_deref(), Ok(", width: 1.5"));
+        let rec = record(&neg_cw);
+        assert_eq!(rec["width"], json!(1.5), "{rec}");
+        assert!(rec.get("widths").is_none(), "{rec}");
+
+        // Largest finite width survives unchanged.
+        assert_eq!(record(&poly(&seg, (0.0, 0.0), f64::MAX))["width"], json!(f64::MAX));
+
+        // A non-finite vertex width cannot be stored: `code` counts the loss and the
+        // record leaves the key off instead of writing `null`.
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let lp = poly(&seg, (2.0, bad), 0.0);
+            assert_eq!(lwpolyline_width(&lp), None, "{bad}");
+            assert_eq!(lwpolyline_width_opt(&lp), Err(()), "{bad}");
+            let rec = record(&lp);
+            assert!(rec.get("widths").is_none() && rec.get("width").is_none(), "{bad}: {rec}");
+            assert!(!rec.to_string().contains("null"), "{bad}: {rec}");
+        }
+
+        // The hairline threshold is inclusive: at it the polyline is thin, just above it is wide.
+        let at = poly(&seg, (LWPOLYLINE_HAIRLINE_WIDTH, -LWPOLYLINE_HAIRLINE_WIDTH), 0.0);
+        assert_eq!(lwpolyline_width(&at), Some(LwPolylineWidth::Thin));
+        assert!(record(&at).get("widths").is_none());
+        let above = LWPOLYLINE_HAIRLINE_WIDTH.next_up();
+        let lp = poly(&seg, (above, 0.0), 0.0);
+        assert_eq!(lwpolyline_width(&lp), Some(LwPolylineWidth::PerVertex(vec![[above, 0.0], [above, 0.0]])));
+        assert_eq!(record(&lp)["widths"], json!([[above, 0.0], [above, 0.0]]));
+        assert_eq!(lwpolyline_width(&poly(&seg, (0.0, 0.0), LWPOLYLINE_HAIRLINE_WIDTH)), Some(LwPolylineWidth::Thin));
+
+        // A repeated vertex blocks replay in `code`, but the record keeps one pair per
+        // stored vertex so `widths` still lines up with its `points`.
+        let dup = poly(&[[0.0, 0.0], [0.0, 0.0], [10.0, 0.0]], (-2.0, 2.0), 0.0);
+        assert_eq!(lwpolyline_width_opt(&dup), Err(()));
+        assert_eq!(record(&dup)["widths"], json!([[2.0, 2.0], [2.0, 2.0], [2.0, 2.0]]));
+
+        // An empty polyline is thin.
+        assert_eq!(lwpolyline_width(&LwPolyline::new()), Some(LwPolylineWidth::Thin));
+    }
+
+    #[test]
+    fn record_stroke_leaves_off_default_and_unwritable_stroke() {
+        use acadrust::entities::Line;
+        use acadrust::types::LineWeight;
+        let record = |weight: LineWeight, linetype: &str, scale: f64| {
+            let mut l = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+            l.common.line_weight = weight;
+            l.common.linetype = linetype.into();
+            l.common.linetype_scale = scale;
+            let mut rec = json!({"type": "line"});
+            decompiler_ext::record_stroke(&acadrust::EntityType::Line(l), &mut rec);
+            rec
+        };
+        for (weight, linetype) in [(LineWeight::ByLayer, "ByLayer"), (LineWeight::Default, "BYLAYER"), (LineWeight::ByLayer, "  "), (LineWeight::ByLayer, "")] {
+            let rec = record(weight, linetype, 1.0);
+            assert_eq!(rec, json!({"type": "line"}), "ByLayer, a blank name and a scale of 1 add nothing");
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0, -2.0] {
+            let rec = record(LineWeight::ByLayer, "ByLayer", bad);
+            assert!(rec.get("linetype_scale").is_none(), "{bad}: {rec}");
+            assert!(!rec.to_string().contains("null"), "{bad}: {rec}");
+        }
+        assert_eq!(record(LineWeight::ByLayer, "ByLayer", f64::MIN_POSITIVE)["linetype_scale"], json!(f64::MIN_POSITIVE));
+        assert_eq!(record(LineWeight::ByLayer, "ByLayer", 1.0_f64.next_up())["linetype_scale"], json!(1.0_f64.next_up()));
+        let rec = record(LineWeight::Value(0), " Continuous ", 1.0);
+        assert_eq!((&rec["lineweight"], &rec["linetype"]), (&json!(0), &json!("Continuous")), "0.00 mm is explicit; the name is trimmed");
+        assert_eq!(record(LineWeight::ByBlock, "ByBlock", 1.0)["lineweight"], json!("ByBlock"));
+        assert_eq!(record(LineWeight::Value(211), "ByBlock", 1.0)["linetype"], json!("ByBlock"));
     }
 
     #[test]
