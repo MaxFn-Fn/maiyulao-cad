@@ -9,6 +9,7 @@ mod drawing_session;
 mod edit_history;
 mod geometry_audit;
 mod geometry_ops;
+mod guided_edit;
 mod label_layout;
 mod log_guard;
 mod pdf_ai_handoff;
@@ -63,6 +64,8 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "CoachError",
     "Sketch",
     "ConstructionIR",
+    "WallGraph",
+    "RoomGraph",
     "snap",
     "open",
     "createHistory",
@@ -88,6 +91,8 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "solveSketch",
     "ir",
     "loadIR",
+    "wallGraph",
+    "roomGraph",
     "offsetPolygon",
     "booleanPolygons",
     "path",
@@ -117,6 +122,7 @@ const NATIVE_METHODS: &[&str] = &[
     "note",
     "assertProtected",
     "verifyDeliverable",
+    "planGuidedEdit",
     "solveSketch",
     "irCreate",
     "irLoad",
@@ -653,8 +659,16 @@ impl CadCompilerHost {
         match method {
             "renderContactSheet" => Some(self.call_render_contact_sheet(args)),
             "verifyDeliverable" => Some(self.call_verify_deliverable(args)),
+            "planGuidedEdit" => Some(self.call_plan_guided_edit(args)),
             _ => None,
         }
+    }
+
+    fn call_plan_guided_edit(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let raw_in = req_arg_str(args, 0, "planGuidedEdit(path, req)").map_err(crate::CadError::from)?;
+        let req = args.get(1).ok_or_else(|| crate::CadError::invalid_args("planGuidedEdit requires request object"))?;
+        let pi = self.resolve_str(raw_in).map_err(crate::CadError::from)?;
+        guided_edit::plan_guided_edit_in_process(&pi, req).map(HostReturn::Json)
     }
 
     fn call_verify_deliverable(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {

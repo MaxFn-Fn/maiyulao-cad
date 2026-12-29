@@ -2365,6 +2365,35 @@ class EditTransaction {
     });
   }
 
+  _guided(mode, targets, toPt, opts) {
+    const items = __normalizeTargets(targets);
+    if (items.length === 0) {
+      throw new CoachError("COACH_INVALID_TARGET", mode + "Guided requires at least one target handle");
+    }
+    const dest = __checkPt(toPt, mode + "Guided.to");
+    const o = opts || {};
+    const req = {
+      mode: mode,
+      handles: items.map(function (it) { return it.handle_hex; }),
+      to: dest,
+    };
+    if (o.close_jambs !== undefined) req.close_jambs = !!o.close_jambs;
+    if (o.preserve_hand !== undefined) req.preserve_hand = !!o.preserve_hand;
+    const plan = __native.planGuidedEdit(this._path, req);
+    const self = this;
+    return this._withStep(function () {
+      for (let i = 0; i < plan.operations.length; i++) {
+        const op = plan.operations[i];
+        if (op.id) self._aliases.add(op.id);
+        self._ops.push(op);
+      }
+      return self;
+    });
+  }
+
+  moveGuided(targets, toPt, opts) { return this._guided("move", targets, toPt, opts); }
+  copyGuided(targets, toPt, opts) { return this._guided("copy", targets, toPt, opts); }
+
   protect(opts) {
     const self = this;
     return this._withStep(function () {
@@ -3257,6 +3286,351 @@ function openHistory(targetPath, opts) {
   return new EditHistory(targetPath, journalDir, st);
 }
 
+class WallGraph {
+  constructor(opts) {
+    const o = opts || {};
+    this._defaultThickness = __isFiniteNum(o.thickness) && o.thickness > 0 ? o.thickness : 200;
+    this._wallLayer = typeof o.wall_layer === "string" && o.wall_layer ? o.wall_layer : "A-WALL";
+    this._openingLayer = typeof o.opening_layer === "string" && o.opening_layer ? o.opening_layer : "A-DOOR";
+    this._dimLayer = typeof o.dim_layer === "string" && o.dim_layer ? o.dim_layer : "A-DIM";
+    this._walls = [];
+    this._wallById = {};
+    this._openings = [];
+    this._obstacles = [];
+    this._nextId = 1;
+  }
+
+  addWall(from, to, opts) {
+    const p0 = __checkPt(from, "WallGraph.addWall.from");
+    const p1 = __checkPt(to, "WallGraph.addWall.to");
+    const dx = p1[0] - p0[0];
+    const dy = p1[1] - p0[1];
+    const len = Math.hypot(dx, dy);
+    if (len <= 1e-6) {
+      throw new CoachError("COACH_INVALID_WALL", "Wall length must be > 0");
+    }
+    const o = opts || {};
+    const id = typeof o.id === "string" && o.id ? o.id : "W" + this._nextId++;
+    const wall = {
+      id: id,
+      from: p0,
+      to: p1,
+      len: len,
+      ux: dx / len,
+      uy: dy / len,
+      thickness: __isFiniteNum(o.thickness) && o.thickness > 0 ? o.thickness : this._defaultThickness,
+      layer: typeof o.layer === "string" && o.layer ? o.layer : this._wallLayer,
+      exterior: o.exterior === true,
+    };
+    this._walls.push(wall);
+    this._wallById[id] = wall;
+    return id;
+  }
+
+  placeOpening(wallId, spec) {
+    const w = this._wallById[wallId];
+    if (!w) {
+      throw new CoachError("COACH_INVALID_WALL", "Unknown wall id: " + wallId);
+    }
+    const s = spec || {};
+    const width = __checkPos(s.width, "opening.width");
+    const offset = __isFiniteNum(s.offset) ? s.offset : (w.len - width) * 0.5;
+    if (offset < -1e-4 || offset + width > w.len + 1e-4) {
+      throw new CoachError("COACH_OPENING_OUT_OF_BOUNDS", "Opening exceeds wall " + wallId);
+    }
+    const opening = {
+      wall_id: wallId,
+      kind: s.kind === "window" ? "window" : (s.kind === "block" ? "block" : "door"),
+      offset: offset,
+      width: width,
+      swing: s.swing === "right" ? "right" : "left",
+      flip: s.flip === true ? -1 : 1,
+      block: typeof s.block === "string" ? s.block : null,
+      layer: typeof s.layer === "string" && s.layer ? s.layer : (s.kind === "window" ? "A-WINDOW" : this._openingLayer),
+    };
+    this._openings.push(opening);
+    return opening;
+  }
+
+  addObstacle(bbox, label) {
+    if (!Array.isArray(bbox) || bbox.length !== 4) {
+      throw new CoachError("COACH_INVALID_OBSTACLE", "addObstacle expects [xmin, ymin, xmax, ymax]");
+    }
+    this._obstacles.push({ bbox: bbox.slice(), label: label || "" });
+    return this;
+  }
+
+  _wallRect(w, s0, s1, extraHalf) {
+    const t = w.thickness * 0.5 + (extraHalf || 0);
+    const nx = -w.uy * t;
+    const ny = w.ux * t;
+    const ax = w.from[0] + w.ux * s0;
+    const ay = w.from[1] + w.uy * s0;
+    const bx = w.from[0] + w.ux * s1;
+    const by = w.from[1] + w.uy * s1;
+    return [
+      [ax - nx, ay - ny],
+      [bx - nx, by - ny],
+      [bx + nx, by + ny],
+      [ax + nx, ay + ny],
+    ];
+  }
+
+  _doorSwingBox(w, op) {
+    const hx = op.swing === "left" ? w.from[0] + w.ux * op.offset : w.from[0] + w.ux * (op.offset + op.width);
+    const hy = op.swing === "left" ? w.from[1] + w.uy * op.offset : w.from[1] + w.uy * (op.offset + op.width);
+    const dirSign = op.swing === "left" ? 1 : -1;
+    const lx = hx + w.ux * dirSign * op.width;
+    const ly = hy + w.uy * dirSign * op.width;
+    const sx = hx - w.uy * op.flip * op.width;
+    const sy = hy + w.ux * op.flip * op.width;
+    const xs = [hx, lx, sx];
+    const ys = [hy, ly, sy];
+    return [Math.min.apply(null, xs), Math.min.apply(null, ys), Math.max.apply(null, xs), Math.max.apply(null, ys)];
+  }
+
+  checkCollisions() {
+    const collisions = [];
+    const swings = [];
+    for (let i = 0; i < this._openings.length; i++) {
+      const op = this._openings[i];
+      if (op.kind !== "door") continue;
+      const w = this._wallById[op.wall_id];
+      const box = this._doorSwingBox(w, op);
+      swings.push({ idx: i, wall_id: op.wall_id, box: box });
+      for (let k = 0; k < this._obstacles.length; k++) {
+        const ob = this._obstacles[k].bbox;
+        if (box[0] < ob[2] && box[2] > ob[0] && box[1] < ob[3] && box[3] > ob[1]) {
+          collisions.push({ kind: "door_vs_obstacle", opening: i, wall_id: op.wall_id, obstacle: this._obstacles[k].label || k });
+        }
+      }
+    }
+    for (let i = 0; i < swings.length; i++) {
+      for (let j = i + 1; j < swings.length; j++) {
+        const a = swings[i].box;
+        const b = swings[j].box;
+        if (a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]) {
+          collisions.push({ kind: "door_vs_door", a: swings[i].wall_id, b: swings[j].wall_id });
+        }
+      }
+    }
+    return { ok: collisions.length === 0, collisions: collisions };
+  }
+
+  build() {
+    const wallStrips = this._walls.map((w) => this._wallRect(w, -w.thickness * 0.5, w.len + w.thickness * 0.5, 0));
+    const fused = wallStrips.length > 0 ? booleanPolygons("union", wallStrips, []) : { polygons: [], area: 0, perimeter: 0 };
+    const cuts = this._openings.map((op) => {
+      const w = this._wallById[op.wall_id];
+      return this._wallRect(w, op.offset, op.offset + op.width, 1.0);
+    });
+    const wallsOut = cuts.length > 0 ? booleanPolygons("difference", fused, cuts) : fused;
+    return {
+      walls: wallsOut,
+      openings: this._openings.slice(),
+      collisions: this.checkCollisions(),
+    };
+  }
+
+  emitTo(target, opts) {
+    const o = opts || {};
+    const built = this.build();
+    const polys = built.walls.polygons || [];
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i < polys.length; i++) {
+      const ext = polys[i].exterior || [];
+      if (ext.length >= 3) {
+        target.polyline(ext, { closed: true, layer: this._wallLayer });
+        for (let p = 0; p < ext.length; p++) {
+          if (ext[p][0] < minX) minX = ext[p][0];
+          if (ext[p][1] < minY) minY = ext[p][1];
+          if (ext[p][0] > maxX) maxX = ext[p][0];
+          if (ext[p][1] > maxY) maxY = ext[p][1];
+        }
+      }
+      const holes = polys[i].holes || [];
+      for (let h = 0; h < holes.length; h++) {
+        if (holes[h].length >= 3) target.polyline(holes[h], { closed: true, layer: this._wallLayer });
+      }
+    }
+    for (let i = 0; i < this._openings.length; i++) {
+      const op = this._openings[i];
+      const w = this._wallById[op.wall_id];
+      const pStart = [w.from[0] + w.ux * op.offset, w.from[1] + w.uy * op.offset];
+      const pEnd = [w.from[0] + w.ux * (op.offset + op.width), w.from[1] + w.uy * (op.offset + op.width)];
+      if (op.kind === "window") {
+        target.line(pStart[0], pStart[1], pEnd[0], pEnd[1], { layer: op.layer });
+        const d = w.thickness * 0.25;
+        target.line(pStart[0] - w.uy * d, pStart[1] + w.ux * d, pEnd[0] - w.uy * d, pEnd[1] + w.ux * d, { layer: op.layer });
+        target.line(pStart[0] + w.uy * d, pStart[1] - w.ux * d, pEnd[0] + w.uy * d, pEnd[1] - w.ux * d, { layer: op.layer });
+      } else if (op.kind === "block" && op.block) {
+        const mid = [(pStart[0] + pEnd[0]) * 0.5, (pStart[1] + pEnd[1]) * 0.5];
+        target.insert(op.block, mid[0], mid[1], { rotation_deg: Math.atan2(w.uy, w.ux) * 180 / Math.PI, layer: op.layer });
+      } else {
+        const hinge = op.swing === "left" ? pStart : pEnd;
+        const leafEnd = [hinge[0] - w.uy * op.flip * op.width, hinge[1] + w.ux * op.flip * op.width];
+        target.line(hinge[0], hinge[1], leafEnd[0], leafEnd[1], { layer: op.layer });
+        const baseDeg = Math.atan2(op.swing === "left" ? w.uy : -w.uy, op.swing === "left" ? w.ux : -w.ux) * 180 / Math.PI;
+        const leafDeg = Math.atan2(leafEnd[1] - hinge[1], leafEnd[0] - hinge[0]) * 180 / Math.PI;
+        let dAng = ((leafDeg - baseDeg + 540) % 360) - 180;
+        const a0 = dAng >= 0 ? baseDeg : leafDeg;
+        const a1 = dAng >= 0 ? leafDeg : baseDeg;
+        target.arc(hinge[0], hinge[1], op.width, a0, a1, { layer: op.layer });
+      }
+    }
+    if (o.dimensions === true && isFinite(minX) && maxX > minX && maxY > minY) {
+      const off = Math.max(400, this._defaultThickness * 3);
+      target.linearDim([minX, minY], [maxX, minY], { offset: -off, layer: this._dimLayer });
+      target.linearDim([maxX, minY], [maxX, maxY], { offset: off, layer: this._dimLayer });
+    }
+    return built;
+  }
+}
+
+class RoomGraph {
+  constructor(opts) {
+    const o = opts || {};
+    this._thickness = __isFiniteNum(o.thickness) && o.thickness > 0 ? o.thickness : 200;
+    this._rooms = [];
+    this._roomById = {};
+    this._doors = [];
+    this._windows = [];
+  }
+
+  addRoom(id, spec) {
+    if (typeof id !== "string" || !id) {
+      throw new CoachError("COACH_INVALID_ROOM", "Room id must be a non-empty string");
+    }
+    const s = spec || {};
+    const x = __isFiniteNum(s.x) ? s.x : 0;
+    const y = __isFiniteNum(s.y) ? s.y : 0;
+    const w = __checkPos(s.w, "room.w");
+    const h = __checkPos(s.h, "room.h");
+    const room = { id: id, label: s.label || id, x: x, y: y, w: w, h: h };
+    this._rooms.push(room);
+    this._roomById[id] = room;
+    return this;
+  }
+
+  connect(roomA, roomB, spec) {
+    if (!this._roomById[roomA] || !this._roomById[roomB]) {
+      throw new CoachError("COACH_INVALID_ROOM", "Unknown room in connect(" + roomA + ", " + roomB + ")");
+    }
+    const s = spec || {};
+    this._doors.push({ a: roomA, b: roomB, width: __checkPos(s.width || 900, "door.width"), swing: s.swing || "left" });
+    return this;
+  }
+
+  addWindow(roomId, side, spec) {
+    if (!this._roomById[roomId]) {
+      throw new CoachError("COACH_INVALID_ROOM", "Unknown room id: " + roomId);
+    }
+    const s = spec || {};
+    this._windows.push({ room: roomId, side: side || "south", width: __checkPos(s.width || 1200, "window.width") });
+    return this;
+  }
+
+  _sharedSegment(ra, rb) {
+    const eps = 1e-3;
+    if (Math.abs((ra.x + ra.w) - rb.x) <= eps || Math.abs((rb.x + rb.w) - ra.x) <= eps) {
+      const x = Math.abs((ra.x + ra.w) - rb.x) <= eps ? rb.x : ra.x;
+      const y0 = Math.max(ra.y, rb.y);
+      const y1 = Math.min(ra.y + ra.h, rb.y + rb.h);
+      if (y1 - y0 > eps) return { from: [x, y0], to: [x, y1], len: y1 - y0 };
+    }
+    if (Math.abs((ra.y + ra.h) - rb.y) <= eps || Math.abs((rb.y + rb.h) - ra.y) <= eps) {
+      const y = Math.abs((ra.y + ra.h) - rb.y) <= eps ? rb.y : ra.y;
+      const x0 = Math.max(ra.x, rb.x);
+      const x1 = Math.min(ra.x + ra.w, rb.x + rb.w);
+      if (x1 - x0 > eps) return { from: [x0, y], to: [x1, y], len: x1 - x0 };
+    }
+    return null;
+  }
+
+  validateConnectivity() {
+    if (this._rooms.length === 0) return { ok: false, connectivity_ratio: 0, unreachable: [] };
+    const adj = {};
+    for (let i = 0; i < this._rooms.length; i++) adj[this._rooms[i].id] = [];
+    for (let i = 0; i < this._doors.length; i++) {
+      const d = this._doors[i];
+      if (!this._sharedSegment(this._roomById[d.a], this._roomById[d.b])) {
+        return { ok: false, connectivity_ratio: 0, error: "Rooms " + d.a + " and " + d.b + " do not share a wall" };
+      }
+      adj[d.a].push(d.b);
+      adj[d.b].push(d.a);
+    }
+    const seen = new Set([this._rooms[0].id]);
+    const queue = [this._rooms[0].id];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      for (let i = 0; i < adj[cur].length; i++) {
+        const nxt = adj[cur][i];
+        if (!seen.has(nxt)) { seen.add(nxt); queue.push(nxt); }
+      }
+    }
+    const unreachable = this._rooms.filter((r) => !seen.has(r.id)).map((r) => r.id);
+    const ratio = seen.size / this._rooms.length;
+    return { ok: unreachable.length === 0, connectivity_ratio: ratio, unreachable: unreachable };
+  }
+
+  toWallGraph() {
+    const conn = this.validateConnectivity();
+    if (!conn.ok) {
+      throw new CoachError("COACH_ROOM_GRAPH_DISCONNECTED", "RoomGraph failed connectivity validation", conn);
+    }
+    const wg = new WallGraph({ thickness: this._thickness });
+    const edgeMap = {};
+    const addEdge = (a, b) => {
+      const key = a[0] < b[0] || (a[0] === b[0] && a[1] < b[1])
+        ? a[0].toFixed(2) + "," + a[1].toFixed(2) + "|" + b[0].toFixed(2) + "," + b[1].toFixed(2)
+        : b[0].toFixed(2) + "," + b[1].toFixed(2) + "|" + a[0].toFixed(2) + "," + a[1].toFixed(2);
+      if (edgeMap[key]) return edgeMap[key];
+      const wid = wg.addWall(a, b);
+      edgeMap[key] = wid;
+      return wid;
+    };
+    for (let i = 0; i < this._rooms.length; i++) {
+      const r = this._rooms[i];
+      const p00 = [r.x, r.y], p10 = [r.x + r.w, r.y], p11 = [r.x + r.w, r.y + r.h], p01 = [r.x, r.y + r.h];
+      r._south = addEdge(p00, p10);
+      r._east = addEdge(p10, p11);
+      r._north = addEdge(p01, p11);
+      r._west = addEdge(p00, p01);
+    }
+    for (let i = 0; i < this._doors.length; i++) {
+      const d = this._doors[i];
+      const seg = this._sharedSegment(this._roomById[d.a], this._roomById[d.b]);
+      if (seg) {
+        const wid = addEdge(seg.from, seg.to);
+        wg.placeOpening(wid, { kind: "door", width: d.width, offset: (seg.len - d.width) * 0.5, swing: d.swing });
+      }
+    }
+    for (let i = 0; i < this._windows.length; i++) {
+      const win = this._windows[i];
+      const r = this._roomById[win.room];
+      const wid = win.side === "north" ? r._north : (win.side === "east" ? r._east : (win.side === "west" ? r._west : r._south));
+      wg.placeOpening(wid, { kind: "window", width: win.width });
+    }
+    return wg;
+  }
+
+  emitTo(target, opts) {
+    const wg = this.toWallGraph();
+    const res = wg.emitTo(target, opts);
+    const labelH = Math.max(150, this._thickness * 1.1);
+    for (let i = 0; i < this._rooms.length; i++) {
+      const r = this._rooms[i];
+      const areaM2 = ((r.w * r.h) / 1e6).toFixed(2);
+      target.text(r.x + r.w * 0.5, r.y + r.h * 0.5, r.label + " " + areaM2 + "m2", {
+        height: labelH,
+        align: "center",
+        layer: "A-TEXT",
+      });
+    }
+    return res;
+  }
+}
+
 return {
   Drawing: Drawing,
   EditTransaction: EditTransaction,
@@ -3266,6 +3640,8 @@ return {
   CoachError: CoachError,
   Sketch: Sketch,
   ConstructionIR: ConstructionIR,
+  WallGraph: WallGraph,
+  RoomGraph: RoomGraph,
   snap: snap,
   open: function (path, opts) {
     __checkKeys("open", opts, ["layout", "auto_rotate", "include_hidden", "include_hidden_layers", "max_file_bytes"]);
@@ -3296,6 +3672,8 @@ return {
   solveSketch: function (spec) { return __native.solveSketch(spec); },
   ir: function (opts) { return new ConstructionIR(opts); },
   loadIR: function (json) { return new ConstructionIR(__native.irLoad(json)); },
+  wallGraph: function (opts) { return new WallGraph(opts); },
+  roomGraph: function (opts) { return new RoomGraph(opts); },
   offsetPolygon: offsetPolygon,
   booleanPolygons: booleanPolygons,
   path: function (startPt) { return new Path(startPt); },

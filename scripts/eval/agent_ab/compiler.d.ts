@@ -461,6 +461,8 @@ declare namespace cad {
     renameBlock(oldName: string, newName: string): this;
     blockify(name: string, targets: TargetRef | TargetRef[], opts?: { base_point?: Pt; layer?: string; id?: string }): this;
     replaceStrokesWithText(targets: TargetRef | TargetRef[], x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
+    moveGuided(targets: TargetRef | TargetRef[], toPt: Pt, opts?: GuidedEditOpts): this;
+    copyGuided(targets: TargetRef | TargetRef[], toPt: Pt, opts?: GuidedEditOpts): this;
     set(target: TargetRef, patch: Opts): this;
     setDynamicParams(target: TargetRef, params: Record<string, string | number | boolean>): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
@@ -809,6 +811,30 @@ declare namespace cad {
     metrics: { visible_entities: number; dim_count: number; overridden_dim_count: number; text_overlap_count: number; loop_count: number; total_net_area: number };
     next_action_hint: string;
   }
+  interface GuidedEditOpts {
+    close_jambs?: boolean;
+    preserve_hand?: boolean;
+  }
+  class WallGraph {
+    constructor(opts?: { thickness?: number; wall_layer?: string; opening_layer?: string; dim_layer?: string });
+    addWall(from: Pt, to: Pt, opts?: { id?: string; thickness?: number; layer?: string; exterior?: boolean }): string;
+    placeOpening(wallId: string, spec: { kind?: "door" | "window" | "block"; offset?: number; width: number; swing?: "left" | "right"; flip?: boolean; block?: string; layer?: string }): object;
+    addObstacle(bbox: BBox4, label?: string): this;
+    checkCollisions(): { ok: boolean; collisions: object[] };
+    build(): { walls: BooleanPolygonsResult; openings: object[]; collisions: { ok: boolean; collisions: object[] } };
+    emitTo(target: Drawing | EditTransaction, opts?: { dimensions?: boolean }): object;
+  }
+  class RoomGraph {
+    constructor(opts?: { thickness?: number });
+    addRoom(id: string, spec: { label?: string; x: number; y: number; w: number; h: number }): this;
+    connect(roomA: string, roomB: string, spec?: { width?: number; swing?: "left" | "right" }): this;
+    addWindow(roomId: string, side?: "north" | "south" | "east" | "west", spec?: { width?: number }): this;
+    validateConnectivity(): { ok: boolean; connectivity_ratio: number; unreachable?: string[]; error?: string };
+    toWallGraph(): WallGraph;
+    emitTo(target: Drawing | EditTransaction, opts?: { dimensions?: boolean }): object;
+  }
+  function wallGraph(opts?: { thickness?: number; wall_layer?: string; opening_layer?: string; dim_layer?: string }): WallGraph;
+  function roomGraph(opts?: { thickness?: number }): RoomGraph;
   /** Deterministic Measure-Then-Claim gate validating dimensions, text collisions, closed loops, blocks, and axis spans. */
   function verifyDeliverable(path: string, checks: DeliverableChecks, opts?: DeliverableVerifyOpts): DeliverableVerificationResult;
   /** Alias for `cad.dts()`. */
