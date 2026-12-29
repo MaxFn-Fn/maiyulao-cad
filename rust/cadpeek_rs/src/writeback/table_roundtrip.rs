@@ -20,17 +20,20 @@
 //! annotation storage. Remove this module once acadrust drops them itself.
 //!
 //! A carrier is dropped only when the table record already holds all it
-//! carries: a whole table (not broken into parts drawn by further tables)
-//! whose content and geometry objects belong to the record and match the table
-//! row for row and cell for cell, as the reader merged them. Any other carrier
-//! is written as it is, since dropping it would lose what the record cannot
-//! hold. The (possibly empty) extension dictionary stays on the table, as
-//! acadrust keeps it for a table style.
+//! carries: a table that draws all its rows (a whole one, or a broken one
+//! whose breaks the record holds and that lists no further tables drawing its
+//! parts), whose section points to nothing but its content and geometry
+//! object, each at most once, and whose content and geometry objects belong to
+//! the record and match the table row for row and cell for cell, as the reader
+//! merged them. Any other carrier is written as it is, since dropping it would
+//! lose what the record cannot hold or leave an object pointing nowhere. The
+//! (possibly empty) extension dictionary stays on the table, as acadrust keeps
+//! it for a table style.
 
 use crate::CadError;
 use acadrust::{
     entities::Table,
-    objects::{DataObjectData, ObjectType, XRecordEntry, XRecordValue},
+    objects::{DataObjectData, ObjectType, XRecordEntry},
     CadDocument, DxfVersion, EntityType, Handle,
 };
 use std::collections::HashMap;
@@ -87,8 +90,51 @@ fn same_shape(table: &Table, content: &Table) -> bool {
             .all(|(a, b)| a.cells.len() == b.cells.len())
 }
 
+/// The objects a table's section points to, by code: its content (360) and
+/// geometry (361) object, a null pointer standing for none. The reader merges
+/// the first of each. A second one, or a pointer of any other kind (the 330
+/// part list of a broken table among them), names an object the table record
+/// cannot hold, which would point nowhere or be owned by nothing once the
+/// section goes.
+fn section_targets(entries: &[XRecordEntry]) -> Option<Vec<(i32, Handle)>> {
+    let mut targets: Vec<(i32, Handle)> = Vec::new();
+    for entry in entries {
+        let pointer = matches!(entry.code, 360 | 361);
+        let Some(target) = entry.value.as_handle() else {
+            if pointer {
+                return None;
+            }
+            continue;
+        };
+        if !pointer || targets.iter().any(|(code, _)| *code == entry.code) {
+            return None;
+        }
+        targets.push((entry.code, target));
+    }
+    targets.retain(|(_, target)| !target.is_null());
+    Some(targets)
+}
+
+/// A broken table (70 = 1; 2 for a whole one) whose record holds no breaks of
+/// its own may have further tables draw rows it does not have, as acadrust's
+/// DXF writer reads it (`prepare_table_entity_roundtrip`). One whose record
+/// holds its breaks draws all its rows, and an R2010+ table record keeps
+/// those breaks itself.
+fn has_parts(table: &Table, entries: &[XRecordEntry]) -> bool {
+    let flag = entries
+        .iter()
+        .find(|entry| entry.code == 70)
+        .and_then(|entry| entry.value.as_i32());
+    flag == Some(1) && table.break_options.is_empty() && table.break_ranges.len() <= 1
+}
+
 /// The carrier of `table` when the table record holds everything it carries.
-fn carrier(doc: &CadDocument, table: &Table) -> Option<Carrier> {
+/// `fields_of` lists the fields each object owns.
+fn carrier(
+    doc: &CadDocument,
+    table: &Table,
+    fields_of: &HashMap<Handle, Vec<Handle>>,
+) -> Option<Carrier> {
     let handle = table.common.handle;
     let dictionary = doc.extension_dictionary_handle(handle)?;
     let Some(ObjectType::Dictionary(entries)) = doc.objects.get(&dictionary) else {
@@ -107,23 +153,11 @@ fn carrier(doc: &CadDocument, table: &Table) -> Option<Carrier> {
         return None;
     }
     let entries = &xrecord.entries[range];
-    // A broken table (70 = 1) lists the further tables drawing its parts
-    // (330), and its content has the rows of all of them.
-    let broken = entries.iter().any(|entry| {
-        entry.code == 330 || (entry.code == 70 && entry.value == XRecordValue::Int16(1))
-    });
-    if broken {
+    if has_parts(table, entries) {
         return None;
     }
     let mut owned = Vec::new();
-    for code in [360, 361] {
-        let Some(entry) = entries.iter().find(|entry| entry.code == code) else {
-            continue;
-        };
-        let target = entry.value.as_handle()?;
-        if target.is_null() {
-            continue;
-        }
+    for (code, target) in section_targets(entries)? {
         let merged = match (code, doc.objects.get(&target)) {
             (360, Some(ObjectType::TableContent(content))) => {
                 content.common.owner_handle == record
@@ -145,18 +179,13 @@ fn carrier(doc: &CadDocument, table: &Table) -> Option<Carrier> {
         }
         owned.push(target);
     }
-    let mut fields: Vec<Handle> = match owned.first() {
-        Some(content) if matches!(doc.objects.get(content), Some(ObjectType::TableContent(_))) => doc
-            .objects
-            .iter()
-            .filter_map(|(field, object)| match object {
-                ObjectType::Field(object) if object.owner == *content => Some(*field),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    fields.sort();
+    let mut fields: Vec<Handle> = owned
+        .iter()
+        .filter_map(|object| fields_of.get(object))
+        .flatten()
+        .copied()
+        .collect();
+    fields.sort_unstable();
     Some(Carrier {
         table: handle,
         dictionary,
@@ -180,12 +209,26 @@ pub(super) fn prepare(doc: &CadDocument) -> Option<Native> {
     if doc.version < DxfVersion::AC1024 {
         return None;
     }
-    let mut carriers: Vec<Carrier> = doc
+    let tables: Vec<_> = doc
         .entities()
         .filter_map(|entity| match entity {
-            EntityType::Table(table) => carrier(doc, table),
+            EntityType::Table(table) => Some(table),
             _ => None,
         })
+        .collect();
+    if tables.is_empty() {
+        return None;
+    }
+    // One pass over the objects, however many tables the drawing has.
+    let mut fields_of: HashMap<Handle, Vec<Handle>> = HashMap::new();
+    for (field, object) in doc.objects.iter() {
+        if let ObjectType::Field(object) = object {
+            fields_of.entry(object.owner).or_default().push(*field);
+        }
+    }
+    let mut carriers: Vec<Carrier> = tables
+        .into_iter()
+        .filter_map(|table| carrier(doc, table, &fields_of))
         .collect();
     // A record or object claimed by two tables belongs to neither alone.
     let mut claims: HashMap<Handle, usize> = HashMap::new();
@@ -330,269 +373,4 @@ fn restore(c: &Carrier, expected: &CadDocument, read: &mut CadDocument) -> Resul
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use acadrust::{objects::Field, DwgReader, DwgWriter, DxfReader, DxfWriter, Vector3};
-
-    /// A drawing with one table, written as a DXF of `version` and read back,
-    /// whatever that DXF carries.
-    fn through_dxf(version: DxfVersion) -> (CadDocument, Handle) {
-        let mut doc = CadDocument::with_version(version);
-        let mut table = Table::new(Vector3::new(10.0, 20.0, 0.0), 2, 3);
-        table.rows[0].cells[0].set_text("A1");
-        table.rows[1].cells[2].set_text("C2");
-        let handle = doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
-        let mut bytes = Vec::new();
-        DxfWriter::new(&doc)
-            .write_to_writer(std::io::Cursor::new(&mut bytes))
-            .unwrap();
-        let doc = DxfReader::from_reader(std::io::Cursor::new(bytes))
-            .unwrap()
-            .read()
-            .unwrap();
-        (doc, handle)
-    }
-
-    /// A drawing with one table, as a DXF of `version` reads: the table has
-    /// its roundtrip carrier. acadrust writes the carrier from R2007 (AC1021)
-    /// on only, so `version` must be one of those.
-    fn from_dxf(version: DxfVersion) -> (CadDocument, Handle) {
-        assert!(
-            version >= DxfVersion::AC1021,
-            "{version:?}: a DXF before R2007 has no table roundtrip carrier"
-        );
-        let (doc, handle) = through_dxf(version);
-        assert!(record_of(&doc, handle).is_some(), "the DXF must carry the table roundtrip record");
-        (doc, handle)
-    }
-
-    fn record_of(doc: &CadDocument, table: Handle) -> Option<Handle> {
-        let dictionary = doc.extension_dictionary_handle(table)?;
-        let Some(ObjectType::Dictionary(entries)) = doc.objects.get(&dictionary) else {
-            return None;
-        };
-        let record = entries.get(RECORD_KEY)?;
-        match doc.objects.get(&record) {
-            Some(ObjectType::XRecord(x)) if section(&x.entries).is_some() => Some(record),
-            _ => None,
-        }
-    }
-
-    fn table_objects(doc: &CadDocument) -> usize {
-        doc.objects
-            .values()
-            .filter(|o| match o {
-                ObjectType::TableContent(_) => true,
-                ObjectType::DataObject(d) => matches!(d.data, DataObjectData::TableGeometry(_)),
-                _ => false,
-            })
-            .count()
-    }
-
-    fn reopen(doc: &CadDocument) -> CadDocument {
-        let bytes = DwgWriter::write_to_vec(doc).unwrap();
-        DwgReader::from_stream(std::io::Cursor::new(bytes))
-            .read()
-            .unwrap()
-    }
-
-    #[test]
-    fn r2010_dwg_drops_whole_table_roundtrip_carrier() {
-        for version in [DxfVersion::AC1024, DxfVersion::AC1027, DxfVersion::AC1032] {
-            let (doc, table) = from_dxf(version);
-            let objects = table_objects(&doc);
-            assert_eq!(objects, 2, "{version:?}: content and geometry objects");
-            // The pinned acadrust writes the carrier as it is (the upstream
-            // half of #853). Once this fails, acadrust drops it itself and
-            // this module can go.
-            assert!(record_of(&reopen(&doc), table).is_some(), "{version:?}");
-
-            let native = prepare(&doc).expect("a merged whole table has a native form");
-            assert!(record_of(&native.doc, table).is_none(), "{version:?}");
-            assert_eq!(table_objects(&native.doc), 0, "{version:?}");
-            // Nothing else changes, the table record keeps its content and
-            // its extension dictionary, and the model is untouched.
-            assert_eq!(native.doc.objects.len() + 3, doc.objects.len(), "{version:?}");
-            assert_eq!(native.doc.get_entity(table), doc.get_entity(table), "{version:?}");
-            assert!(record_of(&doc, table).is_some());
-
-            let mut read = reopen(&native.doc);
-            assert!(record_of(&read, table).is_none(), "{version:?}: saved without carrier");
-            assert_eq!(table_objects(&read), 0, "{version:?}");
-            let Some(EntityType::Table(saved)) = read.get_entity(table) else {
-                panic!("{version:?}: table lost");
-            };
-            assert_eq!(saved.rows[0].cells[0].text_value(), "A1");
-            assert_eq!(saved.rows[1].cells[2].text_value(), "C2");
-
-            native.align(&doc, &mut read).unwrap();
-            assert_eq!(record_of(&read, table), record_of(&doc, table), "{version:?}");
-            assert_eq!(table_objects(&read), objects, "{version:?}");
-            let dictionary = doc.extension_dictionary_handle(table).unwrap();
-            assert_eq!(read.objects.get(&dictionary), doc.objects.get(&dictionary), "{version:?}");
-        }
-    }
-
-    #[test]
-    fn fields_of_the_content_pass_to_the_table() {
-        let (mut doc, table) = from_dxf(DxfVersion::AC1027);
-        let content = doc
-            .objects
-            .iter()
-            .find_map(|(h, o)| matches!(o, ObjectType::TableContent(_)).then_some(*h))
-            .unwrap();
-        let owner_of = |doc: &CadDocument, h: Handle| match doc.objects.get(&h) {
-            Some(ObjectType::Field(f)) => Some(f.owner),
-            _ => None,
-        };
-        let handle = doc.allocate_handle();
-        let field = Field {
-            handle,
-            owner: content,
-            ..Field::default()
-        };
-        doc.objects.insert(handle, ObjectType::Field(Box::new(field)));
-        // Control: a field the content does not own (here, one of the named
-        // object dictionary's field list) is no carrier and keeps its owner.
-        let other = doc.allocate_handle();
-        let foreign_owner = doc.header.named_objects_dict_handle;
-        let field = Field {
-            handle: other,
-            owner: foreign_owner,
-            ..Field::default()
-        };
-        doc.objects.insert(other, ObjectType::Field(Box::new(field)));
-
-        let native = prepare(&doc).unwrap();
-        assert_eq!(owner_of(&native.doc, handle), Some(table));
-        assert_eq!(owner_of(&native.doc, other), Some(foreign_owner));
-        // The model itself is never touched.
-        assert_eq!(owner_of(&doc, handle), Some(content));
-
-        let mut read = native.doc.clone();
-        native.align(&doc, &mut read).unwrap();
-        assert_eq!(owner_of(&read, handle), Some(content));
-        assert_eq!(owner_of(&read, other), Some(foreign_owner));
-
-        // A saved drawing whose field was not passed to the table is refused.
-        let mut stale = native.doc.clone();
-        if let Some(ObjectType::Field(f)) = stale.objects.get_mut(&handle) {
-            f.owner = content;
-        }
-        let err = native.align(&doc, &mut stale).unwrap_err();
-        assert!(err.to_string().contains("not owned by it"), "{err}");
-    }
-
-    #[test]
-    fn only_an_r2010_dwg_leaves_the_carrier_out() {
-        // A DXF before R2007 has no carrier at all (acadrust writes it from
-        // AC1021 on), so there is nothing to leave out.
-        let (doc, table) = through_dxf(DxfVersion::AC1018);
-        assert!(record_of(&doc, table).is_none());
-        assert_eq!(table_objects(&doc), 0);
-        assert!(prepare(&doc).is_none());
-
-        // An R2007 drawing has the carrier, and a DWG before R2010 keeps it:
-        // its table record has no room for the modern content.
-        let (doc, table) = from_dxf(DxfVersion::AC1021);
-        assert_eq!(table_objects(&doc), 2);
-        assert!(prepare(&doc).is_none());
-
-        // Control: the very same drawing saved as R2010 has its carrier left
-        // out, so the version alone decides.
-        let mut r2010 = doc.clone();
-        r2010.version = DxfVersion::AC1024;
-        let native = prepare(&r2010).expect("an R2010 DWG holds the table content itself");
-        assert!(record_of(&native.doc, table).is_none());
-        assert_eq!(table_objects(&native.doc), 0);
-    }
-
-    #[test]
-    fn carriers_the_table_record_cannot_hold_are_kept() {
-        // A content object the reader could not merge (another shape).
-        let (mut doc, _) = from_dxf(DxfVersion::AC1027);
-        for object in doc.objects.values_mut() {
-            if let ObjectType::TableContent(content) = object {
-                content.rows.pop();
-            }
-        }
-        assert!(prepare(&doc).is_none());
-        // A broken table: its content has the rows of every part.
-        let (mut doc, table) = from_dxf(DxfVersion::AC1027);
-        let record = record_of(&doc, table).unwrap();
-        let Some(ObjectType::XRecord(x)) = doc.objects.get_mut(&record) else {
-            unreachable!()
-        };
-        let flag = x.entries.iter_mut().find(|e| e.code == 70).unwrap();
-        flag.value = XRecordValue::Int16(1);
-        assert!(prepare(&doc).is_none());
-        // A content object some other record owns.
-        let (mut doc, _) = from_dxf(DxfVersion::AC1027);
-        for object in doc.objects.values_mut() {
-            if let ObjectType::TableContent(content) = object {
-                content.common.owner_handle = Handle::NULL;
-            }
-        }
-        assert!(prepare(&doc).is_none());
-    }
-
-    #[test]
-    fn a_record_with_other_sections_keeps_them() {
-        let (mut doc, table) = from_dxf(DxfVersion::AC1027);
-        let record = record_of(&doc, table).unwrap();
-        let Some(ObjectType::XRecord(x)) = doc.objects.get_mut(&record) else {
-            unreachable!()
-        };
-        x.entries.push(XRecordEntry::string(102, "ACAD_ROUNDTRIP_OTHER"));
-        x.entries.push(XRecordEntry::int32(90, 7));
-        let native = prepare(&doc).unwrap();
-        let Some(ObjectType::XRecord(kept)) = native.doc.objects.get(&record) else {
-            panic!("record with another section must stay");
-        };
-        assert_eq!(
-            kept.entries,
-            vec![
-                XRecordEntry::string(102, "ACAD_ROUNDTRIP_OTHER"),
-                XRecordEntry::int32(90, 7)
-            ]
-        );
-        assert_eq!(table_objects(&native.doc), 0);
-        let mut read = native.doc.clone();
-        native.align(&doc, &mut read).unwrap();
-        assert_eq!(read.objects.get(&record), doc.objects.get(&record));
-    }
-
-    #[test]
-    fn align_refuses_a_saved_drawing_that_kept_the_carrier() {
-        let (doc, table) = from_dxf(DxfVersion::AC1027);
-        let native = prepare(&doc).unwrap();
-        let mut read = reopen(&doc);
-        let err = native.align(&doc, &mut read).unwrap_err();
-        assert!(err.to_string().contains("roundtrip record kept"), "{err}");
-        assert!(record_of(&read, table).is_some());
-    }
-
-    #[test]
-    fn dxf_sourced_table_saves_as_r2010_dwg_without_carrier() {
-        let (doc, table) = from_dxf(DxfVersion::AC1027);
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("table.dwg");
-        super::super::publish_document_checked_typed(
-            &out,
-            true,
-            super::super::PublishMode::CreateNew,
-            None,
-            &doc,
-            |read| {
-                let issues = super::super::writeback_differences(&doc, read);
-                assert!(issues.is_empty(), "{issues:?}");
-                Ok(())
-            },
-        )
-        .unwrap();
-        let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
-        assert!(record_of(&saved, table).is_none());
-        assert_eq!(table_objects(&saved), 0);
-        assert!(matches!(saved.get_entity(table), Some(EntityType::Table(_))));
-    }
-}
+mod tests;
