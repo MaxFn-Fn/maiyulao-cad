@@ -374,4 +374,31 @@ pub(super) mod tests {
         put(&mut huge, 8, 65535);
         assert!(full_dib(&huge, (65535, 65535)).is_none());
     }
+
+    #[test]
+    fn dib_extremes_and_shifted_frame() {
+        // i32::MIN 高度无法取绝对值，必须拒绝而不是溢出。
+        let mut min = dib(24);
+        put(&mut min, 8, i32::MIN as u32);
+        assert!(full_dib(&min, (1, i32::MIN)).is_none());
+        // BI_RGB 16/24/32 位不应携带调色板。
+        let mut paletted = dib(24);
+        put(&mut paletted, 32, 1);
+        assert!(full_dib(&paletted, (1, 1)).is_none());
+        // biSizeImage 可为 0，也可为精确的对齐字节数，其余值拒绝。
+        let mut sized = dib(24);
+        put(&mut sized, 20, 4);
+        assert_eq!(full_dib(&sized, (1, 1)), Some(sized.as_slice()));
+        put(&mut sized, 20, 8);
+        assert!(full_dib(&sized, (1, 1)).is_none());
+        // rclBounds 不从原点开始时，目标矩形必须对齐到同一偏移。
+        let mut shifted = make_emf();
+        put(&mut shifted, 8, 10);
+        put(&mut shifted, 16, 11);
+        assert!(emf(&shifted).is_none());
+        put(&mut shifted, 88 + 24, 10);
+        assert_eq!(emf(&shifted), Some(dib(16).as_slice()));
+        put(&mut shifted, 16, 12);
+        assert!(emf(&shifted).is_none());
+    }
 }
