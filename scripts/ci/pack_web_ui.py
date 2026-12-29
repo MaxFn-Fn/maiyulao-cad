@@ -56,9 +56,10 @@ def _collect_dist_entries(dist_dir: Path) -> list[tuple[str, str, str, bool, byt
     for path in sorted(dist_dir.rglob("*")):
         if not path.is_file():
             continue
-        if any(part.startswith(".") or part.endswith(("~", ".swp")) for part in path.parts):
+        relative = path.relative_to(dist_dir)
+        if any(part.startswith(".") or part.endswith(("~", ".swp")) for part in relative.parts):
             continue
-        rel = path.relative_to(dist_dir).as_posix()
+        rel = relative.as_posix()
         url_path = f"/{rel}"
         raw = path.read_bytes()
         mime, is_gzip = _mime_and_gzip(path)
