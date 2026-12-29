@@ -3296,6 +3296,53 @@ pub fn export_frames_unified_rs(
     })
 }
 
+fn prune_frame_entities(
+    sub_doc: &mut CadDocument,
+    active_br_h: Handle,
+    keep_handles: &HashSet<Handle>,
+) {
+    // Preserve non-layout block definitions referenced by kept inserts while pruning all
+    // top-level entities outside the frame (active layout, other layouts, orphan entities)
+    // and any UnknownEntity that did not fall into this frame.
+    let layout_br_handles: HashSet<Handle> = crate::collect_layouts(sub_doc)
+        .into_iter()
+        .map(|(_, h)| h)
+        .collect();
+    let mut block_def_br_handles: HashSet<Handle> = HashSet::new();
+    let mut block_def_ent_handles: HashSet<Handle> = HashSet::new();
+    for br in sub_doc.block_records.iter() {
+        if !layout_br_handles.contains(&br.handle)
+            && !br.is_model_space()
+            && !br.is_paper_space()
+        {
+            block_def_br_handles.insert(br.handle);
+            block_def_ent_handles.extend(br.entity_handles.iter().copied());
+        }
+    }
+    let mut doomed_set = HashSet::new();
+    for e in sub_doc.entities() {
+        let h = e.common().handle;
+        if keep_handles.contains(&h) {
+            continue;
+        }
+        let in_block_def = block_def_ent_handles.contains(&h)
+            || block_def_br_handles.contains(&e.common().owner_handle);
+        if !in_block_def || matches!(e, EntityType::Unknown(_)) {
+            doomed_set.insert(h);
+        }
+    }
+    // acadrust updates object ownership, layout.viewports and the active viewport together.
+    sub_doc.remove_entities(doomed_set.iter().copied());
+    crate::writeback::purge_dangling_handles(sub_doc, &doomed_set);
+    for br in sub_doc.block_records.iter_mut() {
+        if br.handle == active_br_h {
+            br.entity_handles.retain(|h| keep_handles.contains(h));
+        } else if layout_br_handles.contains(&br.handle) {
+            br.entity_handles.retain(|h| !doomed_set.contains(h));
+        }
+    }
+}
+
 /// Export each detected sheet frame as an independent native binary `.dwg` or `.dxf` file
 /// by cloning the document (preserving all layers, linetypes, styles, and block definitions),
 /// pruning layout entities outside the frame bbox, updating extents, and writing via `DwgWriter` / `DxfWriter`.
@@ -3357,11 +3404,24 @@ pub fn export_frames_unified_with_cad_rs(
     let rad = -outcome.ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
 
+    let views = crate::frame_viewports::FrameViews::build(
+        &doc_arc,
+        &layout_ents,
+        &layer_states,
+        if do_rot { (cos_a, sin_a) } else { (1., 0.) },
+    );
+    let mut paper_defaults = Vec::new();
     // Precompute rotated and raw bboxes for all entities in active layout once
     let mut ent_boxes: Vec<(Handle, Option<(f64, f64, f64, f64)>, Option<(f64, f64, f64, f64)>)> =
         Vec::with_capacity(layout_ents.len());
     for &e in &layout_ents {
         let h = e.common().handle;
+        if let EntityType::Viewport(vp) = e {
+            if vp.id == 1 {
+                paper_defaults.push(h);
+            }
+            continue;
+        }
         let rot_b = crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, cos_a, sin_a, do_rot);
         let raw_b = if do_rot {
             crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, 1.0, 0.0, false)
@@ -3390,7 +3450,11 @@ pub fn export_frames_unified_with_cad_rs(
         let out_file_str = out_file.to_string_lossy().into_owned();
 
         let mut keep_handles: HashSet<Handle> = HashSet::new();
-        let mut doomed_handles: Vec<Handle> = Vec::new();
+        let deps = views.as_ref().map(|v| v.select(frame.bbox)).transpose();
+        if let Ok(Some(selected)) = &deps {
+            selected.retain(&mut keep_handles);
+        }
+        keep_handles.extend(&paper_defaults);
         let mut ext_min = (f64::INFINITY, f64::INFINITY);
         let mut ext_max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
 
@@ -3406,8 +3470,6 @@ pub fn export_frames_unified_with_cad_rs(
                     ext_max.0 = ext_max.0.max(rb.2);
                     ext_max.1 = ext_max.1.max(rb.3);
                 }
-            } else {
-                doomed_handles.push(h);
             }
         }
 
@@ -3415,47 +3477,7 @@ pub fn export_frames_unified_with_cad_rs(
         if sub_doc.version < DxfVersion::AC1021 {
             sub_doc.version = DxfVersion::AC1027;
         }
-        // Preserve non-layout block definitions referenced by kept inserts while pruning all
-        // top-level entities outside the frame (active layout, other layouts, orphan entities)
-        // and any UnknownEntity that did not fall into this frame.
-        let layout_br_handles: HashSet<Handle> = crate::collect_layouts(&sub_doc)
-            .into_iter()
-            .map(|(_, h)| h)
-            .collect();
-        let mut block_def_br_handles: HashSet<Handle> = HashSet::new();
-        let mut block_def_ent_handles: HashSet<Handle> = HashSet::new();
-        for br in sub_doc.block_records.iter() {
-            if !layout_br_handles.contains(&br.handle)
-                && !br.is_model_space()
-                && !br.is_paper_space()
-            {
-                block_def_br_handles.insert(br.handle);
-                block_def_ent_handles.extend(br.entity_handles.iter().copied());
-            }
-        }
-        let mut doomed_set: HashSet<Handle> = doomed_handles.iter().copied().collect();
-        for e in sub_doc.entities() {
-            let h = e.common().handle;
-            if keep_handles.contains(&h) {
-                continue;
-            }
-            let in_block_def = block_def_ent_handles.contains(&h)
-                || block_def_br_handles.contains(&e.common().owner_handle);
-            if !in_block_def || matches!(e, EntityType::Unknown(_)) {
-                doomed_set.insert(h);
-            }
-        }
-        for &dh in &doomed_set {
-            sub_doc.remove_entity(dh);
-        }
-        crate::writeback::purge_dangling_handles(&mut sub_doc, &doomed_set);
-        for br in sub_doc.block_records.iter_mut() {
-            if br.handle == active_br_h {
-                br.entity_handles.retain(|h| keep_handles.contains(h));
-            } else if layout_br_handles.contains(&br.handle) {
-                br.entity_handles.retain(|h| !doomed_set.contains(h));
-            }
-        }
+        prune_frame_entities(&mut sub_doc, active_br_h, &keep_handles);
         if ext_min.0.is_finite() && ext_min.1.is_finite() && ext_max.0.is_finite() && ext_max.1.is_finite() {
             let emin = Vector3::new(ext_min.0, ext_min.1, 0.0);
             let emax = Vector3::new(ext_max.0, ext_max.1, 0.0);
@@ -3478,21 +3500,24 @@ pub fn export_frames_unified_with_cad_rs(
         if is_dwg {
             crate::writeback::sanitize_doc_for_dwg_write(&mut sub_doc);
         }
-        let write_res = crate::writeback::publish_document_checked(
-            &out_file,
-            is_dwg,
-            crate::writeback::PublishMode::Replace,
-            Some(crate::writeback::SourceGuard {
-                path: Path::new(path_str),
-                version: None,
-            }),
-            &sub_doc,
-            |_reread| Ok(()),
-        );
+        let write_res = deps.and_then(|selection| {
+            let selected = selection.unwrap_or_default();
+            crate::writeback::publish_document_checked_typed(
+                &out_file,
+                is_dwg,
+                crate::writeback::PublishMode::Replace,
+                Some(crate::writeback::SourceGuard {
+                    path: Path::new(path_str),
+                    version: None,
+                }),
+                &sub_doc,
+                |reread| selected.verify(reread, active_br_h),
+            )
+        });
 
         let (cad_path, err_opt) = match write_res {
             Ok(_) => (Some(out_file_str), None),
-            Err(e) => (None, Some(e)),
+            Err(e) => (None, Some(String::from(e))),
         };
 
         if let Some(existing) = outcome.items.get_mut(idx) {
