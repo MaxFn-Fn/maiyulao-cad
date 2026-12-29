@@ -36,9 +36,9 @@ use crate::render::{
 use crate::scene_ir::SceneMat2D;
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline,
-    compute_block_bboxes_with_xclip,
+    compute_block_bboxes_with_shown,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
-    expand_insert_boxes_for_smart_bbox, is_finite_box,
+    is_finite_box,
     resolve_active_layout, resolve_style_wf_h, resolve_table_cell_text,
     rot_xy, text_anchor_ocs, LayerState, SmartBBoxResult,
 };
@@ -293,7 +293,6 @@ impl<'a> PreparedLayout<'a> {
         let rad = -ucs_deg.to_radians();
         let (cos_a, sin_a) = (rad.cos(), rad.sin());
         let xclip_index = crate::scene_ir::build_xclip_index(doc);
-        let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));
         let key = path.to_string_lossy();
         let resolved_xrefs = if let Some(version) = crate::doc_loader::request_host_version(&key) {
             let host = crate::scene_ir::scene_host_path(path);
@@ -313,8 +312,10 @@ impl<'a> PreparedLayout<'a> {
             resolve_xrefs_rs(doc, path, 4)
         };
         let underlay_pages = underlay::load_pages(doc, path, &layer_states, &resolved_xrefs);
+        let shown = underlay::local_bounds(&underlay_pages, doc, path);
+        let blk_bboxes = compute_block_bboxes_with_shown(doc, &layer_states, Some(&xclip_index), Some(&shown));
         let prepared_xref_boxes = if need_bbox && !resolved_xrefs.is_empty() {
-            PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs)
+            PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs, &underlay_pages)
         } else {
             HashMap::new()
         };
@@ -412,6 +413,7 @@ impl<'a> PreparedLayout<'a> {
                         blk_bboxes: &blk_bboxes,
                         xref_names_lower: &xref_names_lower,
                         rot: Rotation2D { do_rot, cos_a, sin_a },
+                        shown: Some(&shown),
                     },
                     &ordered_ents,
                     &mut boxes,
@@ -606,6 +608,8 @@ struct BboxScanCtx<'a> {
     blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
     xref_names_lower: &'a HashSet<String>,
     rot: Rotation2D,
+    /// Measures the leaves whose extent the drawing does not store, such as attached PDF pages.
+    shown: Option<crate::geometry_core::ShownBounds<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -629,7 +633,10 @@ fn expand_sparse_inserts_into_boxes(
         blk_bboxes,
         xref_names_lower,
         rot: Rotation2D { do_rot, cos_a, sin_a },
+        shown,
     } = *ctx;
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let leaf = crate::geometry_core::BlockLeafBounds { decode: &decode, shown };
     let mut expanded = Vec::new();
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
@@ -651,14 +658,18 @@ fn expand_sparse_inserts_into_boxes(
             }
             if xclip_index.get(ins).is_none() {
                 let before = expanded.len();
-                expand_insert_boxes_for_smart_bbox(
+                crate::geometry_core::expand_insert_boxes_rec(
                     doc,
+                    &leaf,
                     ins,
                     layer_states,
+                    "",
+                    cad_kernel::KernelMat2D::identity(),
                     cos_a,
                     sin_a,
                     do_rot,
                     0,
+                    &mut Vec::new(),
                     &mut expanded,
                 );
                 if expanded.len() > before {
@@ -845,7 +856,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
 ) -> Option<SmartBBoxResult> {
     let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
     let prepared_xref_boxes = if !resolved_xrefs.is_empty() {
-        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs)
+        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs, &UnderlayPages::new())
     } else {
         HashMap::new()
     };
@@ -940,6 +951,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                 blk_bboxes,
                 xref_names_lower: &xref_names_lower,
                 rot: Rotation2D { do_rot, cos_a, sin_a },
+                shown: None,
             },
             ents,
             boxes,
@@ -1034,20 +1046,25 @@ struct PreparedXrefBboxNode<'a> {
 }
 
 impl<'a> PreparedXrefBboxNode<'a> {
+    /// `pages` holds the attached PDF pages, so a page inside an external reference, or inside a
+    /// block of one, counts with its whole outline.
     fn build_map(
         parent_layer_states: &HashMap<String, LayerState>,
         resolved: &'a [ResolvedXref],
+        pages: &UnderlayPages,
     ) -> HashMap<String, Self> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
             let eff_layer_states = crate::effective_xref_layer_states(parent_layer_states, xr);
             let xclip_index = crate::scene_ir::build_xclip_index(&xr.doc);
-            let blk_bboxes = crate::geometry_core::compute_block_bboxes_with_xclip(
+            let shown = underlay::local_bounds(pages, &xr.doc, &xr.resolved_path);
+            let blk_bboxes = compute_block_bboxes_with_shown(
                 &xr.doc,
                 &eff_layer_states,
                 Some(&xclip_index),
+                Some(&shown),
             );
-            let children = Self::build_map(&eff_layer_states, &xr.children);
+            let children = Self::build_map(&eff_layer_states, &xr.children, pages);
             let anno_scale = cad_enablers::document_annotation_scale(&xr.doc).name;
             let mut local_entries = Vec::new();
             if let Some(model) = xr.doc.block_records.get("*Model_Space") {
@@ -1099,7 +1116,12 @@ impl<'a> PreparedXrefBboxNode<'a> {
                             _ => {}
                         }
                     }
-                    let bb_opt = if anno.is_identity() {
+                    let page_box = underlay::shown_bounds(pages, &xr.doc, xe, &xr.resolved_path, |x, y| {
+                        anno.apply(x, y)
+                    });
+                    let bb_opt = if page_box.is_some() {
+                        page_box
+                    } else if anno.is_identity() {
                         crate::geometry_core::entity_bbox_rotated_indexed_with_layers(
                             &xr.doc,
                             xe,

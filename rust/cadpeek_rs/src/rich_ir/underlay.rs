@@ -96,6 +96,16 @@ pub(super) fn shown_bounds(
     cad_kernel::geom2d::bbox_from_points(&points).map(Into::into)
 }
 
+/// Bounds of what each underlay of `doc` shows, in the coordinates of its owner, so the blocks
+/// and external references that hold a page reach its edge.
+pub(super) fn local_bounds<'p>(
+    pages: &'p UnderlayPages,
+    doc: &'p CadDocument,
+    parent_path: &'p Path,
+) -> impl Fn(&EntityType) -> Option<(f64, f64, f64, f64)> + 'p {
+    move |entity| shown_bounds(pages, doc, entity, parent_path, |x, y| (x, y))
+}
+
 /// Images of all pages by name, and their size in bytes.
 pub(super) fn images(
     pages: &UnderlayPages,
@@ -478,15 +488,125 @@ mod tests {
         reference.xref_path = "xref/child.dxf".to_owned();
         doc.block_records.add(reference).unwrap();
         for (name, x) in [("SHEET", 100.0), ("CHILD", 200.0)] {
-            let mut insert = Insert::new(name, Vector3::new(x, 0.0, 0.0));
-            insert.set_x_scale(3.0);
-            doc.add_entity(EntityType::Insert(insert)).unwrap();
+            insert_at(&mut doc, name, [x, 0.0], 3.0, None);
         }
-        let (ir, _) = draw(&doc, dir.path());
+        let (ir, bounds) = draw(&doc, dir.path());
         assert_eq!(ir.unsupported_count, 0, "{:?}", ir.unsupported_kinds);
         let strokes = strokes(&ir);
         assert_eq!(strokes.len(), 4);
-        assert_points(&strokes[0].0, &[[103.0, 0.25], [103.0, 0.75]]);
-        assert_points(&strokes[2].0, &[[203.0, 0.25], [203.0, 0.75]]);
+        assert_points(&strokes[0].0, &[[103.0, 0.75], [103.0, 2.25]]);
+        assert_points(&strokes[1].0, &[[100.0, 0.0], [106.0, 0.0], [106.0, 3.0], [100.0, 3.0]]);
+        assert_points(&strokes[2].0, &[[203.0, 0.75], [203.0, 2.25]]);
+        assert_points(&strokes[3].0, &[[200.0, 0.0], [206.0, 0.0], [206.0, 3.0], [200.0, 3.0]]);
+        // The view takes in both whole pages, not only the points where they are attached.
+        assert_bounds(bounds, [[100.0, 0.0], [206.0, 3.0]]);
+    }
+
+    fn add_block(doc: &mut CadDocument, name: &str) -> Handle {
+        let mut block = BlockRecord::new(name);
+        block.handle = doc.allocate_handle();
+        let handle = block.handle;
+        doc.block_records.add(block).unwrap();
+        handle
+    }
+
+    fn insert_at(doc: &mut CadDocument, name: &str, [x, y]: [f64; 2], scale: f64, owner: Option<Handle>) {
+        let mut insert = Insert::new(name, Vector3::new(x, y, 0.0));
+        insert.set_x_scale(scale);
+        insert.set_y_scale(scale);
+        if let Some(owner) = owner {
+            insert.common.owner_handle = owner;
+        }
+        doc.add_entity(EntityType::Insert(insert)).unwrap();
+    }
+
+    #[track_caller]
+    fn assert_bounds(bounds: Option<Bounds>, want: [[f64; 2]; 2]) {
+        let (x0, y0, x1, y1) = bounds.expect("the layout has bounds");
+        assert_points(&[[x0, y0], [x1, y1]], &want);
+    }
+
+    #[test]
+    fn a_clipped_page_two_blocks_down_still_sets_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pdf(&dir.path().join("site.pdf"), &[(PAGE, LINE)]);
+        let mut doc = CadDocument::new();
+        let inner = add_block(&mut doc, "INNER");
+        attach(&mut doc, "site.pdf", "1", |u| {
+            u.common.owner_handle = inner;
+            u.set_rectangular_clip(Vector2::new(0.5, 0.0), Vector2::new(1.5, 0.5));
+        });
+        let outer = add_block(&mut doc, "OUTER");
+        insert_at(&mut doc, "INNER", [10.0, 0.0], 2.0, Some(outer));
+        insert_at(&mut doc, "OUTER", [100.0, 0.0], 1.0, None);
+        let (ir, bounds) = draw(&doc, dir.path());
+        assert_eq!(ir.unsupported_count, 0, "{:?}", ir.unsupported_kinds);
+        // Only the part inside the clip boundary is shown: 100 + 10 + 2 * (0.5 to 1.5).
+        assert_bounds(bounds, [[111.0, 0.0], [113.0, 1.0]]);
+    }
+
+    #[test]
+    fn a_page_counts_when_a_sparse_block_is_measured_leaf_by_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pdf(&dir.path().join("site.pdf"), &[(PAGE, LINE)]);
+        let mut doc = CadDocument::new();
+        let sheet = add_block(&mut doc, "SHEET");
+        attach(&mut doc, "site.pdf", "1", |u| u.common.owner_handle = sheet);
+        // Enough small leaves that the lone insert is replaced by the bounds of each leaf.
+        for i in 0..12 {
+            let y = 0.1 + 0.05 * f64::from(i);
+            let mut line = acadrust::entities::Line::from_coords(0.5, y, 0.0, 1.5, y, 0.0);
+            line.common.owner_handle = sheet;
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        insert_at(&mut doc, "SHEET", [50.0, 0.0], 1.0, None);
+        let (_, bounds) = draw(&doc, dir.path());
+        assert_bounds(bounds, [[50.0, 0.0], [52.0, 1.0]]);
+    }
+
+    #[test]
+    fn a_page_that_is_not_shown_does_not_widen_its_block() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pdf(&dir.path().join("site.pdf"), &[(PAGE, LINE)]);
+        for (file, on) in [("gone.pdf", true), ("broken.pdf", true), ("site.pdf", false)] {
+            std::fs::write(dir.path().join("broken.pdf"), b"%PDF-1.4\n").unwrap();
+            let mut doc = CadDocument::new();
+            let sheet = add_block(&mut doc, "SHEET");
+            attach(&mut doc, file, "1", |u| {
+                u.common.owner_handle = sheet;
+                u.set_on(on);
+            });
+            let mut line = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+            line.common.owner_handle = sheet;
+            doc.add_entity(EntityType::Line(line)).unwrap();
+            insert_at(&mut doc, "SHEET", [100.0, 0.0], 3.0, None);
+            let (_, bounds) = draw(&doc, dir.path());
+            // Only the line: a page that is off or cannot be read has no outline to reach.
+            assert_bounds(bounds, [[100.0, 0.0], [103.0, 3.0]]);
+        }
+    }
+
+    #[test]
+    fn a_page_in_a_block_of_an_external_reference_sets_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("xref");
+        std::fs::create_dir(&sub).unwrap();
+        write_pdf(&sub.join("site.pdf"), &[(PAGE, LINE)]);
+        let mut child = CadDocument::new();
+        let inner = add_block(&mut child, "INNER");
+        attach(&mut child, "site.pdf", "1", |u| u.common.owner_handle = inner);
+        insert_at(&mut child, "INNER", [10.0, 0.0], 1.0, None);
+        acadrust::DxfWriter::new(&child).write_to_file(sub.join("child.dxf")).unwrap();
+
+        let mut doc = CadDocument::new();
+        let mut reference = BlockRecord::new("CHILD");
+        reference.flags.is_xref = true;
+        reference.xref_path = "xref/child.dxf".to_owned();
+        doc.block_records.add(reference).unwrap();
+        insert_at(&mut doc, "CHILD", [200.0, 0.0], 3.0, None);
+        let (ir, bounds) = draw(&doc, dir.path());
+        assert_eq!(ir.unsupported_count, 0, "{:?}", ir.unsupported_kinds);
+        // The page lies from 10 to 12 in the reference, 230 to 236 once placed.
+        assert_bounds(bounds, [[230.0, 0.0], [236.0, 3.0]]);
     }
 }
