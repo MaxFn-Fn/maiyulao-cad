@@ -257,3 +257,62 @@ pub(super) fn build_raster_only_ai_handoff(
     );
     wrap_envelope(tasks)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cad_recover::shx_match::ShxPartialCandidate;
+
+    fn cand(handles_truncated: bool) -> ShxPartialCandidate {
+        ShxPartialCandidate {
+            candidate: "ZON?-A".to_owned(),
+            matched_chars: 5,
+            total_chars: 6,
+            coverage: 5.0 / 6.0,
+            partial: true,
+            layer: "NOTE".to_owned(),
+            insert_at: [500.0, 4500.0],
+            height: 350.0,
+            rotation: std::f64::consts::FRAC_PI_2,
+            bbox: [500.0, 4500.0, 2600.0, 4850.0],
+            stroke_count: 3,
+            handles: if handles_truncated { Vec::new() } else { vec!["1A".into(), "1B".into(), "1C".into()] },
+            handles_truncated,
+        }
+    }
+
+    /// Issue #921: every partially recognised word becomes one confirmation task carrying its
+    /// masked hint, coverage, raw stroke handles and a write-back call that keeps the rotation.
+    #[test]
+    fn partial_shx_candidates_become_confirmation_tasks() {
+        let report = PdfRecoverReport {
+            shx_partial_runs_kept: 2,
+            shx_partial_candidates: vec![cand(false), cand(true)],
+            ..Default::default()
+        };
+        let mut tasks = Vec::new();
+        push_partial_shx_tasks(&report, "back.dwg", &mut tasks);
+        assert_eq!(tasks.len(), 2);
+        let t = &tasks[0];
+        assert_eq!(t["kind"], "confirm_partial_shx_text");
+        assert_eq!(t["candidate"], "ZON?-A");
+        assert_eq!(t["partial"], true);
+        assert_eq!(t["matched_chars"], 5);
+        assert_eq!(t["total_chars"], 6);
+        assert_eq!(t["handles"].as_array().map(Vec::len), Some(3));
+        assert_eq!(t["crop_bbox"][0].as_f64(), Some(500.0 - 175.0));
+        let wb = t["writeback_call"].as_str().unwrap();
+        assert!(wb.starts_with("tx.replaceStrokesWithText(task.handles, 500.000, 4500.000"), "{wb}");
+        assert!(wb.contains("rotation_deg: 90.000000") && wb.contains("\"NOTE\""), "{wb}");
+        let wb_trunc = tasks[1]["writeback_call"].as_str().unwrap();
+        assert!(!wb_trunc.contains("replaceStrokesWithText"), "{wb_trunc}");
+    }
+
+    /// Negative control: a fully recovered drawing produces no confirmation task.
+    #[test]
+    fn no_partial_candidates_means_no_confirmation_task() {
+        let mut tasks = Vec::new();
+        push_partial_shx_tasks(&PdfRecoverReport::default(), "back.dwg", &mut tasks);
+        assert!(tasks.is_empty());
+    }
+}

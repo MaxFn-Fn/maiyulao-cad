@@ -718,21 +718,18 @@ struct OrientationOut<'a> {
     partial_runs: &'a mut usize,
 }
 
-/// Where a word sits: the placement a recovered or confirmed `TEXT` takes.
-struct WordPlacement<'a> {
+/// Geometry and recognition result of one word whose extent holds at least one unmatched cell.
+struct PartialWord<'a> {
+    global_idxs: &'a [usize],
+    chars: &'a [MatchedChar],
     layer: &'a str,
     insert_at: [f64; 2],
     word_h: f64,
     rot_rad: f64,
 }
 
-fn record_partial(
-    strokes: &[StrokePrim],
-    global_idxs: &[usize],
-    chars: &[MatchedChar],
-    place: &WordPlacement<'_>,
-    out: &mut OrientationOut<'_>,
-) {
+fn record_partial(strokes: &[StrokePrim], word: &PartialWord<'_>, out: &mut OrientationOut<'_>) {
+    let PartialWord { global_idxs, chars, layer, insert_at, word_h, rot_rad } = *word;
     *out.partial_runs += 1;
     if out.partials.len() >= super::MAX_STROKED_TEXT_ROIS {
         return;
@@ -751,10 +748,10 @@ fn record_partial(
         total_chars: chars.len(),
         coverage: matched as f64 / chars.len() as f64,
         partial: true,
-        layer: place.layer.to_owned(),
-        insert_at: place.insert_at,
-        height: place.word_h,
-        rotation: place.rot_rad,
+        layer: layer.to_owned(),
+        insert_at,
+        height: word_h,
+        rotation: rot_rad,
         bbox,
         stroke_count: global_idxs.len(),
         handles: global_idxs
@@ -851,8 +848,15 @@ fn run_orientation_pass(
             // All-or-nothing write-back: keep every original stroke of the word (visual output
             // unchanged) and reserve them so the other orientation cannot reinterpret them.
             used_strokes.extend(global_idxs.iter().copied());
-            let place = WordPlacement { layer, insert_at, word_h, rot_rad };
-            record_partial(strokes, &global_idxs, &chars, &place, out);
+            let word = PartialWord {
+                global_idxs: &global_idxs,
+                chars: &chars,
+                layer,
+                insert_at,
+                word_h,
+                rot_rad,
+            };
+            record_partial(strokes, &word, out);
             continue;
         }
         let cnt_2d = chars.iter().filter(|m| m.is_2d).count();
