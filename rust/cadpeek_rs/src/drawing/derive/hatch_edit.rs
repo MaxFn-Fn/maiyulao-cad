@@ -10,10 +10,14 @@ use crate::drawing::{
     transforms::unlocked_on_layout,
 };
 use crate::CadError;
-use acadrust::{entities::hatch::Hatch, CadDocument, EntityType, Handle, Vector3};
+use crate::text_decode::{coord_is_valid, vec2_is_valid};
+use acadrust::{
+    entities::hatch::{BoundaryEdge, Hatch},
+    CadDocument, EntityType, Handle, Vector3,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 /// Radians. DXF writes angles in degrees with 15 or more digits.
 const ANGLE_TOLERANCE: f64 = 1e-6;
@@ -92,6 +96,48 @@ fn lines_match_angle(h: &Hatch) -> bool {
         && library
             .iter()
             .all(|x| h.pattern.lines.iter().any(|l| same(l.angle, x.angle)))
+}
+
+/// Whether every boundary value is inside `MAX_SAFE_COORD`, the bound `add` holds a new hatch to.
+/// A polyline vertex keeps its bulge in z and a spline control point its weight in z, so those
+/// need only be finite.
+fn boundary_in_bounds(h: &Hatch) -> bool {
+    h.paths.iter().flat_map(|p| &p.edges).all(|edge| match edge {
+        BoundaryEdge::Line(l) => vec2_is_valid(&l.start) && vec2_is_valid(&l.end),
+        BoundaryEdge::CircularArc(a) => vec2_is_valid(&a.center) && coord_is_valid(a.radius),
+        BoundaryEdge::EllipticArc(e) => {
+            vec2_is_valid(&e.center)
+                && vec2_is_valid(&e.major_axis_endpoint)
+                && e.minor_axis_ratio.is_finite()
+        }
+        BoundaryEdge::Polyline(p) => p
+            .vertices
+            .iter()
+            .all(|v| coord_is_valid(v.x) && coord_is_valid(v.y) && v.z.is_finite()),
+        BoundaryEdge::Spline(s) => {
+            s.control_points
+                .iter()
+                .all(|v| coord_is_valid(v.x) && coord_is_valid(v.y) && v.z.is_finite())
+                && s.fit_points.iter().all(vec2_is_valid)
+                && s.knots.iter().all(|k| k.is_finite())
+        }
+    })
+}
+
+/// Whether the scale and every stored definition line stay inside `MAX_SAFE_COORD`. A final
+/// scale multiplies the library's offsets and dashes, so a valid scale alone does not keep them in.
+fn fill_in_bounds(h: &Hatch) -> bool {
+    if h.is_solid {
+        return true;
+    }
+    coord_is_valid(h.pattern_scale)
+        && h.pattern_angle.is_finite()
+        && h.pattern.lines.iter().all(|l| {
+            l.angle.is_finite()
+                && vec2_is_valid(&l.base_point)
+                && vec2_is_valid(&l.offset)
+                && l.dash_lengths.iter().all(|&d| coord_is_valid(d))
+        })
 }
 
 /// Left behind, a reader takes these for a down-saved gradient and restores it.
@@ -254,9 +300,16 @@ impl Request {
             }
         }
         if let Some(degrees) = self.pattern_angle {
+            if !h.pattern_angle.is_finite() {
+                return Err(invalid("stored pattern_angle is not finite; pass pattern too"));
+            }
             let angle = degrees.rem_euclid(360.0).to_radians();
-            if angle != h.pattern_angle {
-                h.rotate_pattern_about_origin(angle - h.pattern_angle);
+            let turn = angle - h.pattern_angle;
+            // A file may store the same direction as -90 or 450 degrees. That is the angle
+            // asked for, so the lines stay untouched instead of turning a full circle.
+            let gap = turn.rem_euclid(TAU);
+            if gap.min(TAU - gap) > ANGLE_TOLERANCE {
+                h.rotate_pattern_about_origin(turn);
                 h.pattern_angle = angle;
             }
         }
@@ -343,6 +396,14 @@ pub(super) fn apply(
     }
     if boundary {
         req.rebound(fill)?;
+        if !boundary_in_bounds(fill) {
+            return Err(invalid(
+                "HATCH boundary coordinates exceed safe bounds (MAX_SAFE_COORD)",
+            ));
+        }
+    }
+    if (req.changes_definition() || req.changes_transform()) && !fill_in_bounds(fill) {
+        return Err(invalid("HATCH pattern_scale or pattern lines exceed safe bounds (MAX_SAFE_COORD); pass a smaller pattern_scale or pattern_lines"));
     }
     req.appearance().apply(doc, &mut next).map_err(invalid)?;
     if *before != next {

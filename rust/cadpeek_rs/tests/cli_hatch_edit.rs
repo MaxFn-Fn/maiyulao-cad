@@ -1,7 +1,7 @@
 //! `set` on an existing HATCH: pattern, scale, angle, gradient and boundary (#818).
 #![cfg(feature = "cli")]
 
-use acadrust::entities::{Hatch, HatchPatternType};
+use acadrust::entities::{BoundaryEdge, Hatch, HatchPatternType};
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter, EntityType, Handle};
 use serde_json::{json, Value};
@@ -1034,5 +1034,93 @@ fn a_flipped_normal_allows_only_a_scale_change() {
         assert_eq!((got.pattern_scale, got.normal.z), (2., -1.), "{ext}");
         let solid = edit(&src, "solid", json!([set(&h, json!({"pattern": "SOLID"}))]));
         assert!(only_hatch(&read(&solid)).is_solid, "{ext}");
+    }
+}
+
+#[test]
+fn an_angle_stored_another_way_round_is_already_the_angle_asked_for() {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    for ext in FORMATS {
+        let dir = tempfile::tempdir().unwrap();
+        let start = json!({"pattern": "ANSI31", "pattern_scale": 2, "pattern_angle": 270});
+        let made = create(dir.path(), "made", ext, json!([hatch(start)]));
+        // Another writer stores the same direction as -90 degrees.
+        let src = altered(&made, "src", |h| h.pattern_angle = -FRAC_PI_2);
+        let h = only_hatch(&read(&src));
+        assert!((h.pattern_angle + FRAC_PI_2).abs() < 1e-12, "{ext}: fixture");
+        for (i, degrees) in [270., -90., 630., 270. - 1e-9].into_iter().enumerate() {
+            let out = edit(
+                &src,
+                &format!("same{i}"),
+                json!([set(&h, json!({"pattern_angle": degrees}))]),
+            );
+            // Before, the lines turned a full circle and came back with other last digits.
+            assert_eq!(numbers(&only_hatch(&read(&out))), numbers(&h), "{ext} {degrees}");
+        }
+        // A real turn still turns: from the stored -90 to 0 is a quarter turn.
+        let got = only_hatch(&read(&edit(
+            &src,
+            "turned",
+            json!([set(&h, json!({"pattern_angle": 0}))]),
+        )));
+        let want = added(
+            dir.path(),
+            ext,
+            json!({"pattern": "ANSI31", "pattern_scale": 2, "pattern_angle": 0}),
+        );
+        assert!(got.pattern_angle.abs() < 1e-9, "{ext}: {}", got.pattern_angle);
+        assert_eq!(got.pattern.lines.len(), want.pattern.lines.len(), "{ext}");
+        for (a, b) in got.pattern.lines.iter().zip(&want.pattern.lines) {
+            let gap = (a.angle - b.angle).rem_euclid(TAU);
+            assert!(gap.min(TAU - gap) < 1e-9, "{ext}: {} != {}", a.angle, b.angle);
+            let close = |u: acadrust::Vector2, v: acadrust::Vector2| (u.x - v.x).hypot(u.y - v.y) < 1e-6;
+            assert!(close(a.offset, b.offset), "{ext}");
+            assert!(close(a.base_point, b.base_point), "{ext}");
+        }
+    }
+}
+
+#[test]
+fn a_boundary_or_fill_beyond_safe_coordinates_is_refused() {
+    let max = cad_kernel::MAX_SAFE_COORD;
+    let far = max * 2.;
+    for ext in FORMATS {
+        let dir = tempfile::tempdir().unwrap();
+        let start = json!({"pattern": "ANSI31", "pattern_scale": 2});
+        let src = create(dir.path(), "src", ext, json!([hatch(start)]));
+        let h = only_hatch(&read(&src));
+        let arc = |radius: f64| {
+            json!({"edges": [{"type": "arc", "center": [0, 0], "radius": radius,
+                "start_deg": 0, "end_deg": 360}]})
+        };
+        for fields in [json!({"points": square(-far, far)}), arc(far)] {
+            refused(&src, json!([set(&h, fields)]), "boundary coordinates exceed safe bounds");
+        }
+        let far_line = json!({"angle_deg": 0, "offset": [0, far], "dashes": []});
+        for fields in [
+            json!({"pattern_scale": 1e300}),
+            json!({"pattern": "U1", "pattern_lines": [far_line]}),
+            json!({"pattern": "ANSI31", "pattern_scale": far}),
+        ] {
+            refused(&src, json!([set(&h, fields)]), "pattern lines exceed safe bounds");
+        }
+        // At the bound itself, and with a large but safe scale, the edit still saves.
+        let got = only_hatch(&read(&edit(
+            &src,
+            "bound",
+            json!([set(&h, json!({"points": square(-max, max)}))]),
+        )));
+        let BoundaryEdge::Polyline(outer) = &got.paths[0].edges[0] else {
+            panic!("{ext}: polyline loop expected")
+        };
+        assert!(outer.vertices.iter().any(|v| v.x == max && v.y == max), "{ext}");
+        let got = only_hatch(&read(&edit(&src, "arc", json!([set(&h, arc(500.))]))));
+        assert!(matches!(got.paths[0].edges[0], BoundaryEdge::CircularArc(_)), "{ext}");
+        let got = only_hatch(&read(&edit(
+            &src,
+            "scaled",
+            json!([set(&h, json!({"pattern_scale": 1e6}))]),
+        )));
+        assert_eq!(got.pattern_scale, 1e6, "{ext}");
     }
 }
