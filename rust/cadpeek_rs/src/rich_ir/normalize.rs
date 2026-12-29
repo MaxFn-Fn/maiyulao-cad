@@ -1594,6 +1594,8 @@ struct RichBuildCtx<'a> {
     unsupported_count: usize,
     unsupported_kinds: Vec<&'static str>,
     complex_linetype_texts: usize,
+    linetype_rep_limits: linetype::RepLimitHits,
+    linetype_source: Handle,
     exploded_fallbacks: usize,
     raster_quads: usize,
     nonrect_vpclips: usize,
@@ -1611,6 +1613,7 @@ struct RichBuildCtx<'a> {
 
 #[derive(Clone)]
 struct ProtoStroke {
+    handle: Handle,
     pts: Vec<[f64; 3]>,
     closed: bool,
     layer: String,
@@ -1970,6 +1973,25 @@ impl<'a> RichBuildCtx<'a> {
                         eff_scale,
                         self.shx_reg.as_deref(),
                     );
+                    if expanded.rep_limited {
+                        self.linetype_rep_limits.record(self.parent_path, self.linetype_source);
+                        // Preserve joins, closure and width, excluding non-finite samples
+                        // just as the stepper does when building its arc-length table.
+                        let mut pts = pts;
+                        pts.retain(|p| p[0].is_finite() && p[1].is_finite());
+                        self.primitives.push(RichPrimitive::StrokePolyline {
+                            pts,
+                            closed,
+                            style: style_id,
+                            width_mul,
+                            constant_width_world,
+                            force_solid: true,
+                            explicit_dash_px: None,
+                            bezier_cubics: None,
+                            clip_id,
+                        });
+                        return;
+                    }
                     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(
                         expanded.dashes.len() + expanded.shape_strokes.len(),
                     );
@@ -3451,7 +3473,14 @@ impl<'a> RichBuildCtx<'a> {
         };
 
         let start = self.primitives.len();
+        // Exploded children can have null handles. Keep their source entity for
+        // the budget count, then restore the caller when leaving a nested visit.
+        let previous = self.linetype_source;
+        if !c.handle.is_null() {
+            self.linetype_source = c.handle;
+        }
         self.dispatch_emit_ctx(&ctx, stack);
+        self.linetype_source = previous;
         if !matches!(self.origin_path, OriginPath::Off) && !cad_kernel::is_insert(e) {
             self.record_origin(start, c, cad_kernel::dxftype_name(e), eff_layer);
         }
@@ -6178,6 +6207,8 @@ fn normalize_layout<'a>(
         unsupported_count: 0,
         unsupported_kinds: Vec::new(),
         complex_linetype_texts: 0,
+        linetype_rep_limits: Default::default(),
+        linetype_source: Handle::NULL,
         exploded_fallbacks: 0,
         raster_quads: 0,
         nonrect_vpclips: 0,
@@ -6271,6 +6302,7 @@ fn normalize_layout<'a>(
         unsupported_kinds: ctx.unsupported_kinds,
         used_draworder,
         complex_linetype_texts: ctx.complex_linetype_texts,
+        linetype_rep_limits: ctx.linetype_rep_limits,
         exploded_fallbacks: ctx.exploded_fallbacks,
         raster_quads: ctx.raster_quads,
         nonrect_vpclips: ctx.nonrect_vpclips,
@@ -6390,6 +6422,7 @@ fn compile_block_proto(
             1.0
         };
         strokes.push(ProtoStroke {
+            handle: c.handle,
             pts,
             closed,
             layer: c.layer.clone(),
@@ -7382,11 +7415,14 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
                 wpts.push([wx, wy]);
             }
             if finite && wpts.len() >= 2 {
+                // Cached block strokes bypass the normal entity visit.
+                let previous = std::mem::replace(&mut self.ctx.linetype_source, st.handle);
                 self.ctx.emit_polyline_with_linetype(
                     wpts,
                     st.closed,
                     PolylineStyle::new(style_id, &lt_name, st.lt_scale, clip_id),
                 );
+                self.ctx.linetype_source = previous;
             }
         }
         true
@@ -7786,6 +7822,8 @@ mod tests {
             unsupported_count: 0,
             unsupported_kinds: Vec::new(),
             complex_linetype_texts: 0,
+            linetype_rep_limits: Default::default(),
+            linetype_source: Handle::NULL,
             exploded_fallbacks: 0,
             raster_quads: 0,
             nonrect_vpclips: 0,
