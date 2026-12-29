@@ -615,6 +615,8 @@ fn angle_bucket_neighbors(b: i32) -> [i32; 3] {
     ]
 }
 
+mod obstacles;
+
 fn cap_segments_by_length(segs: &mut Vec<ObstacleSegment>, max_len: usize) -> usize {
     if segs.len() <= max_len {
         return 0;
@@ -3468,11 +3470,12 @@ fn extract_rooms_on_layers_with_budget(
     // Extract closed 4-LINE / small stitched-segment obstacle cycles on column/wall layers into `island_polys`
     if col_segs.len() >= 3 {
         crate::cache_version::check_cancelled()?;
+        obstacles::exclude_closed(&mut col_segs, snap_tol.max(min_seg_len), &island_polys)?;
         let col_dropped = cap_segments_by_length(&mut col_segs, budget.max_aux_segments);
         if col_dropped > 0 {
             degradation.push(format!(
                 "virtual_rooms_column_segment_cap_applied(kept={},dropped={col_dropped})",
-                budget.max_aux_segments
+                col_segs.len()
             ));
         }
         let col_graph: Vec<RoomSegment<'_>> =
@@ -3733,6 +3736,7 @@ fn extract_rooms_on_layers_with_budget(
             .any(|nb| wall_strips[nb.data].contains_point(pt, strip_margin))
     };
 
+    let island_polys = obstacles::unique(island_polys);
     // Precompute island area, bbox, and interior point ONCE outside the room loop + index in R*-Tree.
     struct PrecompIsland<'a> {
         sources: &'a RingSources,
@@ -3827,7 +3831,6 @@ fn extract_rooms_on_layers_with_budget(
 
         // Find strictly enclosed interior column/shaft islands NOT already inside a direct child face
         let mut enclosed_islands: Vec<&[[f64; 2]]> = Vec::new();
-        let mut seen_island_keys: HashSet<(i64, i64, i64)> = HashSet::new();
         let mut island_sources = Vec::new();
         let mut island_cands: Vec<usize> = island_tree
             .locate_in_envelope_intersecting(f_env)
@@ -3855,16 +3858,8 @@ fn extract_rooms_on_layers_with_budget(
             if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
                 continue;
             }
-            let ipoly = isl.poly;
-            let key = (
-                (ic[0] / snap_tol.max(1e-3)).round() as i64,
-                (ic[1] / snap_tol.max(1e-3)).round() as i64,
-                (iarea / min_island_area_cad.max(1e-6)).round() as i64,
-            );
-            if seen_island_keys.insert(key) {
-                enclosed_islands.push(ipoly);
-                island_sources.push(isl.sources);
-            }
+            enclosed_islands.push(isl.poly);
+            island_sources.push(isl.sources);
         }
 
         let total_clip_count = pre_clip_count + enclosed_islands.len();

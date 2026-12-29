@@ -112,6 +112,79 @@ fn build_multi_room_doc(cols: usize, rows: usize, dx: f64, dy: f64) -> CadDocume
     doc
 }
 
+fn concentric_columns(sizes: &[(f64, f64)]) -> CadDocument {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    let mut rectangle = |w: f64, h: f64, layer: &str, reverse: bool| {
+        let (x, y) = (w / 2., h / 2.);
+        let mut pts = [(-x, -y), (x, -y), (x, y), (-x, y)];
+        if reverse {
+            pts.reverse();
+            pts.rotate_left(1);
+        }
+        add_poly(&mut doc, &pts, true, layer);
+    };
+    rectangle(4000., 3000., "WALL", false);
+    rectangle(4400., 3400., "WALL", false);
+    for (i, &(w, h)) in sizes.iter().enumerate() {
+        rectangle(w, h, "S-COLUMN", i % 2 == 1);
+    }
+    doc
+}
+
+#[test]
+fn island_identification_preserves_distinct_rings_and_all_coincident_owners() {
+    let square = (500., 500.);
+    let larger = (510., 510.);
+    let wide = (1000., 250.);
+    for (other, area) in [(larger, 11739900.), (wide, 11625000.), (square, 11750000.)] {
+        for sizes in [[square, other], [other, square]] {
+            let doc = concentric_columns(&sizes);
+            let report =
+                extract_virtual_rooms_from_doc(&doc, "boxes.dxf", "Model", false, None).unwrap();
+            assert_eq!(report.virtual_rooms.len(), 1);
+            let room = &report.virtual_rooms[0];
+            assert_eq!(room.area_cad, area, "{sizes:?}");
+            let ev = room.area_evidence.as_ref().unwrap();
+            assert_eq!(ev.replay().polygons, room.net_polygons);
+            let owners: std::collections::BTreeSet<_> = ev
+                .island_sources
+                .iter()
+                .flat_map(|s| s.scene_rows.iter().copied())
+                .collect();
+            assert_eq!(owners.len(), 2);
+            if other == square {
+                assert_eq!(ev.islands.len(), 1);
+            }
+            assert!(ev.island_sources.iter().all(|s| s.edges.is_empty()));
+            assert_eq!(ev.islands.len(), if other == square { 1 } else { 2 });
+        }
+    }
+}
+
+#[test]
+fn closed_islands_do_not_exhaust_the_linework_budget() {
+    let mut doc = concentric_columns(&[(500., 500.)]);
+    let corners = [[900., 0.], [1100., 0.], [1100., 200.], [900., 200.]];
+    for i in 0..4 {
+        let [x, y] = corners[i];
+        let [u, v] = corners[(i + 1) % 4];
+        let mut line = Line::from_coords(x, y, 0., u, v, 0.);
+        line.common.layer = "S-COLUMN".into();
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
+    let budget = AecRoomsBudget {
+        max_aux_segments: corners.len(),
+        ..Default::default()
+    };
+    let report =
+        extract_virtual_rooms_from_doc_with_budget(&doc, "boxes.dxf", "Model", false, budget)
+            .unwrap();
+    assert_eq!(report.virtual_rooms.len(), 1);
+    assert!(!report.degradation.degraded);
+    assert_eq!(report.virtual_rooms[0].area_cad, 11710000.);
+}
+
 #[test]
 fn default_budget_extracts_all_rooms_accurately_including_large_origin() {
     for offset in [0.0, 1e7] {
