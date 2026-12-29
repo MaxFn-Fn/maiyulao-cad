@@ -5,6 +5,7 @@
 //! (the standalone `maiyulao-cad` CLI additionally uses `mimalloc` on Linux/macOS/Windows, and Bionic Scudo on Android).
 
 pub mod advanced_tables;
+pub mod area_evidence;
 pub mod batch_frames;
 mod bbox_overlap;
 pub use cad_scene_ir::cache_version;
