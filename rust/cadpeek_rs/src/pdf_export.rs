@@ -50,7 +50,7 @@ use std::sync::Arc;
 mod curves_xobj;
 mod geo_links;
 mod layers;
-mod page_points;
+pub(crate) mod page_points;
 use page_points::ClosedPoints;
 mod plot;
 mod publication;
@@ -65,6 +65,9 @@ pub fn clear_krilla_font_cache() {
 
 #[derive(Serialize, Clone)]
 pub struct PdfPageInfo {
+    /// Millimetre translation to the lower-left page origin, before plotting.
+    #[serde(skip)]
+    pub(crate) model_offset: Option<[f64; 2]>,
     pub physical_plot: bool,
     pub layout: String,
     pub label: String,
@@ -1912,6 +1915,7 @@ fn render_prepared_into_pdf_doc(
     let geo_measure = geo_links::compute_page_geo_measure(doc, Some(parent_path), &prepared.raw_layout, &vp);
 
     Ok(PdfPageInfo {
+        model_offset: (!vp.do_rot).then(|| [vp.pad / vp.scale - vp.xmin, vp.pad / vp.scale - vp.ymin]),
         physical_plot: plot.is_some(),
         layout: prepared.decoded_layout.clone(),
         label: label.to_string(),

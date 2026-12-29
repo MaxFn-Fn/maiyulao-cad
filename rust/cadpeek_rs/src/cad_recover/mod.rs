@@ -1096,6 +1096,7 @@ mod tests {
         }
 
         let mut outcome = crate::pdf_ingest::PdfExportOutcome {
+            area_data: None,
             placement_paths: Default::default(),
             doc,
             page_1based: 1,
