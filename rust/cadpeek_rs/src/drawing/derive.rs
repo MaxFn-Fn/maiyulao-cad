@@ -19,6 +19,7 @@ mod construction;
 pub(super) mod cut;
 mod endpoint;
 mod join;
+pub(super) mod pedit;
 mod poly_corner;
 mod rect_edge;
 
@@ -432,6 +433,9 @@ pub(super) fn apply(
     mut raw: Value,
     single_edit: bool,
 ) -> Result<Applied, String> {
+    if pedit::requested(&raw) {
+        return pedit::apply(doc, batch, raw).map_err(|e| e.message().to_owned());
+    }
     let preserve = raw["on_association"] == "preserve";
     let mut driver = None;
     if preserve {

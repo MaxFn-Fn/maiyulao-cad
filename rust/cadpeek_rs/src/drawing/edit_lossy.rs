@@ -1357,6 +1357,10 @@ fn execute_extended_edit(
         std::mem::take(&mut req.operations), (dwg, allow_lossy, ent_cap, geom_budget),
     )?;
     degraded_reasons.extend(assoc_notes);
+    if !allow_lossy {
+        batch.refuse_losses()?;
+    }
+    degraded_reasons.append(&mut batch.losses);
     super::lineage::append(&mut working, Some(version), std::mem::take(&mut batch.lineage))?;
     check_prewrite_protect(original, &working, &batch, protect)?;
     if !allow_lossy {

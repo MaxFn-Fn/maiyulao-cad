@@ -459,6 +459,9 @@ declare namespace cad {
     renameBlock(oldName: string, newName: string): this;
     blockify(name: string, targets: TargetRef | TargetRef[], opts?: { base_point?: Pt; layer?: string; id?: string }): this;
     replaceStrokesWithText(targets: TargetRef | TargetRef[], x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
+    /** A polyline or a spline also takes `closed`, `reverse`; a polyline `constant_width`, `plinegen`,
+     * `vertex_edits: {index, move?, insert?, remove?, bulge?, width?}[]`; a spline `fit_point_edits`,
+     * `control_point_edits: {index, move?, weight?}[]`, `fit_tolerance`. Numbers count from 0 in the order before the operation. */
     set(target: TargetRef, patch: Opts): this;
     setDynamicParams(target: TargetRef, params: Record<string, string | number | boolean>): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;

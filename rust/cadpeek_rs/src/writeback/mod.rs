@@ -17,7 +17,7 @@ pub(crate) mod references;
 pub mod spec_audit;
 
 pub(crate) use conservation::{
-    close, near, normalize_table_roundtrip_common, same_attributes, same_block_identity,
+    close, close_tol, near, normalize_table_roundtrip_common, same_attributes, same_block_identity,
     same_common, same_entity_geometry, same_owned, same_review, same_spline_shape,
     same_viewport_projection,
 };

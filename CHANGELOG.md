@@ -4,6 +4,10 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### 新增
+
+- **原地编辑已有多段线和样条 (`#818`,PEDIT / SPLINEDIT 部分)**: 编辑操作 `set` 可按句柄修改 LWPOLYLINE、2D POLYLINE 和 SPLINE:闭合/打开、反向;多段线的统一宽度、分段宽度、凸度、插入/移动/删除顶点与 PLINEGEN(`vertex_edits`,凸度和宽度随各自线段);样条的拟合点(`fit_point_edits`)、控制点与权重(`control_point_edits`)和拟合公差。顶点编号从 0 起,按该操作执行前的顺序计数。反向精确翻转已存储的曲线;拟合样条重新拟合若替换了不同的已存储曲线,记入 `degraded_reasons`(`strict` 拒绝);会丢失不均匀节点的闭合/打开,以及打开后两端仍相接的情况,直接拒绝。修改控制点会丢弃拟合数据(`fit_data_dropped`)。关联填充和标注按现有规则跟随,或解除并在 `degraded_reasons` 中报告(`strict` 则拒绝)。不含 PEDIT 拟合/样条曲线平滑、三维多段线和样条转多段线。
+
 ## [13.5.0] - 2026-12-29
 
 本版汇总 `v13.4.0` 之后的全部 26 项合入更新（覆盖 Web UI 大图渐进渲染/多语种/AI 页面登录/算量复核、拆图视口与 CAD 目录规划、PDF/HATCH/OLE 位图预览保真、底层依赖瘦身、示例画廊及算量拟合优化）：
