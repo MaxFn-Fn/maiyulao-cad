@@ -5,14 +5,22 @@ use acadrust::types::{Vector2, Vector3};
 
 const EXTENT_UNKNOWN: &str = "underlay_extent_unknown";
 
-/// Separate the regions without an area and the number of underlays without a stored extent from
-/// the reasons that shorten wire lengths. A missing extent concerns only bounds.
-pub(in crate::scene_ir) fn split_reasons(
-    mut errors: BTreeMap<&'static str, usize>,
-) -> (region_area::OmittedRegions, usize, Vec<String>) {
-    let unknown_extents = errors.remove(EXTENT_UNKNOWN).unwrap_or_default();
-    let (regions, lengths) = region_area::OmittedRegions::split_off(errors);
-    (regions, unknown_extents, lengths)
+/// The number of emitted underlay rows that stand on the insertion point alone.
+///
+/// Counted from the final rows rather than while visiting, so an underlay dropped by an XCLIP, the
+/// coordinate guard or the entity budget is not reported, and a row replayed from a shared viewport
+/// snapshot without a second visit is still reported once per row. A missing extent concerns only bounds, never the
+/// wire lengths or areas.
+pub(in crate::scene_ir) fn count_unknown_extents(rows: &[SceneEntity]) -> usize {
+    rows.iter().filter(|row| stands_on_insertion_point(row)).count()
+}
+
+/// Only [`BuildCtx::visit_underlay`] emits `UNDERLAY` rows, and it emits a single point exactly
+/// when no clip boundary gives the extent; a clip boundary always yields at least four points.
+fn stands_on_insertion_point(row: &SceneEntity) -> bool {
+    row.etype == "UNDERLAY"
+        && matches!(row.representation, Representation::BoundingBox)
+        && row.points.len() == 1
 }
 
 pub(in crate::scene_ir) fn unknown_extents_reason(count: usize) -> Option<String> {
@@ -39,16 +47,14 @@ fn clip_outline(underlay: &Underlay) -> Option<Vec<Vector3>> {
 }
 
 impl BuildCtx<'_> {
-    /// One row per underlay: its clip boundary, or the insertion point alone.
+    /// One row per underlay: its clip boundary, or the insertion point alone. The rows that stand on
+    /// the insertion point alone are counted by [`count_unknown_extents`].
     pub(super) fn visit_underlay(
         &mut self,
         underlay: &Underlay,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
-        let outline = clip_outline(underlay).unwrap_or_else(|| {
-            *self.projection_errors.entry(EXTENT_UNKNOWN).or_default() += 1;
-            vec![underlay.insertion_point]
-        });
+        let outline = clip_outline(underlay).unwrap_or_else(|| vec![underlay.insertion_point]);
         let points: Vec<[f64; 2]> = outline
             .into_iter()
             .map(|p| leaf.world.apply_xyz_xy(p.x, p.y, p.z).into())
@@ -131,6 +137,108 @@ mod tests {
                 assert_eq!(scene.degraded_reasons(), ["underlay_extent_unknown(1)"]);
             }
         }
+    }
+
+    #[test]
+    fn canonical_view_reports_the_unknown_extent_of_an_unclipped_underlay() {
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Underlay(underlay(5.0, 7.0))).unwrap();
+        let scene = scene(&doc);
+        let view = scene.to_canonical_scene();
+        assert_eq!(view.diagnostics.degraded_reasons, ["underlay_extent_unknown(1)"]);
+        // The budget-denied empty view keeps the same geometry reasons ahead of its own.
+        let denied = crate::memory_budget::with_test_limit(1, || scene.canonical_scene());
+        assert_eq!(
+            denied.diagnostics.degraded_reasons.first().map(String::as_str),
+            Some("underlay_extent_unknown(1)"),
+            "{:?}",
+            denied.diagnostics.degraded_reasons
+        );
+    }
+
+    #[test]
+    fn canonical_view_of_a_clipped_underlay_is_not_degraded() {
+        let mut page = underlay(0.0, 0.0);
+        page.set_rectangular_clip(Vector2::new(0.0, 0.0), Vector2::new(4.0, 3.0));
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Underlay(page)).unwrap();
+        let scene = scene(&doc);
+        let view = scene.to_canonical_scene();
+        assert!(view.diagnostics.degraded_reasons.is_empty(), "{:?}", view.diagnostics.degraded_reasons);
+    }
+
+    #[test]
+    fn clip_bounds_hold_at_tiny_and_huge_scales() {
+        // Rectangle 0,0..4,3 on the page; the scale multiplies it about the insertion point.
+        for (scale, origin) in [(1e-6, [1e-3, -2e-3]), (1e6, [-5e8, 3e8])] {
+            let mut page = underlay(origin[0], origin[1]);
+            page.set_rectangular_clip(Vector2::new(0.0, 0.0), Vector2::new(4.0, 3.0));
+            page.set_scale(scale);
+            let mut doc = CadDocument::new();
+            doc.add_entity(EntityType::Underlay(page)).unwrap();
+            let scene = scene(&doc);
+            let [bbox] = boxes(&scene)[..] else { panic!("one underlay row") };
+            let want = [origin[0], origin[1], origin[0] + 4.0 * scale, origin[1] + 3.0 * scale];
+            let tol = 1e-9 * want.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            assert!(bbox.iter().zip(&want).all(|(a, b)| (a - b).abs() <= tol), "{bbox:?} != {want:?}");
+            assert!(scene.degraded_reasons().is_empty(), "{:?}", scene.degraded_reasons());
+        }
+    }
+
+    #[test]
+    fn nested_blocks_transform_and_count_each_unclipped_placement() {
+        // INNER holds the page; OUTER places INNER twice; the model places OUTER once, scaled.
+        fn add_block(doc: &mut CadDocument, name: &str) -> acadrust::types::Handle {
+            let mut record = acadrust::tables::BlockRecord::new(name);
+            record.handle = doc.allocate_handle();
+            let handle = record.handle;
+            doc.block_records.add(record).unwrap();
+            handle
+        }
+        let mut doc = CadDocument::new();
+        let inner = add_block(&mut doc, "INNER");
+        let outer = add_block(&mut doc, "OUTER");
+        let mut page = EntityType::Underlay(underlay(1.0, 1.0));
+        page.common_mut().owner_handle = inner;
+        doc.add_entity(page).unwrap();
+        for x in [10.0, 20.0] {
+            let mut insert = EntityType::Insert(Insert::new("INNER", Vector3::new(x, 0.0, 0.0)));
+            insert.common_mut().owner_handle = outer;
+            doc.add_entity(insert).unwrap();
+        }
+        let mut top = Insert::new("OUTER", Vector3::new(1000.0, 0.0, 0.0));
+        top.set_x_scale(2.0);
+        top.set_y_scale(2.0);
+        doc.add_entity(EntityType::Insert(top)).unwrap();
+        let scene = scene(&doc);
+        assert_eq!(boxes(&scene), [[1022.0, 2.0, 1022.0, 2.0], [1042.0, 2.0, 1042.0, 2.0]]);
+        assert_eq!(scene.degraded_reasons(), ["underlay_extent_unknown(2)"]);
+        assert!(scene.quantity_degradations().is_empty(), "{:?}", scene.quantity_degradations());
+    }
+
+    #[test]
+    fn an_underlay_rejected_by_the_coordinate_guard_is_not_counted() {
+        // Beyond the safe coordinate range the row is skipped, so nothing of it is in the bounds.
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Underlay(underlay(1e300, 0.0))).unwrap();
+        doc.add_entity(EntityType::Underlay(underlay(2.0, 3.0))).unwrap();
+        let scene = scene(&doc);
+        assert_eq!(boxes(&scene), [[2.0, 3.0, 2.0, 3.0]]);
+        let reasons = scene.degraded_reasons();
+        assert!(reasons.iter().any(|r| r == "underlay_extent_unknown(1)"), "{reasons:?}");
+        assert!(!reasons.iter().any(|r| r == "underlay_extent_unknown(2)"), "{reasons:?}");
+    }
+
+    #[test]
+    fn a_single_stored_clip_vertex_is_not_an_extent() {
+        let mut page = underlay(3.0, 4.0);
+        page.clip_boundary_vertices = vec![Vector2::new(9.0, 9.0)];
+        page.flags.set(UnderlayDisplayFlags::CLIPPING, true);
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Underlay(page)).unwrap();
+        let scene = scene(&doc);
+        assert_eq!(boxes(&scene), [[3.0, 4.0, 3.0, 4.0]]);
+        assert_eq!(scene.degraded_reasons(), ["underlay_extent_unknown(1)"]);
     }
 
     #[test]
