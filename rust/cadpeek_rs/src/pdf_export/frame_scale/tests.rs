@@ -215,3 +215,82 @@ fn sheet_scale_fitted_label_alone_cannot_calibrate_unitless_geometry() {
     assert_eq!(back.doc.header.insertion_units, 0);
     assert_eq!(back.scale_source, "frame_viewport_uncalibrated");
 }
+
+fn view(bounds: [f64; 4], mm_per_pt: f64) -> super::ViewMeasure {
+    super::ViewMeasure { bounds, mm_per_pt }
+}
+
+#[test]
+fn sheet_scale_overlap_rejects_only_disagreeing_views_sharing_area() {
+    use super::conflicting_overlap as clash;
+    let main = view([100., 100., 700., 500.], 35.28);
+    assert!(!clash(&[]));
+    assert!(!clash(&[main]));
+    // A nested detail at another scale cannot be resolved by /VP order.
+    assert!(clash(&[view([300., 200., 400., 300.], 17.64), main]));
+    assert!(clash(&[main, view([300., 200., 400., 300.], 17.64)]));
+    // The smallest positive overlap is still a shared region.
+    let sliver = 700. - f64::EPSILON * 512.;
+    assert!(sliver < 700.);
+    assert!(clash(&[main, view([sliver, 100., 900., 500.], 17.64)]));
+    assert!(clash(&[main, view([sliver, 499., 900., 900.], 17.64)]));
+    // Shared edges and corners enclose no area; disjoint views never clash.
+    assert!(!clash(&[main, view([700., 100., 900., 500.], 17.64)]));
+    assert!(!clash(&[main, view([700., 500., 900., 800.], 17.64)]));
+    assert!(!clash(&[main, view([800., 100., 900., 500.], 17.64)]));
+    // Views with one scale agree wherever they overlap.
+    assert!(!clash(&[main, view([300., 200., 400., 300.], 35.28)]));
+    // Any disagreeing pair spoils the set, not just neighbours in order.
+    assert!(clash(&[
+        view([300., 200., 400., 300.], 17.64),
+        view([800., 100., 900., 500.], 17.64),
+        main,
+    ]));
+}
+
+#[test]
+fn sheet_scale_nested_detail_at_another_scale_publishes_no_viewport() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("nested.dxf");
+    let pdf = tmp.path().join("nested.pdf");
+    let mut doc = sheets();
+    // A 1:50 detail inside SHEET-A's 1:100 viewport.
+    let mut detail = Viewport::with_size(Vector3::new(420., 300., 0.), 200., 150.);
+    detail.id = 4;
+    detail.view_center = Vector3::new(13000., 22000., 0.);
+    detail.view_height = 7500.;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(detail)), "Layout1").unwrap();
+    DxfWriter::new(&doc).write_to_file(&src).unwrap();
+    let frames = [
+        ("nested".to_string(), (0., 0., 841., 594.)),
+        ("intact".to_string(), (1000., 0., 1841., 594.)),
+    ];
+    super::super::export_pdf_frames(
+        src.to_str().unwrap(),
+        pdf.to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        &frames,
+        None,
+        None,
+    )
+    .unwrap();
+    let parsed = lopdf::Document::load(&pdf).unwrap();
+    let pages = parsed.get_pages();
+    let nested = parsed.get_dictionary(pages[&1]).unwrap();
+    assert!(nested.get(b"VP").is_err(), "overlapping scales must not publish /VP");
+    assert!(nested.get(b"MaiyulaoUncalibratedFrame").unwrap().as_bool().unwrap());
+    let intact = parsed.get_dictionary(pages[&2]).unwrap();
+    assert_eq!(intact.get(b"VP").unwrap().as_array().unwrap().len(), 1);
+    assert!(intact.get(b"MaiyulaoUncalibratedFrame").is_err());
+    let back =
+        load_single_pdf_page_for_export(&pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_eq!(back.scale_ratio, None);
+    assert_eq!(back.scale_source, "frame_viewport_uncalibrated");
+    assert_eq!(back.doc.header.insertion_units, 0);
+    let sibling =
+        load_single_pdf_page_for_export(&pdf, 2, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_eq!(sibling.scale_source, "pdf_vp_measure");
+    assert_eq!(sibling.doc.header.insertion_units, 4);
+}

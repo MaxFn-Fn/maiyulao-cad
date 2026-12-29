@@ -91,7 +91,27 @@ fn mixed_measures(doc: &CadDocument, page: PdfViewport, views: Vec<([f64; 4], f6
         }
         details.push(ViewMeasure { bounds, mm_per_pt });
     }
+    // ISO 32000-2 §12.9 resolves a point by the last /VP entry whose BBox
+    // contains it. Where views of different scales overlap, that order would
+    // silently measure one view with the other's scale, so no /VP is valid.
+    if conflicting_overlap(&details) {
+        return FrameScale::Ambiguous;
+    }
     FrameScale::Mixed(details)
+}
+
+/// Whether two views with different scales share a region of positive area.
+/// Edge contact has no area to measure; equal scales agree wherever they overlap.
+fn conflicting_overlap(views: &[ViewMeasure]) -> bool {
+    views.iter().enumerate().any(|(i, a)| {
+        views[i + 1..].iter().any(|b| {
+            let w = a.bounds[2].min(b.bounds[2]) - a.bounds[0].max(b.bounds[0]);
+            let h = a.bounds[3].min(b.bounds[3]) - a.bounds[1].max(b.bounds[1]);
+            w > 0.
+                && h > 0.
+                && cad_kernel::round_sig12(a.mm_per_pt) != cad_kernel::round_sig12(b.mm_per_pt)
+        })
+    })
 }
 
 /// For unitless files require independent, agreeing paper text and viewport scale.
