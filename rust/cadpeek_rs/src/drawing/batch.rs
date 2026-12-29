@@ -416,6 +416,10 @@ impl Batch {
         } else {
             None
         };
+        if kind == "center_mark" {
+            super::center_mark::resolve(doc, self, &mut raw)
+                .map_err(|e| e.message().to_owned())?;
+        }
         let snaps = snap::points(doc, self, &mut raw)?;
         let item: Item = serde_json::from_value(raw).map_err(|e| e.to_string())?;
         let weight = match &item.shape {
@@ -450,8 +454,17 @@ impl Batch {
             }
             _ => document::weight(&item),
         };
-        self.reserve(1, weight)?;
-        let h = entities::add_item(doc, item, self.space, self.next_dim)?;
+        // The limits count objects, and a center mark is up to six lines.
+        let planned = if matches!(item.shape, Shape::CenterMark { .. }) {
+            super::center_mark::MAX_LINES
+        } else {
+            1
+        };
+        self.reserve(planned, weight)?;
+        let added = super::center_mark::add_items(doc, item, self.space, self.next_dim)
+            .map_err(|e| e.message().to_owned())?;
+        self.give_back(planned.saturating_sub(added.len()), weight);
+        let h = *added.first().ok_or("nothing was added")?;
         if !snaps.is_empty() {
             self.snaps.insert(h, snaps);
         }
@@ -462,7 +475,10 @@ impl Batch {
         if let Some(name) = &id {
             self.bind(name, h)?;
         }
-        self.created.push((i, kind, id, h));
+        self.created.push((i, kind.clone(), id, h));
+        for &extra in added.iter().skip(1) {
+            self.created.push((i, kind.clone(), None, extra));
+        }
         Ok(h)
     }
 
@@ -516,8 +532,12 @@ impl Batch {
                 if raw["op"] == "add" {
                     raw.as_object_mut().ok_or("expected object")?.remove("op");
                     let id = raw.get("id").cloned();
+                    let before = self.created.len();
                     let h = self.add(doc, raw, base + i)?;
-                    self.record_lineage(Op::Add, &[], &[h]);
+                    let added: Vec<Handle> = self.created[before..].iter().map(|c| c.3).collect();
+                    for output in added {
+                        self.record_lineage(Op::Add, &[], &[output]);
+                    }
                     return Ok(json!({"op":"add","handle_hex":hex(h),"id":id}));
                 }
                 if raw["op"] == "draw_order" {
