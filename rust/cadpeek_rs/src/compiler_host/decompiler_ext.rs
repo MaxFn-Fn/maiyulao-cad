@@ -294,6 +294,37 @@ pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Resul
     Ok(format!(", widths: [{}]", pairs.join(", ")))
 }
 
+/// Write the stroke an object sets itself onto its `entities` record:
+/// `lineweight` (1/100 mm, or "ByBlock"), `linetype` (its stored name),
+/// `linetype_scale` when not 1, and a wide LWPOLYLINE's `width` or `widths`.
+/// ByLayer, a scale of 1 and a thin polyline add nothing, as in `code`.
+pub(super) fn record_stroke(e: &EntityType, rec: &mut Value) {
+    use acadrust::types::LineWeight;
+    let c = e.common();
+    match c.line_weight {
+        LineWeight::Value(n) => rec["lineweight"] = json!(n),
+        LineWeight::ByBlock => rec["lineweight"] = json!("ByBlock"),
+        LineWeight::ByLayer | LineWeight::Default => {}
+    }
+    let name = c.linetype.trim();
+    if !name.is_empty() && !name.eq_ignore_ascii_case("bylayer") {
+        rec["linetype"] = json!(name);
+    }
+    let s = c.linetype_scale;
+    if s.is_finite() && s > 0.0 && s != 1.0 {
+        rec["linetype_scale"] = json!(s);
+    }
+    let EntityType::LwPolyline(lp) = e else { return };
+    const THIN: f64 = 1e-6;
+    let cw = lp.constant_width;
+    if cw.is_finite() && cw.abs() > THIN {
+        rec["width"] = json!(cw.abs());
+    } else if lp.vertices.iter().any(|v| v.start_width.abs() > THIN || v.end_width.abs() > THIN) {
+        let pairs: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.start_width.abs(), v.end_width.abs()]).collect();
+        rec["widths"] = json!(pairs);
+    }
+}
+
 pub(super) struct ExtStyle<'a> {
     pub target: &'a str,
     pub color: Option<u8>,

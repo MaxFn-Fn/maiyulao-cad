@@ -2305,7 +2305,13 @@ pub(super) fn decompile_document_with_opts(
             entities_json: &mut entities_json,
             code: dst_code,
         };
+        let before = target.entities_json.as_ref().map_or(0, Vec::len);
         emit_single_entity(doc, e, scene, &mut ctx, &mut target);
+        if let Some(list) = target.entities_json.as_mut() {
+            for rec in &mut list[before..] {
+                super::decompiler_ext::record_stroke(e, rec);
+            }
+        }
         if !opts.include_code {
             scratch_code.clear();
         }
