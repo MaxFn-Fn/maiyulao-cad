@@ -3674,8 +3674,13 @@ impl<'a> RichBuildCtx<'a> {
                 matches!(label.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
             ),
         };
-        let ap_ok = use_ap
-            && (label.alignment_point.x.abs() > 1e-6 || label.alignment_point.y.abs() > 1e-6);
+        // A centered ATTRIB can have a real group 11 at the block origin.
+        // Using its cached start here would apply the horizontal offset twice.
+        let ap_ok = if matches!(label.horizontal_alignment, AttHAlign::Center | AttHAlign::Middle) {
+            label.alignment_point.x.is_finite() && label.alignment_point.y.is_finite()
+        } else {
+            use_ap && (label.alignment_point.x.abs() > 1e-6 || label.alignment_point.y.abs() > 1e-6)
+        };
         let pt = if ap_ok {
             label.alignment_point
         } else {
@@ -7766,6 +7771,31 @@ mod tests {
             raster_decoded_bytes: 0,
             block_protos: Default::default(),
         }
+    }
+
+    #[test]
+    fn centered_attribute_keeps_origin_anchor_when_its_start_moves_932() {
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        let transform = Mat4::translation(100., 200., 0.);
+        let walk = WalkCtx {
+            mat: &transform,
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: None,
+            depth: 1,
+        };
+        let mut att = AttributeEntity::simple("TAG", "AAAA");
+        att.set_alignment(AttHAlign::Center, AttVAlign::Middle);
+        att.insertion_point = Vector3::new(-16., -5., 0.);
+        att.alignment_point = Vector3::ZERO;
+        ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut Vec::new());
+        let [RichPrimitive::PositionedText(label)] = ctx.primitives.as_slice() else {
+            panic!("expected a single attribute label");
+        };
+        assert_eq!(label.anchor_world, [100., 200.]);
+        assert_eq!((label.align_x, label.align_y), (0.5, 0.5));
     }
 
     #[test]
