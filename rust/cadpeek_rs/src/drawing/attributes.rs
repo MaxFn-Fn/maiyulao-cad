@@ -53,6 +53,28 @@ fn anchor_fraction(attr: &AttributeEntity) -> Option<AttribJustification> {
         .then_some(justification)
 }
 
+/// The width factor and height a CAD reader regenerates this ATTRIB with. Group
+/// 41 and group 40 belong to the entity: AutoCAD copies the STYLE's width factor
+/// and fixed height into them when the text is created and draws with them from
+/// then on, and accepts any positive width factor (`AcDbText::setWidthFactor`;
+/// DXF ATTRIB group 41, default 1). The point written here is persisted, so unlike
+/// the preview's `resolve_wf_h` it neither clamps the factor to a display range
+/// nor lets the STYLE override an explicit 1. The STYLE, then the DXF default,
+/// stand in only for a value no CAD writer accepts: non-positive or non-finite.
+fn regenerated_scale(
+    style: Option<&acadrust::tables::TextStyle>,
+    attr: &AttributeEntity,
+) -> (f64, f64) {
+    let positive = |v: f64| (v.is_finite() && v > 0.).then_some(v);
+    let width_factor = positive(attr.width_factor)
+        .or_else(|| style.and_then(|s| positive(s.width_factor)))
+        .unwrap_or(1.);
+    let height = positive(attr.height.abs())
+        .or_else(|| style.and_then(|s| positive(s.height)))
+        .unwrap_or(0.);
+    (width_factor, height)
+}
+
 /// Group 11 is the anchor, but a DWG reader may draw from the cached group 10
 /// until the first edit. Replace the component along the text baseline, and
 /// keep the one across it: the original offset carries the drawing's own font
@@ -94,12 +116,7 @@ fn anchored_start(doc: &CadDocument, attr: &AttributeEntity, old: &str, new: &st
         (offset * (after / before), rise)
     } else {
         // Empty defaults and coincident points have no usable width to scale.
-        let (wf, height) = crate::text_decode::resolve_wf_h(
-            style.map(crate::text_decode::text_style_wf_h),
-            Some(attr.width_factor),
-            attr.height,
-            1.,
-        );
+        let (wf, height) = regenerated_scale(style, attr);
         // Text generation flags: 2 mirrors the advance, 4 the height.
         let direction = if attr.text_generation_flags & 2 != 0 {
             -1.
@@ -663,5 +680,74 @@ mod tests {
         a.alignment_point = Vector3::ZERO;
         a.is_multiline = true;
         assert_eq!(anchored_start(&doc, &a, "AA", "A"), a.insertion_point);
+    }
+
+    #[test]
+    fn start_fallback_uses_group_41_outside_the_preview_range_932() {
+        // Coincident points and empty defaults scale the box by group 41 itself.
+        // AutoCAD regenerates with any positive width factor, so the preview's
+        // [0.30, 2.0] display clamp and its 0.1 floor must not move a stored start.
+        let doc = CadDocument::new();
+        let anchor = Vector3::new(10., 20., 0.);
+        // 0.5 sits inside the preview range as a control; the others fall outside it.
+        for wf in [0.0625, 0.125, 0.25, 0.5, 3., 100.] {
+            // Two CJK glyphs advance two text heights: 8 units at width factor 1.
+            let advance = 8. * wf;
+            for (h, v, x, y) in [
+                (HorizontalAlignment::Right, VerticalAlignment::Baseline, 10. - advance, 20.),
+                (HorizontalAlignment::Middle, VerticalAlignment::Baseline, 10. - advance / 2., 18.),
+            ] {
+                for old in ["AA", ""] {
+                    let mut a = AttributeEntity::simple("TAG", old);
+                    a.set_alignment(h, v);
+                    a.height = 4.;
+                    a.width_factor = wf;
+                    a.insertion_point = anchor;
+                    a.alignment_point = anchor;
+                    replace_value(&doc, &mut a, "标签".into(), None);
+                    let expected = Vector3::new(x, y, 0.);
+                    assert_eq!(a.insertion_point, expected, "{wf} {h:?} {old:?}");
+                    assert_eq!(a.alignment_point, anchor);
+                }
+            }
+            // An empty default with its start cached below group 11 keeps that rise.
+            let mut a = AttributeEntity::simple("TAG", "");
+            a.horizontal_alignment = HorizontalAlignment::Center;
+            a.height = 4.;
+            a.width_factor = wf;
+            a.insertion_point = Vector3::new(0., -2., 0.);
+            replace_value(&doc, &mut a, "标签".into(), None);
+            assert_eq!(a.insertion_point, Vector3::new(-advance / 2., -2., 0.), "{wf}");
+        }
+    }
+
+    #[test]
+    fn start_fallback_reads_the_style_only_for_an_unusable_group_41_932() {
+        let mut doc = CadDocument::new();
+        let style = doc.text_styles.get_mut("Standard").expect("default text style");
+        style.width_factor = 0.125;
+        style.height = 5.;
+        let anchor = Vector3::new(10., 20., 0.);
+        let start = |wf: f64, height: f64| {
+            let mut a = AttributeEntity::simple("TAG", "");
+            a.text_style = "Standard".into();
+            a.horizontal_alignment = HorizontalAlignment::Right;
+            a.height = height;
+            a.width_factor = wf;
+            a.insertion_point = anchor;
+            a.alignment_point = anchor;
+            replace_value(&doc, &mut a, "标签".into(), None);
+            a.insertion_point
+        };
+        // An explicit group 41 wins, 1 included: AutoCAD copied the STYLE's factor
+        // into it when the text was created and does not apply the STYLE again.
+        assert_eq!(start(1., 4.), Vector3::new(2., 20., 0.));
+        assert_eq!(start(3., 4.), Vector3::new(-14., 20., 0.));
+        // A value no CAD writer accepts falls back to the STYLE's factor, and a
+        // missing height to the STYLE's fixed height.
+        for bad in [0., -2., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(start(bad, 4.), Vector3::new(9., 20., 0.), "{bad}");
+            assert_eq!(start(bad, 0.), Vector3::new(8.75, 20., 0.), "{bad}");
+        }
     }
 }

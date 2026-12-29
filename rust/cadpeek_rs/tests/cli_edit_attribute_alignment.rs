@@ -216,6 +216,45 @@ fn start_stored_at_the_anchor_takes_the_box_before_it_932() {
 }
 
 #[test]
+fn coincident_start_keeps_a_width_factor_outside_the_preview_range_932() {
+    let dir = hermetic_tempdir();
+    let src = dir.path().join("scaled.dwg");
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let mut block = BlockRecord::new("SCALED");
+    block.handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+    // AutoCAD regenerates with any positive group 41, while the preview clamps
+    // its display width to [0.30, 2.0]. The persisted start follows group 41.
+    let factors = [("NARROW", 0.0625), ("WIDE", 3.), ("HUGE", 100.)];
+    for (tag, wf) in factors {
+        let mut def = AttributeDefinition::simple(tag).with_height(10.);
+        def.common.owner_handle = owner;
+        def.default_value = "AA".into();
+        def.horizontal_alignment = HorizontalAlignment::Middle;
+        def.width_factor = wf;
+        def.insertion_point = Vector3::ZERO;
+        def.alignment_point = Vector3::ZERO;
+        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+    }
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let ops = json!([{
+        "op":"add", "type":"insert", "block":"SCALED", "at":[100, 0],
+        "attributes":{"NARROW":"标签标签","WIDE":"标签标签","HUGE":"标签标签"}
+    }]);
+    let added = edit(&src, &dir.path().join("placed.dwg"), ops);
+    let ins = added.entities().find_map(cad_kernel::as_insert).unwrap();
+    for (tag, wf) in factors {
+        let attr = ins.attributes.iter().find(|a| a.tag == tag).unwrap();
+        assert_eq!(attr.width_factor, wf, "{tag}");
+        assert_eq!(attr.alignment_point, Vector3::new(100., 0., 0.), "{tag}");
+        // Four CJK glyphs at height 10: half of 40 * wf before the Middle anchor.
+        let start = Vector3::new(100. - 20. * wf, -5., 0.);
+        assert_eq!(attr.insertion_point, start, "{tag}");
+    }
+}
+
+#[test]
 fn changing_glyphs_can_change_the_start_without_changing_the_length() {
     let dir = hermetic_tempdir();
     let src = dir.path().join("template.dwg");
