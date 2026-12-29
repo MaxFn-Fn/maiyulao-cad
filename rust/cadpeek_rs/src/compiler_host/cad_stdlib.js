@@ -2390,6 +2390,8 @@ class EditTransaction {
     if (o.preserve_hand !== undefined) req.preserve_hand = !!o.preserve_hand;
     // Plan on this transaction's state: its snapshot plus every op it has staged so far.
     req.snapshot_version = this._snapshotVersion;
+    // Ids this transaction already uses: the plan's copy aliases must not duplicate one.
+    if (this._aliases.size > 0) req.reserved_ids = Array.from(this._aliases);
     if (this._hasStagedChanges()) {
       const pending = this._stagedSpec();
       pending.operations = this._ops.slice();
@@ -3680,6 +3682,36 @@ class RoomGraph {
       }
     }
     const pt = function (axis, c, s) { return axis === "h" ? [s, c] : [c, s]; };
+    // Each stretch an opening may use ends at a room corner, where a perpendicular wall meets
+    // it, so the opening must fit between those walls' faces: the stretch minus one wall
+    // thickness (half a wall at each end). Openings on one wall run must not overlap either;
+    // otherwise a door would cut into the crossing wall or merge with its neighbor opening.
+    const thickness = this._thickness;
+    const placed = {};
+    const place = function (run, spec, stretchLen, what) {
+      const clear = stretchLen - thickness;
+      if (spec.width > clear + eps) {
+        throw new CoachError(
+          "COACH_OPENING_OUT_OF_BOUNDS",
+          what + " width " + spec.width + " exceeds the clear span " + clear + " between the walls that bound it",
+          { width: spec.width, clear_span: clear, stretch: stretchLen, thickness: thickness }
+        );
+      }
+      const list = placed[run.id] || [];
+      for (let k = 0; k < list.length; k++) {
+        const o = list[k];
+        if (Math.min(o.s1, spec.offset + spec.width) - Math.max(o.s0, spec.offset) > eps) {
+          throw new CoachError(
+            "COACH_OPENING_OVERLAP",
+            what + " overlaps " + o.what + " on the same wall",
+            { offset: spec.offset, width: spec.width, other: { what: o.what, s0: o.s0, s1: o.s1 } }
+          );
+        }
+      }
+      list.push({ s0: spec.offset, s1: spec.offset + spec.width, what: what });
+      placed[run.id] = list;
+      wg.placeOpening(run.id, spec);
+    };
     for (let i = 0; i < runs.length; i++) {
       const run = runs[i];
       run.id = wg.addWall(pt(run.axis, run.c, run.s0), pt(run.axis, run.c, run.s1));
@@ -3699,7 +3731,8 @@ class RoomGraph {
       if (!run) {
         throw new CoachError("COACH_INVALID_ROOM", "No wall covers the wall shared by " + d.a + " and " + d.b);
       }
-      wg.placeOpening(run.id, { kind: "door", width: d.width, offset: (s0 - run.s0) + (seg.len - d.width) * 0.5, swing: d.swing });
+      place(run, { kind: "door", width: d.width, offset: (s0 - run.s0) + (seg.len - d.width) * 0.5, swing: d.swing },
+        seg.len, "door " + d.a + "-" + d.b);
     }
     for (let i = 0; i < this._windows.length; i++) {
       const win = this._windows[i];
@@ -3709,7 +3742,8 @@ class RoomGraph {
       // Centered on the room's own side, which may be only part of the shared wall run.
       const s0 = side === "north" || side === "south" ? r.x : r.y;
       const sideLen = side === "north" || side === "south" ? r.w : r.h;
-      wg.placeOpening(run.id, { kind: "window", width: win.width, offset: (s0 - run.s0) + (sideLen - win.width) * 0.5 });
+      place(run, { kind: "window", width: win.width, offset: (s0 - run.s0) + (sideLen - win.width) * 0.5 },
+        sideLen, "window " + win.room + "/" + side);
     }
     return wg;
   }

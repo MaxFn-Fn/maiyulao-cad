@@ -340,6 +340,14 @@ fn collect_target_and_lines(
     Ok((target, lines, sctx))
 }
 
+/// Collinear rail pieces flanking the target's opening.
+///
+/// A pair qualifies only when its gap is the target's own footprint along the rail: each gap
+/// bound lies within `touch_tol` of the target bbox's extent along `u`. A perpendicular line
+/// that happens to be collinear with a jamb cap (a wall elsewhere on the jamb's line) leaves a
+/// gap far longer than the target and is never mistaken for a flanking rail. Each seed keeps
+/// its best-matching partner, and only pairs parallel to the best pair overall survive: an
+/// opening lies in one wall direction.
 fn find_flanking_pairs(
     lines: &[RailSeg],
     target: &TargetInfo,
@@ -350,7 +358,9 @@ fn find_flanking_pairs(
     let perp_tol = (diag * 1e-3).max(sctx.collinear_tol()).max(1e-2);
     let t_w = (target.bbox[2] - target.bbox[0]).hypot(target.bbox[3] - target.bbox[1]);
     let touch_tol = (t_w * 0.75).max(diag * 0.02);
-    let mut pairs = Vec::new();
+    let [bx0, by0, bx1, by1] = target.bbox;
+    let corners = [[bx0, by0], [bx1, by0], [bx1, by1], [bx0, by1]];
+    let mut scored: Vec<(f64, FlankPair)> = Vec::new();
     let mut used = HashSet::new();
 
     for i in 0..lines.len() {
@@ -372,6 +382,12 @@ fn find_flanking_pairs(
         if !near_end_a && !near_start_a {
             continue;
         }
+        // The target's footprint along this rail direction.
+        let (t_min, t_max) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &c| {
+            let s = dot(sub(c, target.center), u);
+            (lo.min(s), hi.max(s))
+        });
+        let mut best: Option<(f64, usize, FlankPair)> = None;
         for j in (i + 1)..lines.len() {
             if used.contains(&j) {
                 continue;
@@ -396,19 +412,47 @@ fn find_flanking_pairs(
                 continue;
             };
             let gap = right_min - left_max;
-            if gap > 1e-4 && gap <= t_w * 2.2 + touch_tol && left_max <= 0.1 * touch_tol && right_min >= -0.1 * touch_tol {
-                if s_outer_max - s_outer_min > gap * 1.05 {
-                    used.insert(i);
-                    used.insert(j);
-                    pairs.push(FlankPair { lo, hi, s_lo: left_max, s_hi: right_min, u });
-                    break;
-                }
+            if !(gap > 1e-4
+                && gap <= t_w * 2.2 + touch_tol
+                && left_max <= 0.1 * touch_tol
+                && right_min >= -0.1 * touch_tol
+                && s_outer_max - s_outer_min > gap * 1.05)
+            {
+                continue;
+            }
+            let (lo_off, hi_off) = ((left_max - t_min).abs(), (right_min - t_max).abs());
+            if lo_off > touch_tol || hi_off > touch_tol {
+                continue;
+            }
+            let score = lo_off + hi_off;
+            if best.as_ref().is_none_or(|b| score < b.0) {
+                best = Some((score, j, FlankPair { lo, hi, s_lo: left_max, s_hi: right_min, u }));
             }
         }
+        if let Some((score, j, pair)) = best {
+            used.insert(i);
+            used.insert(j);
+            scored.push((score, pair));
+        }
     }
-    pairs
+    let Some(best_u) = scored.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, p)| p.u) else {
+        return Vec::new();
+    };
+    let best_theta = best_u[1].atan2(best_u[0]);
+    scored
+        .into_iter()
+        .map(|(_, p)| p)
+        .filter(|p| angle_diff_pi(p.u[1].atan2(p.u[0]), best_theta) <= ang_tol)
+        .collect()
 }
 
+/// Perpendicular jamb caps closing the opening between the two flanking rails.
+///
+/// The jambs sit at the gap bounds of *either* rail (a rebated or splayed opening has
+/// different bounds on each face), expressed in the first pair's station frame whatever
+/// direction each rail is stored in. A cap must also span the wall across, from one rail
+/// line to the other: a perpendicular segment of the same length at the same station but
+/// elsewhere in the drawing is not this opening's jamb and is never consumed.
 fn find_jamb_caps(
     lines: &[RailSeg],
     pair_indices: &[FlankPair],
@@ -422,11 +466,20 @@ fn find_jamb_caps(
     }
     let u = pair_indices[0].u;
     let n = [-u[1], u[0]];
-    let a0 = &lines[pair_indices[0].lo];
-    let a1 = &lines[pair_indices[1].lo];
-    let thickness = dot(sub(a1.p0, a0.p0), n).abs();
-    // The jambs sit at the gap bounds, which the pair already carries in station order.
-    let s_bounds = [pair_indices[0].s_lo, pair_indices[0].s_hi];
+    let rail_v = |p: &FlankPair| dot(sub(lines[p.lo].p0, target.center), n);
+    let v_a = rail_v(&pair_indices[0]);
+    let v_b = rail_v(&pair_indices[1]);
+    let thickness = (v_b - v_a).abs();
+    let len_tol = thickness * 0.2 + perp_tol;
+    let (v_min, v_max) = (v_a.min(v_b), v_a.max(v_b));
+    let s_bounds: Vec<f64> = pair_indices[..2]
+        .iter()
+        .flat_map(|p| {
+            // Station of the same world point in pair 0's frame: s0 = sign * s_k.
+            let sign = if dot(p.u, u) < 0.0 { -1.0 } else { 1.0 };
+            [sign * p.s_lo, sign * p.s_hi]
+        })
+        .collect();
     for (idx, seg) in lines.iter().enumerate() {
         if used.contains(&idx) {
             continue;
@@ -434,7 +487,12 @@ fn find_jamb_caps(
         if angle_diff_pi(seg.theta, n[1].atan2(n[0])) > 2.0_f64.to_radians() {
             continue;
         }
-        if (seg.len - thickness).abs() > thickness * 0.2 + perp_tol {
+        if (seg.len - thickness).abs() > len_tol {
+            continue;
+        }
+        let v0 = dot(sub(seg.p0, target.center), n);
+        let v1 = dot(sub(seg.p1, target.center), n);
+        if v0.min(v1) > v_min + len_tol || v0.max(v1) < v_max - len_tol {
             continue;
         }
         let s_mid = dot(sub(mul(add(seg.p0, seg.p1), 0.5), target.center), u);
@@ -628,12 +686,15 @@ fn emit_cut_rail_ops(rail: &VirtualRail, s_left: f64, s_right: f64, origin: [f64
 }
 
 /// `anchor` is the source opening's axis midpoint: the point that lands on `proj_pt`.
+/// `reserved_ids` are the op ids the transaction already staged; copy aliases never reuse one,
+/// so several guided copies in one transaction never collide on a duplicate id.
 fn build_target_ops(
     target: &TargetInfo,
     anchor: [f64; 2],
     proj_pt: [f64; 2],
     delta_deg: f64,
     is_move: bool,
+    reserved_ids: &HashSet<String>,
 ) -> Vec<Value> {
     let mut ops = Vec::new();
     let dx = proj_pt[0] - anchor[0];
@@ -680,8 +741,15 @@ fn build_target_ops(
             }
         }
     } else {
-        for (idx, hex) in target.handle_hexes.iter().enumerate() {
-            let alias = format!("guided_copy_{idx}");
+        let mut next = 0usize;
+        for hex in &target.handle_hexes {
+            let alias = loop {
+                let candidate = format!("guided_copy_{next}");
+                next += 1;
+                if !reserved_ids.contains(&candidate) {
+                    break candidate;
+                }
+            };
             ops.push(json!({
                 "op": "copy",
                 "id": alias,
@@ -828,7 +896,15 @@ pub(super) fn plan_guided_edit_in_process(
     }
 
     let delta_deg = normalize_signed_deg((dst_theta - src_theta).to_degrees(), !preserve_hand);
-    ops.extend(build_target_ops(&target, src_anchor, proj_pt, delta_deg, is_move));
+    let reserved_ids: HashSet<String> = match req.get("reserved_ids") {
+        None | Some(Value::Null) => HashSet::new(),
+        Some(Value::Array(ids)) => ids
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| CadError::invalid_args("reserved_ids must be strings")))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(CadError::invalid_args("reserved_ids must be an array of strings")),
+    };
+    ops.extend(build_target_ops(&target, src_anchor, proj_pt, delta_deg, is_move, &reserved_ids));
     Ok(json!({
         "ok": true,
         "mode": if is_move { "move" } else { "copy" },
@@ -956,14 +1032,109 @@ mod tests {
     #[test]
     fn target_ops_map_the_anchor_onto_the_destination() {
         let target = TargetInfo { handle_hexes: vec!["A".to_owned()], bbox: [0.0; 4], center: [1450.0, 650.0] };
-        let ops = build_target_ops(&target, [1450.0, 100.0], [3400.0, 100.0], 0.0, true);
+        let ops = build_target_ops(&target, [1450.0, 100.0], [3400.0, 100.0], 0.0, true, &HashSet::new());
         assert_eq!(ops, vec![json!({ "op": "move", "handle_hex": "A", "delta": [1950.0, 0.0] })]);
         // Rotation plus translation is one rotation whose pivot maps the anchor onto the target.
-        let ops = build_target_ops(&target, [1450.0, 100.0], [7100.0, 2200.0], 90.0, true);
+        let ops = build_target_ops(&target, [1450.0, 100.0], [7100.0, 2200.0], 90.0, true, &HashSet::new());
         let c = ops[0]["center"].as_array().expect("pivot");
         let (px, py) = (c[0].as_f64().unwrap(), c[1].as_f64().unwrap());
         let (rx, ry) = (1450.0 - px, 100.0 - py);
         let mapped = [px - ry, py + rx];
         assert!((mapped[0] - 7100.0).abs() < 1e-6 && (mapped[1] - 2200.0).abs() < 1e-6, "{ops:?}");
     }
+
+    #[test]
+    fn jamb_caps_must_span_the_wall_between_the_rails() {
+        let (mut lines, target, diag, perp_tol, sctx) = opening(false);
+        // Same length, same stations as the jambs, but 3 m away from this wall.
+        lines.push(rail(7, [1000.0, 3000.0], [1000.0, 3200.0]));
+        lines.push(rail(8, [1900.0, -3200.0], [1900.0, -3000.0]));
+        // Spans only half the wall thickness: a stub, not a jamb.
+        lines.push(rail(9, [1000.0, 150.0], [1000.0, 350.0]));
+        let pairs = find_flanking_pairs(&lines, &target, diag, sctx);
+        let mut caps: Vec<String> = find_jamb_caps(&lines, &pairs, &target, perp_tol)
+            .into_iter()
+            .map(|i| lines[i].handle_hex.clone())
+            .collect();
+        caps.sort();
+        assert_eq!(caps, vec!["5".to_owned(), "6".to_owned()], "foreign perpendiculars consumed as jamb caps");
+    }
+
+    #[test]
+    fn jamb_caps_follow_each_rails_own_gap_bounds() {
+        // Rebated opening: outer face gap x=[1000, 1900], inner face gap x=[1100, 1800], the
+        // inner rail stored right-to-left. Each cap sits at its own rail's gap bound.
+        for reversed in [false, true] {
+            let mut lines = vec![
+                rail(1, [0.0, 0.0], [1000.0, 0.0]),
+                rail(2, [1100.0, 200.0], [0.0, 200.0]),
+                rail(3, [1900.0, 0.0], [5000.0, 0.0]),
+                rail(4, [5000.0, 200.0], [1800.0, 200.0]),
+            ];
+            if reversed {
+                lines.reverse();
+            }
+            lines.push(rail(5, [1000.0, 0.0], [1000.0, 200.0]));
+            lines.push(rail(6, [1800.0, 200.0], [1800.0, 0.0]));
+            let target = TargetInfo {
+                handle_hexes: vec!["A".to_owned()],
+                bbox: [1000.0, 200.0, 1900.0, 1100.0],
+                center: [1450.0, 650.0],
+            };
+            let sctx = ScaleContext::from_span_and_text_h(5000.0, 1100.0, 0.0);
+            let diag = sctx.characteristic_scale().max(10.0);
+            let perp_tol = (diag * 1e-3).max(sctx.collinear_tol()).max(1e-2);
+            let pairs = find_flanking_pairs(&lines, &target, diag, sctx);
+            assert_eq!(pairs.len(), 2, "reversed={reversed}");
+            let mut caps: Vec<String> = find_jamb_caps(&lines, &pairs, &target, perp_tol)
+                .into_iter()
+                .map(|i| lines[i].handle_hex.clone())
+                .collect();
+            caps.sort();
+            assert_eq!(caps, vec!["5".to_owned(), "6".to_owned()], "reversed={reversed}: rebated jamb missed");
+        }
+    }
+
+    #[test]
+    fn copy_aliases_skip_ids_the_transaction_already_uses() {
+        let target = TargetInfo {
+            handle_hexes: vec!["A".to_owned(), "B".to_owned()],
+            bbox: [0.0; 4],
+            center: [0.0, 0.0],
+        };
+        let reserved: HashSet<String> = ["guided_copy_0", "guided_copy_2", "door_1"].iter().map(|s| (*s).to_owned()).collect();
+        let ops = build_target_ops(&target, [0.0, 0.0], [100.0, 0.0], 90.0, false, &reserved);
+        let ids: Vec<&str> = ops.iter().filter_map(|o| o["id"].as_str()).collect();
+        assert_eq!(ids, vec!["guided_copy_1", "guided_copy_3"]);
+        let refs: Vec<&str> = ops.iter().filter_map(|o| o["ref"].as_str()).collect();
+        assert_eq!(refs, ids, "each rotate must follow its own copy alias");
+        // No reserved ids: numbering starts at zero.
+        let ops = build_target_ops(&target, [0.0, 0.0], [100.0, 0.0], 0.0, false, &HashSet::new());
+        let ids: Vec<&str> = ops.iter().filter_map(|o| o["id"].as_str()).collect();
+        assert_eq!(ids, vec!["guided_copy_0", "guided_copy_1"]);
+    }
+
+
+    #[test]
+    fn a_wall_collinear_with_a_jamb_cap_is_not_a_flanking_rail() {
+        for reversed in [false, true] {
+            let (mut lines, target, diag, perp_tol, sctx) = opening(reversed);
+            // A room wall on the left jamb's line (x = 1000) far above the opening, and one on
+            // the right jamb's line far below it.
+            lines.push(rail(7, [1000.0, 3000.0], [1000.0, 6000.0]));
+            lines.push(rail(8, [1900.0, -4000.0], [1900.0, -1000.0]));
+            let pairs = find_flanking_pairs(&lines, &target, diag, sctx);
+            assert_eq!(pairs.len(), 2, "reversed={reversed}: {pairs:?}");
+            for p in &pairs {
+                assert!(p.u[1].abs() < 1e-12, "reversed={reversed}: perpendicular pair {p:?}");
+            }
+            let mut caps: Vec<String> = find_jamb_caps(&lines, &pairs, &target, perp_tol)
+                .into_iter()
+                .map(|i| lines[i].handle_hex.clone())
+                .collect();
+            caps.sort();
+            assert_eq!(caps, vec!["5".to_owned(), "6".to_owned()], "reversed={reversed}");
+        }
+    }
+
 }

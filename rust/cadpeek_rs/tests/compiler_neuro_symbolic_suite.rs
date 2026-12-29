@@ -1032,3 +1032,136 @@ fn p0_audit_falsification_regressions() {
         );
     }
 }
+
+#[test]
+fn verify_deliverable_fails_specs_that_could_never_fail() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let out = eval_ok(
+        td.path(),
+        r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.layer("AREA");
+        d.polyline([[0, 0], [4000, 0], [4000, 3000], [0, 3000]], { closed: true, layer: "AREA" });
+        d.save("room.dxf");
+        function codes(rep) { return rep.failures.map(function (f) { return f.code; }); }
+        const reps = {
+            // Misspelled check / field: previously skipped silently and reported passed.
+            typoCheck: cad.verifyDeliverable("room.dxf", { closed_loop: { min_count: 1 } }),
+            typoField: cad.verifyDeliverable("room.dxf", { closed_loops: { layer: "AREA", min_cnt: 1 } }),
+            emptyLoops: cad.verifyDeliverable("room.dxf", { closed_loops: {} }),
+            boolLoops: cad.verifyDeliverable("room.dxf", { closed_loops: true }),
+            // A zero-gap claim on a layer with no curves proves nothing.
+            wrongLayer: cad.verifyDeliverable("room.dxf", { closed_loops: { layer: "ARAE", zero_open_gaps: true } }),
+            blockNoCount: cad.verifyDeliverable("room.dxf", { expected_blocks: [{ name: "DOOR" }] }),
+            badAxis: cad.verifyDeliverable("room.dxf", { axis_span: { axis: "z", expected: 4000 } }),
+            // Positive: every check well-formed and true.
+            good: cad.verifyDeliverable("room.dxf", {
+                closed_loops: { layer: "AREA", min_count: 1, max_count: 1, zero_open_gaps: true },
+                axis_span: { axis: "x", expected: 4000 },
+                expected_entities: { min_total: 1, required_layers: ["AREA"] },
+            }),
+        };
+        const out = {};
+        Object.keys(reps).forEach(function (k) { out[k] = { passed: reps[k].passed, codes: codes(reps[k]), checks_run: reps[k].checks_run }; });
+        let saveCode = "";
+        try {
+            d.save("typo_out.dxf", { verify: { closed_loop: { min_count: 1 } } });
+        } catch (e) {
+            saveCode = e.code || String(e.message || e);
+        }
+        out.saveCode = saveCode;
+        return out;
+        "#,
+    );
+    let r = &out["result"];
+    for k in ["typoCheck", "typoField", "emptyLoops", "boolLoops", "blockNoCount", "badAxis"] {
+        assert_eq!(r[k]["passed"], false, "{k}: malformed spec passed: {r}");
+        assert!(
+            r[k]["codes"].as_array().is_some_and(|c| c.iter().any(|x| x == "INVALID_CHECK_SPEC")),
+            "{k}: no INVALID_CHECK_SPEC: {r}"
+        );
+    }
+    assert_eq!(r["wrongLayer"]["passed"], false, "empty contour scope passed zero_open_gaps: {r}");
+    assert!(
+        r["wrongLayer"]["codes"].as_array().is_some_and(|c| c.iter().any(|x| x == "CLOSED_LOOP_SCOPE_EMPTY")),
+        "{r}"
+    );
+    assert_eq!(r["good"]["passed"], true, "well-formed passing spec failed: {r}");
+    assert!(r["good"]["checks_run"].as_u64().is_some_and(|n| n >= 4), "{r}");
+    assert_eq!(r["saveCode"], "COACH_DELIVERABLE_VERIFICATION_FAILED", "{r}");
+    assert!(!td.path().join("typo_out.dxf").exists(), "a save with a malformed verify spec published its file");
+}
+
+#[test]
+fn guided_copies_in_one_transaction_get_unique_aliases() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let js = format!(
+        "{}{}",
+        door_wall_js(false),
+        r#"
+        const tx = doc.beginEdit();
+        tx.copyGuided(doorHandles, [3400, 100], { close_jambs: true });
+        // Planned on the staged state: the first copy's cut rail piece x=[3850, 5000] hosts it.
+        tx.copyGuided(doorHandles, [4425, 100], { close_jambs: true });
+        const ids = tx._ops.filter(function (o) { return o.id; }).map(function (o) { return o.id; });
+        tx.commit("two_copies.dxf");
+        return { ids: ids, door: bboxes("two_copies.dxf", "DOOR") };
+        "#
+    );
+    let out = eval_ok(td.path(), &js);
+    let r = &out["result"];
+    let ids: Vec<&str> = r["ids"].as_array().expect("ids").iter().filter_map(Value::as_str).collect();
+    let unique: std::collections::HashSet<&str> = ids.iter().copied().collect();
+    assert_eq!(ids.len(), 4, "{r}");
+    assert_eq!(unique.len(), ids.len(), "duplicate copy aliases in one transaction: {ids:?}");
+    assert_eq!(
+        bbox_rows(&r["door"]),
+        vec![
+            [1000, 200, 1000, 1100],
+            [1000, 200, 1900, 1100],
+            [2950, 200, 2950, 1100],
+            [2950, 200, 3850, 1100],
+            [3975, 200, 3975, 1100],
+            [3975, 200, 4875, 1100],
+        ],
+        "second guided copy not seated in its own opening: {r}"
+    );
+}
+
+#[test]
+fn room_graph_openings_must_fit_their_stretch_and_not_overlap() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let out = eval_ok(
+        td.path(),
+        r#"
+        function attempt(build) {
+            try { return { ok: true, openings: build().toWallGraph()._openings.length }; }
+            catch (e) { return { ok: false, code: e.code || String(e.message || e) }; }
+        }
+        function two(doorW, extra) {
+            const rg = cad.roomGraph({ thickness: 200 });
+            // Shared stretch on x = 4000 is y = [2000, 3000]: 1000 long, 800 clear between walls.
+            rg.addRoom("A", { x: 0, y: 0, w: 4000, h: 3000 });
+            rg.addRoom("B", { x: 4000, y: 2000, w: 3000, h: 3000 });
+            rg.connect("A", "B", { width: doorW });
+            if (extra) extra(rg);
+            return rg;
+        }
+        return {
+            fits: attempt(function () { return two(800); }),
+            tooWide: attempt(function () { return two(801); }),
+            duplicate: attempt(function () { return two(600, function (rg) { rg.connect("A", "B", { width: 600 }); }); }),
+            windowOnDoor: attempt(function () { return two(600, function (rg) { rg.addWindow("A", "east", { width: 2600 }); }); }),
+            windowTooWide: attempt(function () { return two(600, function (rg) { rg.addWindow("B", "north", { width: 2801 }); }); }),
+            windowFits: attempt(function () { return two(600, function (rg) { rg.addWindow("B", "north", { width: 2800 }); }); }),
+        };
+        "#,
+    );
+    let r = &out["result"];
+    assert_eq!(r["fits"]["ok"], true, "{r}");
+    assert_eq!(r["tooWide"]["code"], "COACH_OPENING_OUT_OF_BOUNDS", "{r}");
+    assert_eq!(r["duplicate"]["code"], "COACH_OPENING_OVERLAP", "{r}");
+    assert_eq!(r["windowOnDoor"]["code"], "COACH_OPENING_OVERLAP", "{r}");
+    assert_eq!(r["windowTooWide"]["code"], "COACH_OPENING_OUT_OF_BOUNDS", "{r}");
+    assert_eq!(r["windowFits"]["openings"], 2, "{r}");
+}

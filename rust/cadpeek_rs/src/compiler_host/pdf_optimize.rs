@@ -57,6 +57,9 @@ struct OptLine {
     line_weight: i16,
     mergeable: bool,
     dirty: bool,
+    /// Axis whose coordinate near-orthogonal snapping locked: `Some(1)` for a horizontal line
+    /// (its `y`), `Some(0)` for a vertical one (its `x`). Later passes never move it.
+    ortho_lock: Option<usize>,
 }
 
 impl OptLine {
@@ -197,6 +200,7 @@ fn collect_lines(doc: &CadDocument) -> (Vec<OptLine>, f64) {
             line_weight: l.common.line_weight.value(),
             mergeable: is_continuous_linetype(&l.common.linetype),
             dirty: false,
+            ortho_lock: None,
         });
     }
     let diag = if min_x.is_finite() && max_x.is_finite() {
@@ -272,6 +276,7 @@ fn snap_near_ortho(
     let mut snapped = 0usize;
     for (idx, y_tgt) in cluster_axis_coords(&mut horiz, snap_tol) {
         let l = &mut lines[idx];
+        l.ortho_lock = Some(1);
         if (l.p0[1] - y_tgt).abs() > geom_eps || (l.p1[1] - y_tgt).abs() > geom_eps {
             l.p0[1] = y_tgt;
             l.p1[1] = y_tgt;
@@ -281,6 +286,7 @@ fn snap_near_ortho(
     }
     for (idx, x_tgt) in cluster_axis_coords(&mut vert, snap_tol) {
         let l = &mut lines[idx];
+        l.ortho_lock = Some(0);
         if (l.p0[0] - x_tgt).abs() > geom_eps || (l.p1[0] - x_tgt).abs() > geom_eps {
             l.p0[0] = x_tgt;
             l.p1[0] = x_tgt;
@@ -341,22 +347,35 @@ fn snap_endpoints_micro(lines: &mut [OptLine], snap_tol: f64, geom_eps: f64) -> 
         }
         members[keep].extend(moved);
     }
-    let centroid: Vec<Option<[f64; 2]>> = members
-        .iter()
-        .map(|m| {
-            (m.len() >= 2).then(|| {
-                let (sx, sy) = m.iter().fold((0.0, 0.0), |(sx, sy), &ep| {
-                    let p = endpoint(ep);
-                    (sx + p[0], sy + p[1])
-                });
-                [sx / m.len() as f64, sy / m.len() as f64]
-            })
-        })
-        .collect();
+    // Snap target of every endpoint. Per axis, an endpoint whose line near-orthogonal snapping
+    // locked on that axis keeps its coordinate (a horizontal stays horizontal, a vertical stays
+    // vertical); the cluster's free endpoints take the mean of the locked coordinates, or the
+    // plain mean when nothing in the cluster is locked on that axis. A jittered L-corner thus
+    // closes exactly on the two locked coordinates instead of tilting both lines.
+    let lock = |ep: usize| view[ep / 2].ortho_lock;
+    let mut target: Vec<[f64; 2]> = (0..n_pts).map(endpoint).collect();
+    for m in members.iter().filter(|m| m.len() >= 2) {
+        for axis in 0..2 {
+            let (mut l_sum, mut l_n, mut a_sum) = (0.0, 0usize, 0.0);
+            for &ep in m {
+                let c = endpoint(ep)[axis];
+                a_sum += c;
+                if lock(ep) == Some(axis) {
+                    l_sum += c;
+                    l_n += 1;
+                }
+            }
+            let free_target = if l_n > 0 { l_sum / l_n as f64 } else { a_sum / m.len() as f64 };
+            for &ep in m {
+                if lock(ep) != Some(axis) {
+                    target[ep][axis] = free_target;
+                }
+            }
+        }
+    }
     let mut snapped = 0usize;
     for (i, l) in lines.iter_mut().enumerate() {
-        let new0 = centroid[owner[i * 2]].unwrap_or(l.p0);
-        let new1 = centroid[owner[i * 2 + 1]].unwrap_or(l.p1);
+        let (new0, new1) = (target[i * 2], target[i * 2 + 1]);
         // Two different clusters still keep the line's ends apart; a line whose two snapped
         // ends would still meet keeps its source endpoints rather than degenerate.
         if (new1[0] - new0[0]).hypot(new1[1] - new0[1]) <= geom_eps {
@@ -591,6 +610,7 @@ mod tests {
             line_weight: 0,
             mergeable: true,
             dirty: false,
+            ortho_lock: None,
         }
     }
 
@@ -683,4 +703,61 @@ mod tests {
             assert_eq!(l.p1, [x, 50.0 + i as f64 * 10.0], "far endpoint {i} must not move");
         }
     }
+
+    fn locked(h: u64, p0: [f64; 2], p1: [f64; 2], axis: usize) -> OptLine {
+        OptLine { ortho_lock: Some(axis), ..line(h, p0, p1) }
+    }
+
+    #[test]
+    fn endpoint_snap_closes_a_jittered_corner_without_tilting_locked_lines() {
+        let tol = 1.0;
+        let eps = 1e-9;
+        // A horizontal (y locked at 0) and a vertical (x locked at 10.3) whose corner ends are
+        // 0.3 / 0.2 apart: a plain centroid would tilt both lines.
+        let mut lines = vec![locked(1, [0.0, 0.0], [10.0, 0.0], 1), locked(2, [10.3, 0.2], [10.3, 10.0], 0)];
+        snap_endpoints_micro(&mut lines, tol, eps);
+        assert_eq!(lines[0].p0, [0.0, 0.0], "far end of the horizontal moved");
+        assert_eq!(lines[0].p1, [10.3, 0.0], "horizontal end must take the vertical's locked x only");
+        assert_eq!(lines[1].p0, [10.3, 0.0], "vertical end must take the horizontal's locked y only");
+        assert_eq!(lines[1].p1, [10.3, 10.0], "far end of the vertical moved");
+        assert_eq!(lines[0].p1, lines[1].p0, "corner not closed");
+    }
+
+    #[test]
+    fn endpoint_snap_keeps_each_locked_coordinate_when_locks_disagree() {
+        let tol = 1.0;
+        let eps = 1e-9;
+        // Two horizontals locked 0.4 apart (different axis clusters) meet a free diagonal end.
+        let mut lines = vec![
+            locked(1, [-10.0, 0.0], [0.0, 0.0], 1),
+            locked(2, [0.1, 0.4], [10.0, 0.4], 1),
+            line(3, [0.05, 0.3], [-5.0, 8.0]),
+        ];
+        snap_endpoints_micro(&mut lines, tol, eps);
+        assert!(lines[0].p0[1] == 0.0 && lines[0].p1[1] == 0.0, "locked y=0 line tilted: {:?}", (lines[0].p0, lines[0].p1));
+        assert!(lines[1].p0[1] == 0.4 && lines[1].p1[1] == 0.4, "locked y=0.4 line tilted: {:?}", (lines[1].p0, lines[1].p1));
+        // The free end lands on the mean of the locked coordinates it can reach.
+        let free = lines[2].p0;
+        assert!((free[1] - 0.2).abs() < 1e-12, "free end ignores the locked y values: {free:?}");
+        // Unlocked lines keep the plain centroid behavior.
+        let mut plain = vec![line(1, [0.0, 0.0], [10.0, 0.0]), line(2, [10.5, 0.5], [10.5, 10.0])];
+        snap_endpoints_micro(&mut plain, tol, eps);
+        assert_eq!(plain[0].p1, [10.25, 0.25]);
+        assert_eq!(plain[0].p1, plain[1].p0);
+    }
+
+    #[test]
+    fn near_ortho_snap_locks_the_axis_it_aligned() {
+        let mut lines = vec![
+            line(1, [0.0, 0.0], [100.0, 0.05]),
+            line(2, [0.0, 0.0], [0.04, 100.0]),
+            line(3, [0.0, 0.0], [100.0, 100.0]),
+        ];
+        let sin_tol = 0.08_f64.to_radians().sin();
+        snap_near_ortho(&mut lines, sin_tol, 1.0, 1e-9);
+        assert_eq!(lines.iter().map(|l| l.ortho_lock).collect::<Vec<_>>(), vec![Some(1), Some(0), None]);
+        assert_eq!(lines[0].p0[1], lines[0].p1[1]);
+        assert_eq!(lines[1].p0[0], lines[1].p1[0]);
+    }
+
 }

@@ -838,6 +838,7 @@ declare namespace cad {
   function exportXlsx(outPath: string, spec: XlsxExportSpec): XlsxExportResult;
   /** Return this full built-in TypeScript API declaration string at runtime. */
   function dts(): string;
+  /** Unknown checks or fields, mistyped values and checks that assert nothing fail with INVALID_CHECK_SPEC instead of being skipped. */
   interface DeliverableChecks {
     no_dim_overrides?: boolean;
     expected_dims?: Array<{ value: number; tol?: number; layer?: string; label?: string }>;
@@ -880,6 +881,7 @@ declare namespace cad {
     connect(roomA: string, roomB: string, spec?: { width?: number; swing?: "left" | "right" }): this;
     addWindow(roomId: string, side?: "north" | "south" | "east" | "west", spec?: { width?: number }): this;
     validateConnectivity(): { ok: boolean; connectivity_ratio: number; unreachable?: string[]; error?: string };
+    /** Each door must fit the shared stretch and each window its room side, minus one wall thickness (else COACH_OPENING_OUT_OF_BOUNDS); openings on one wall must not overlap (COACH_OPENING_OVERLAP). */
     toWallGraph(): WallGraph;
     emitTo(target: Drawing | EditTransaction, opts?: { dimensions?: boolean }): object;
   }

@@ -79,6 +79,201 @@ pub(super) fn segment_intersects_aabb(p0: [f64; 2], p1: [f64; 2], rect: [f64; 4]
     t0 <= t1
 }
 
+/// Value shape a check field must have.
+#[derive(Clone, Copy)]
+enum Field {
+    Bool,
+    /// Non-negative integer count.
+    Count,
+    Finite,
+    NonNegFinite,
+    PosFinite,
+    NonEmptyStr,
+    /// Any JSON value (free-form labels).
+    Any,
+    StrList,
+    Axis,
+}
+
+impl Field {
+    fn accepts(self, v: &Value) -> bool {
+        let finite = || v.as_f64().is_some_and(f64::is_finite);
+        match self {
+            Field::Bool => v.is_boolean(),
+            Field::Count => v.as_u64().is_some(),
+            Field::Finite => finite(),
+            Field::NonNegFinite => finite() && v.as_f64().is_some_and(|x| x >= 0.0),
+            Field::PosFinite => finite() && v.as_f64().is_some_and(|x| x > 0.0),
+            Field::NonEmptyStr => v.as_str().is_some_and(|s| !s.trim().is_empty()),
+            Field::Any => true,
+            Field::StrList => v
+                .as_array()
+                .is_some_and(|a| a.iter().all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))),
+            Field::Axis => v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("x") || s.eq_ignore_ascii_case("y")),
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Field::Bool => "a boolean",
+            Field::Count => "a non-negative integer",
+            Field::Finite => "a finite number",
+            Field::NonNegFinite => "a non-negative finite number",
+            Field::PosFinite => "a positive finite number",
+            Field::NonEmptyStr => "a non-empty string",
+            Field::Any => "any value",
+            Field::StrList => "an array of non-empty strings",
+            Field::Axis => "\"x\" or \"y\"",
+        }
+    }
+}
+
+const EXPECTED_DIM_FIELDS: &[(&str, Field)] =
+    &[("value", Field::Finite), ("tol", Field::NonNegFinite), ("layer", Field::NonEmptyStr), ("label", Field::Any)];
+const TEXT_OVERLAP_FIELDS: &[(&str, Field)] =
+    &[("layer", Field::NonEmptyStr), ("max_overlaps", Field::Count), ("check_lines", Field::Bool)];
+const CLOSED_LOOP_FIELDS: &[(&str, Field)] = &[
+    ("min_count", Field::Count),
+    ("max_count", Field::Count),
+    ("expected_total_area", Field::Finite),
+    ("area_tol_ratio", Field::NonNegFinite),
+    ("layer", Field::NonEmptyStr),
+    ("zero_open_gaps", Field::Bool),
+    ("gap_tol", Field::PosFinite),
+];
+const EXPECTED_BLOCK_FIELDS: &[(&str, Field)] =
+    &[("name", Field::NonEmptyStr), ("count", Field::Count), ("min_count", Field::Count)];
+const EXPECTED_ENTITY_FIELDS: &[(&str, Field)] =
+    &[("min_total", Field::Count), ("required_layers", Field::StrList)];
+const AXIS_SPAN_FIELDS: &[(&str, Field)] =
+    &[("axis", Field::Axis), ("expected", Field::NonNegFinite), ("tol_ratio", Field::NonNegFinite)];
+
+/// Checks `obj` against `fields`: every key must be known and every non-null value must have
+/// its field's shape. `required` keys must be present and non-null; at least one of `any_of`
+/// must be present and non-null (and `true` when it is a boolean switch), so a spec can never
+/// assert nothing. Returns one message per problem, prefixed with `at`.
+fn validate_fields(
+    at: &str,
+    obj: &Map<String, Value>,
+    fields: &[(&str, Field)],
+    required: &[&str],
+    any_of: &[&str],
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    for (k, v) in obj {
+        match fields.iter().find(|(name, _)| name == k) {
+            None => errs.push(format!(
+                "{at}.{k} is not a known field (expected one of: {})",
+                fields.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
+            )),
+            Some((_, f)) if !v.is_null() && !f.accepts(v) => {
+                errs.push(format!("{at}.{k} must be {}", f.describe()));
+            }
+            Some(_) => {}
+        }
+    }
+    let present = |k: &str| obj.get(k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+    for k in required {
+        if !present(k) {
+            errs.push(format!("{at}.{k} is required"));
+        }
+    }
+    if !any_of.is_empty() && !any_of.iter().any(|k| present(k)) {
+        errs.push(format!("{at} asserts nothing: set at least one of {}", any_of.join(", ")));
+    }
+    errs
+}
+
+fn validate_object_list(
+    key: &str,
+    v: &Value,
+    fields: &[(&str, Field)],
+    required: &[&str],
+    any_of: &[&str],
+) -> Vec<String> {
+    let Some(items) = v.as_array() else {
+        return vec![format!("{key} must be an array of objects")];
+    };
+    if items.is_empty() {
+        return vec![format!("{key} is empty and asserts nothing")];
+    }
+    let mut errs = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("{key}[{i}]");
+        match item.as_object() {
+            Some(o) => errs.extend(validate_fields(&at, o, fields, required, any_of)),
+            None => errs.push(format!("{at} must be an object")),
+        }
+    }
+    errs
+}
+
+/// Validate the whole `checks` spec before anything runs. A gate whose spec is misspelled,
+/// mistyped or asserts nothing must fail loudly instead of silently skipping the check and
+/// reporting `passed`. Returns one `INVALID_CHECK_SPEC` failure per problem and the checks
+/// that remain runnable (invalid ones are left out, so they never run half-parsed).
+fn validate_checks(checks: &Map<String, Value>) -> (Vec<Value>, Map<String, Value>) {
+    let mut errs: Vec<String> = Vec::new();
+    let mut runnable = Map::new();
+    for (key, v) in checks {
+        let key_errs = match key.as_str() {
+            "no_dim_overrides" => {
+                if v.is_boolean() { Vec::new() } else { vec![format!("{key} must be a boolean")] }
+            }
+            "expected_dims" => validate_object_list(key, v, EXPECTED_DIM_FIELDS, &["value"], &[]),
+            "no_text_overlaps" => match v {
+                Value::Bool(_) => Vec::new(),
+                Value::Object(o) => validate_fields(key, o, TEXT_OVERLAP_FIELDS, &[], &[]),
+                _ => vec![format!("{key} must be a boolean or an object")],
+            },
+            "closed_loops" => match v.as_object() {
+                Some(o) => {
+                    let mut e = validate_fields(
+                        key,
+                        o,
+                        CLOSED_LOOP_FIELDS,
+                        &[],
+                        &["min_count", "max_count", "expected_total_area", "zero_open_gaps"],
+                    );
+                    if let (Some(lo), Some(hi)) =
+                        (o.get("min_count").and_then(Value::as_u64), o.get("max_count").and_then(Value::as_u64))
+                    {
+                        if lo > hi {
+                            e.push(format!("{key}.min_count {lo} exceeds max_count {hi}"));
+                        }
+                    }
+                    e
+                }
+                None => vec![format!("{key} must be an object")],
+            },
+            "expected_blocks" => {
+                validate_object_list(key, v, EXPECTED_BLOCK_FIELDS, &["name"], &["count", "min_count"])
+            }
+            "expected_entities" => match v.as_object() {
+                Some(o) => validate_fields(key, o, EXPECTED_ENTITY_FIELDS, &[], &["min_total", "required_layers"]),
+                None => vec![format!("{key} must be an object")],
+            },
+            "axis_span" => match v.as_object() {
+                Some(o) => validate_fields(key, o, AXIS_SPAN_FIELDS, &["expected"], &[]),
+                None => vec![format!("{key} must be an object")],
+            },
+            _ => vec![format!(
+                "unknown check '{key}' (expected one of: no_dim_overrides, expected_dims, no_text_overlaps, \
+                 closed_loops, expected_blocks, expected_entities, axis_span)"
+            )],
+        };
+        if key_errs.is_empty() {
+            runnable.insert(key.clone(), v.clone());
+        }
+        errs.extend(key_errs);
+    }
+    let failures = errs
+        .into_iter()
+        .map(|message| json!({ "code": "INVALID_CHECK_SPEC", "message": message }))
+        .collect();
+    (failures, runnable)
+}
+
 fn check_dim_overrides(ctx: &VerifyCtx<'_>, checks: &Map<String, Value>, failures: &mut Vec<Value>) -> usize {
     let enabled = checks
         .get("no_dim_overrides")
@@ -368,8 +563,8 @@ fn check_text_overlaps(
 /// `ELLIPSE`/`SPLINE` on visible, plotting, unmasked layers): an endpoint is closed when it meets
 /// another curve's endpoint (or the other end of the same multi-vertex curve) or lies on any
 /// in-scope curve segment other than its own incident one (a T-junction). Every remaining
-/// endpoint is a gap in the contour network.
-fn open_curve_endpoints(scene: &NormalizedScene, layer: Option<&str>, tol: f64) -> (usize, Vec<Value>) {
+/// endpoint is a gap in the contour network. Returns `(curves in scope, open endpoints, samples)`.
+fn open_curve_endpoints(scene: &NormalizedScene, layer: Option<&str>, tol: f64) -> (usize, usize, Vec<Value>) {
     struct Curve<'a> {
         handle: &'a str,
         space: &'a str,
@@ -461,7 +656,7 @@ fn open_curve_endpoints(scene: &NormalizedScene, layer: Option<&str>, tol: f64) 
             }
         }
     }
-    (count, samples)
+    (curves.len(), count, samples)
 }
 
 fn check_closed_loops(
@@ -484,27 +679,24 @@ fn check_closed_loops(
     }
     // An explicit `gap_tol` is the closing tolerance of both the loop stitcher and the
     // open-endpoint check; without one the endpoint check uses the scale's junction snap radius.
-    let gap_tol = match spec.get("gap_tol") {
-        None | Some(Value::Null) => None,
-        Some(v) => match v.as_f64().filter(|t| t.is_finite() && *t > 0.0) {
-            Some(t) => Some(t),
-            None => {
-                failures.push(json!({
-                    "code": "INVALID_CHECK_SPEC",
-                    "message": "closed_loops.gap_tol must be a positive finite number",
-                }));
-                return (1, 0, 0.0);
-            }
-        },
-    };
+    // `gap_tol` was validated by `validate_checks` (positive and finite when present).
+    let gap_tol = spec.get("gap_tol").and_then(Value::as_f64);
     if let Some(t) = gap_tol {
         mopts.insert("gap_tol".to_owned(), json!(t));
     }
     let zero_open_gaps = spec.get("zero_open_gaps").and_then(Value::as_bool) == Some(true);
     if zero_open_gaps {
         let tol = gap_tol.unwrap_or_else(|| ctx.sctx.coincident_tol());
-        let (open_count, samples) = open_curve_endpoints(ctx.scene, layer, tol);
-        if open_count > 0 {
+        let (in_scope, open_count, samples) = open_curve_endpoints(ctx.scene, layer, tol);
+        if in_scope == 0 {
+            // A zero-gap claim over an empty contour set proves nothing (e.g. a misspelled
+            // layer): it fails instead of passing vacuously.
+            failures.push(json!({
+                "code": "CLOSED_LOOP_SCOPE_EMPTY",
+                "message": "zero_open_gaps found no boundary curves in scope",
+                "layer": layer,
+            }));
+        } else if open_count > 0 {
             failures.push(json!({
                 "code": "OPEN_GAPS_DETECTED",
                 "open_endpoint_count": open_count,
@@ -751,7 +943,8 @@ pub(super) fn verify_deliverable_in_process(
         inserts: &inserts,
     };
 
-    let mut failures = Vec::new();
+    let (mut failures, runnable) = validate_checks(checks);
+    let checks = &runnable;
     let mut checks_run = 0usize;
     checks_run += check_dim_overrides(&ctx, checks, &mut failures);
     checks_run += check_expected_dims(&ctx, checks, &mut failures);
@@ -795,4 +988,90 @@ pub(super) fn verify_deliverable_in_process(
         },
         "next_action_hint": hint,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invalid(spec: Value) -> (Vec<String>, Vec<String>) {
+        let (failures, runnable) = validate_checks(spec.as_object().expect("object spec"));
+        for f in &failures {
+            assert_eq!(f["code"], "INVALID_CHECK_SPEC", "{f}");
+        }
+        (
+            failures.iter().map(|f| f["message"].as_str().unwrap_or("").to_owned()).collect(),
+            runnable.keys().cloned().collect(),
+        )
+    }
+
+    #[test]
+    fn a_valid_spec_runs_every_check() {
+        let (errs, runnable) = invalid(json!({
+            "no_dim_overrides": true,
+            "expected_dims": [{ "value": 4000, "tol": 1, "label": { "any": "thing" } }],
+            "no_text_overlaps": { "layer": "TEXT", "max_overlaps": 0, "check_lines": false },
+            "closed_loops": { "layer": "AREA", "min_count": 0, "max_count": 3, "zero_open_gaps": false,
+                              "gap_tol": null, "expected_total_area": 12.5 },
+            "expected_blocks": [{ "name": "DOOR", "min_count": 1 }],
+            "expected_entities": { "required_layers": ["AREA"] },
+            "axis_span": { "axis": "Y", "expected": 0 },
+        }));
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(runnable.len(), 7);
+        let (errs, runnable) = invalid(json!({ "no_text_overlaps": true, "closed_loops": { "zero_open_gaps": true } }));
+        assert!(errs.is_empty() && runnable.len() == 2, "{errs:?}");
+    }
+
+    #[test]
+    fn misspelled_or_mistyped_checks_fail_instead_of_being_skipped() {
+        let cases = [
+            (json!({ "closed_loop": { "min_count": 1 } }), "unknown check 'closed_loop'"),
+            (json!({ "closed_loops": { "min_cnt": 1 } }), "closed_loops.min_cnt is not a known field"),
+            (json!({ "closed_loops": true }), "closed_loops must be an object"),
+            (json!({ "closed_loops": { "min_count": 1.5 } }), "closed_loops.min_count must be a non-negative integer"),
+            (json!({ "closed_loops": { "min_count": -1 } }), "closed_loops.min_count must be a non-negative integer"),
+            (json!({ "closed_loops": { "zero_open_gaps": true, "gap_tol": 0 } }), "closed_loops.gap_tol must be a positive"),
+            (json!({ "closed_loops": { "min_count": 3, "max_count": 2 } }), "min_count 3 exceeds max_count 2"),
+            (json!({ "no_dim_overrides": "yes" }), "no_dim_overrides must be a boolean"),
+            (json!({ "no_text_overlaps": 1 }), "no_text_overlaps must be a boolean or an object"),
+            (json!({ "no_text_overlaps": { "max_overlap": 2 } }), "no_text_overlaps.max_overlap is not a known field"),
+            (json!({ "expected_dims": [{ "tol": 1 }] }), "expected_dims[0].value is required"),
+            (json!({ "expected_dims": [4000] }), "expected_dims[0] must be an object"),
+            (json!({ "expected_dims": {} }), "expected_dims must be an array"),
+            (json!({ "expected_blocks": [{ "name": "DOOR", "count": "2" }] }), "expected_blocks[0].count must be"),
+            (json!({ "expected_entities": { "required_layers": ["A", 3] } }), "required_layers must be an array of non-empty strings"),
+            (json!({ "axis_span": { "axis": "z", "expected": 10 } }), "axis_span.axis must be"),
+            (json!({ "axis_span": { "expected": -1 } }), "axis_span.expected must be a non-negative"),
+        ];
+        for (spec, needle) in cases {
+            let (errs, runnable) = invalid(spec.clone());
+            assert!(errs.iter().any(|e| e.contains(needle)), "{spec}: {errs:?} lacks '{needle}'");
+            assert!(runnable.is_empty(), "{spec}: invalid check still runnable: {runnable:?}");
+        }
+    }
+
+    #[test]
+    fn specs_that_assert_nothing_are_rejected() {
+        let cases = [
+            (json!({ "closed_loops": {} }), "closed_loops asserts nothing"),
+            (json!({ "closed_loops": { "layer": "AREA", "zero_open_gaps": false } }), "closed_loops asserts nothing"),
+            (json!({ "closed_loops": { "layer": "AREA", "gap_tol": 5 } }), "closed_loops asserts nothing"),
+            (json!({ "expected_blocks": [] }), "expected_blocks is empty"),
+            (json!({ "expected_blocks": [{ "name": "DOOR" }] }), "expected_blocks[0] asserts nothing"),
+            (json!({ "expected_blocks": [{ "count": 1 }] }), "expected_blocks[0].name is required"),
+            (json!({ "expected_entities": {} }), "expected_entities asserts nothing"),
+            (json!({ "axis_span": { "axis": "x" } }), "axis_span.expected is required"),
+            (json!({ "expected_dims": [] }), "expected_dims is empty"),
+        ];
+        for (spec, needle) in cases {
+            let (errs, runnable) = invalid(spec.clone());
+            assert!(errs.iter().any(|e| e.contains(needle)), "{spec}: {errs:?} lacks '{needle}'");
+            assert!(runnable.is_empty(), "{spec}: {runnable:?}");
+        }
+        // Only the invalid check is held back; valid neighbors still run.
+        let (errs, runnable) = invalid(json!({ "closed_loops": {}, "no_text_overlaps": true }));
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(runnable, vec!["no_text_overlaps".to_owned()]);
+    }
 }
