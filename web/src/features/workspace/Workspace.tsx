@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { SlidersHorizontalIcon } from 'lucide-react'
 import type { Box, Entity, ExportKind, HatchPattern, Settings } from '../../../shared/types'
 import { inInches, type NewUnits } from '../../../shared/blankSheet'
@@ -12,12 +12,15 @@ import { shortName, type CommandId } from '../../lib/commands'
 import { aciColor, softenColor } from '../../lib/colors'
 import { changeKey } from '../../lib/format'
 import { queries } from '../../lib/queries'
+import { canBinaryPick } from '../../lib/pickClient'
 import { snapOf } from '../../lib/shapes'
 import type { AddTool, Doc, Notify, Side, Tab, Theme } from '../../lib/types'
 import { IconButton } from '../../ui/Buttons'
 import { Segments } from '../../ui/Segments'
 import { Problem, Working } from '../../ui/Status'
+import { AiMenu } from '../ask/AiMenu'
 import { RestBar } from '../ask/RestBar'
+import type { SigningIn } from '../ask/useSignIn'
 import { CheckPanel } from '../check/CheckPanel'
 import { CommandLine } from '../commands/CommandLine'
 import { OPTION_KEYS } from '../commands/options'
@@ -50,6 +53,7 @@ import { marksFor, roomOf, selectionOf, type Focus } from '../viewer/selection/f
 import { EntityCard, GroupCard } from '../viewer/selection/SelectionCards'
 import { usePicking } from '../viewer/selection/usePicking'
 import { ToolStrip } from '../viewer/ToolStrip'
+import { createZoomStore, useZoomValue, type ZoomStore } from '../viewer/canvas/useZoomStore'
 import { ZoomBar } from '../viewer/ZoomBar'
 import { useAids } from '../viewer/useAids'
 import { Viewer, type ViewerHandle } from '../viewer/Viewer'
@@ -70,6 +74,7 @@ type Props = {
   before: Doc | null
   theme: Theme
   opening: boolean
+  signIn: SigningIn
   notify: Notify
   /** The message to show now, if any. */
   toast: ReactNode
@@ -93,12 +98,14 @@ function promptText({ prompts, options }: Messages, id: Exclude<keyof Messages['
 }
 
 /** One open drawing. It joins the viewer and the panels; the work itself is in their own folders. */
-export function Workspace({ doc, edits, before, theme, opening, notify, toast, ...actions }: Props) {
+export function Workspace({ doc, edits, before, theme, opening, signIn, notify, toast, ...actions }: Props) {
+  const queryClient = useQueryClient()
   const { t } = useI18n()
   const viewer = useRef<ViewerHandle>(null)
   const [tab, setTab] = useState<Tab>('takeoff')
   const [side, setSide] = useState<Side>('after')
-  const [zoom, setZoom] = useState(100)
+  const zoomStore = useMemo(() => createZoomStore(100), [])
+  const setZoom = zoomStore.set
   const [focus, setFocus] = useState<Focus | null>(null)
   const [layersOpen, setLayersOpen] = useState(isWide)
   const [helpOpen, setHelpOpen] = useState(false)
@@ -119,7 +126,8 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const askShown = panelOpen && tab === 'ask'
   const sideOf = (tab: Tab) => tab === 'compare' && before ? side : 'after'
   const shownSide = sideOf(tab)
-  const sheet = useSheet({ doc, before, theme, showBefore: shownSide === 'before' })
+  const needAudit = (panelOpen && tab === 'check') || focus?.kind === 'issue'
+  const sheet = useSheet({ doc, before, theme, showBefore: shownSide === 'before', needAudit })
   const layer = useCurrentLayer(edits.history?.root ?? doc.id)
   const allLayers = useMemo(() => withEmpty(sheet.layers, layer.choices), [sheet.layers, layer.choices])
   const layers = useLayerVisibility(allLayers)
@@ -133,7 +141,19 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const asked = shownSide === 'after' ? selection : NONE
   const block = focus?.kind === 'block' ? focus.name : null
   const instances = useQuery({ ...queries.instances(sheet.detailsId, layout, block ?? ''), enabled: ready && block !== null })
-  const picking = usePicking({ docId: sheet.shownDoc.id, sheet: layout, hidden: layers.hidden, onFocus: setFocus, notify })
+  const pickIndex = useQuery({
+    ...queries.pick(sheet.shownDoc.id, layout),
+    enabled: ready && sheet.drawing !== undefined && canBinaryPick(),
+  })
+  const picking = usePicking({
+    docId: sheet.shownDoc.id,
+    sheet: layout,
+    hidden: layers.hidden,
+    pickScene: pickIndex.data ?? null,
+    onPickSceneMiss: () => void queryClient.invalidateQueries({ queryKey: ['pick', sheet.shownDoc.id, layout] }),
+    onFocus: setFocus,
+    notify,
+  })
   const editing = useEditing({ edits, settling: sheet.settling, notify })
   /** What goes on a layer must be visible there. */
   const showLayer = (name: string) => layers.hidden.has(name) && layers.toggle(name)
@@ -144,6 +164,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   })
   const properties = useProperties({
     docId: sheet.detailsId,
+    layout,
     // The temporary DXF can be large. Wait for the render to release its space first.
     ready: sheet.drawing !== undefined && sheet.snap.data !== undefined,
     selection: editable ? selection : NONE, history: edits.history, pending: editing.pending,
@@ -456,13 +477,17 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const choices = {
     layers: layer.choices.map(({ name }) => name), lineTypes: properties.lineTypes, theme, paint, paintLook: colorOf,
   }
+  const sharedLayer = useMemo(
+    () => (editable && selection.length > 0 ? shared(properties.looks, 'layer') : undefined),
+    [editable, selection.length, properties.looks],
+  )
   const rows = editable && selection.length > 0 && (
     <PropertyRows {...choices} looks={properties.looks} loading={properties.loading} onSet={change} />
   )
 
   return (
     <div className="relative flex h-full bg-shell">
-      <Sidebar open={layersOpen} onCollapse={() => setLayersOpen(false)}>
+      <Sidebar open={layersOpen} foot={<AiMenu asRow signIn={signIn} enabled={ready} />} onCollapse={() => setLayersOpen(false)}>
         <LayersPanel
           layers={allLayers}
           paint={paint}
@@ -503,6 +528,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
               onLayer={layers.showOnly}
             />
           )}
+          ai={<AiMenu signIn={signIn} enabled={ready} />}
           exportMenu={<ExportMenu edited={edits.canSave} isNew={doc.isNew} notes={notes.written.length} saving={save.isPending} onExport={exportFile} />}
           onOpen={actions.onOpen}
           onNew={actions.onNew}
@@ -530,7 +556,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   {/* As in AutoCAD, it shows and changes the layer of the selected objects when there are any. */}
                   <LayerMenu
                     label={selection.length > 0 ? t.layers.ofSelection : t.layers.current(layer.name)}
-                    value={selection.length > 0 ? shared(properties.looks, 'layer') : layer.name}
+                    value={selection.length > 0 ? sharedLayer : layer.name}
                     choices={choices.layers}
                     paint={paint}
                     onChange={(name) => (selection.length > 0 ? change({ layer: name }) : setLayer(name))}
@@ -539,12 +565,15 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
               )}
             </ToolStrip>
             <main className="@container relative min-h-0 flex-1 overflow-hidden">
-              {sheet.svg && sheet.drawing ? (
+              {(sheet.svg || sheet.rawSvg || sheet.drawBin) && sheet.drawing && !sheet.workerFailed ? (
                 <Viewer
                   key={layout}
                   ref={viewer}
                   drawing={sheet.drawing}
                   svg={sheet.svg}
+                  rawSvg={sheet.rawSvg}
+                  drawBin={sheet.drawBin}
+                  theme={theme}
                   hidden={layers.hidden}
                   mode={command.mode}
                   units={sheet.units}
@@ -593,6 +622,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   onDoubleClick={() => (properties.text || properties.fields.length > 0) && editText()}
                   onZoom={setZoom}
                   onRightClick={command.tool === 'select' ? undefined : command.enter}
+                  onRenderError={sheet.onRenderError}
                 />
               ) : (
                 <div className="grid size-full place-items-center bg-canvas">
@@ -686,6 +716,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                       panel={askPanel}
                       wide={askWide}
                       first={askFirst}
+                      signIn={signIn}
                       onWide={setAskWide}
                       onOpen={() => changeTab('ask')}
                       onClose={closeAsk}
@@ -695,9 +726,9 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                 </div>
                 <div className="flex w-full flex-wrap items-end justify-between gap-2">
                   <div className="flex justify-start">
-                    <ZoomBar zoom={zoom} onZoom={(factor) => viewer.current?.zoomBy(factor)} onFit={() => viewer.current?.fit()}>
+                    <ConnectedZoomBar store={zoomStore} onZoom={(factor) => viewer.current?.zoomBy(factor)} onFit={() => viewer.current?.fit()}>
                       <div className="md:hidden"><HistoryButtons {...history} /></div>
-                    </ZoomBar>
+                    </ConnectedZoomBar>
                   </div>
                   <div className="flex justify-end"><AidsBar aids={aids} /></div>
                 </div>
@@ -715,6 +746,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   key={layout}
                   docId={sheet.detailsId}
                   layout={layout}
+                  ready={sheet.drawing !== undefined}
                   block={block}
                   room={focus?.kind === 'room' ? focus.room.id : null}
                   onBlock={(name) => setFocus(name ? { kind: 'block', name } : null)}
@@ -754,7 +786,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   onSave={() => before && save.mutate(() => api.saveRedline(before.id, doc.id, layout))}
                 />
               )}
-              {ready && tab === 'info' && sheet.info && <InfoPanel data={sheet.info} />}
+              {ready && tab === 'info' && <InfoPanel docId={sheet.detailsId} layout={layout} summary={sheet.info} />}
             </div>
           </DetailsPanel>
         </div>
@@ -762,4 +794,14 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
       {helpOpen && <ShortcutsDialog onClose={() => setHelpOpen(false)} />}
     </div>
   )
+}
+
+function ConnectedZoomBar({ store, onZoom, onFit, children }: {
+  store: ZoomStore
+  onZoom: (factor: number) => void
+  onFit: () => void
+  children?: ReactNode
+}) {
+  const zoom = useZoomValue(store)
+  return <ZoomBar zoom={zoom} onZoom={onZoom} onFit={onFit}>{children}</ZoomBar>
 }
