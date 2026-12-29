@@ -367,7 +367,7 @@ fn rewrite_zero_fill_alpha_text_to_3tr(pdf: &mut lopdf::Document) -> Result<bool
     Ok(changed)
 }
 
-/// Attach ISO 32000-1/2 §12.9 `/VP` dictionaries on calibrated Model-Space PDF pages:
+/// Attach ISO 32000-1/2 §12.9 `/VP` dictionaries on calibrated PDF pages:
 /// rectilinear scale (`/Subtype /RL`) plus optional geospatial (`/Subtype /GEO`) metadata.
 fn inject_iso32000_page_viewports(
     pdf: &mut lopdf::Document,
@@ -377,6 +377,14 @@ fn inject_iso32000_page_viewports(
     let page_ids: Vec<lopdf::ObjectId> = pdf.get_pages().into_values().collect();
     let mut any_injected = false;
     for (page_id, info) in page_ids.into_iter().zip(pages) {
+        // No single /Measure can describe this crop. Do not let round-trip
+        // ingestion substitute the pre-fit title scale or one detail's dimensions.
+        if info.ambiguous_frame_scale {
+            pdf.get_dictionary_mut(page_id)
+                .map_err(|e| crate::CadError::runtime(format!("PDF page dictionary: {e}")))?
+                .set("MaiyulaoUncalibratedFrame", true);
+            any_injected = true;
+        }
         let mut vp_entries: Vec<Object> = Vec::new();
         if let Some(mm_per_pt) = info.vp_mm_per_pt.filter(|v| v.is_finite() && *v > 0.0) {
             let paper_ratio = mm_per_pt / (25.4 / 72.0);

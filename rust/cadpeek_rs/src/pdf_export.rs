@@ -49,6 +49,7 @@ use std::sync::Arc;
 
 mod curves_xobj;
 mod geo_links;
+mod frame_scale;
 mod layers;
 mod page_points;
 use page_points::ClosedPoints;
@@ -86,6 +87,8 @@ pub struct PdfPageInfo {
     pub(crate) depth_truncated_count: usize,
     #[serde(skip)]
     pub(crate) vp_mm_per_pt: Option<f64>,
+    #[serde(skip)]
+    ambiguous_frame_scale: bool,
     invalid_lineage: bool,
     /// Closed shapes whose area the page coordinates could not keep (#894).
     #[serde(skip)]
@@ -1771,6 +1774,7 @@ fn render_prepared_into_pdf_doc(
     ctx: PdfPageRenderCtx<'_, '_>,
     layers: &mut Layers,
 ) -> Result<PdfPageInfo, String> {
+    let fitted_crop = ctx.bbox_opt.is_some() && ctx.plot.is_none();
     let (target_bbox, vp) = resolve_pdf_page_target(&ctx).map_err(|e| e.message().to_string())?;
     let PdfPageRenderCtx {
         doc, parent_path, prepared, label, theme, ctb, font, font_scan, fallback_fonts,
@@ -1894,7 +1898,18 @@ fn render_prepared_into_pdf_doc(
     surface.finish();
     geo_links::attach_page_links(&mut page, pending_links);
     page.finish();
-    let vp_mm_per_pt = compute_page_vp_mm_per_pt(doc, &prepared.raw_layout, vp.scale);
+    let frame_scale = if fitted_crop && !prepared.ps_viewports.is_empty() {
+        frame_scale::resolve(doc, prepared, vp, target_bbox.into(), &ir)
+    } else {
+        frame_scale::FrameScale::NoViewport
+    };
+    let (vp_mm_per_pt, model_mm_per_paper_mm) = match frame_scale {
+        frame_scale::FrameScale::Calibrated(mm) => (Some(mm), Some(mm / crate::pdf_ingest::PT_TO_MM)),
+        _ => (
+            compute_page_vp_mm_per_pt(doc, &prepared.raw_layout, vp.scale),
+            vp.model_mm_per_paper_mm(&prepared.raw_layout, doc.header.insertion_units),
+        ),
+    };
     let geo_measure = geo_links::compute_page_geo_measure(doc, Some(parent_path), &prepared.raw_layout, &vp);
 
     Ok(PdfPageInfo {
@@ -1903,7 +1918,8 @@ fn render_prepared_into_pdf_doc(
         label: label.to_string(),
         width_pt: vp.width_pt,
         height_pt: vp.height_pt,
-        model_mm_per_paper_mm: vp.model_mm_per_paper_mm(&prepared.raw_layout, doc.header.insertion_units),
+        model_mm_per_paper_mm,
+        ambiguous_frame_scale: matches!(frame_scale, frame_scale::FrameScale::Ambiguous),
         bbox: crate::round_bbox4_like_inspect([
             target_bbox.0,
             target_bbox.1,

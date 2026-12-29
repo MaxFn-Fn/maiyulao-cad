@@ -111,6 +111,7 @@ pub(crate) fn run_full_pdf_recovery_for_export(
         outcome.text_entities = outcome.text_entities.saturating_add(shx_rep.texts_recovered);
         if allow_auto_scale
             && outcome.scale_ratio.is_none()
+            && crate::pdf_ingest::allows_dimension_scale(outcome.scale_source)
             && !outcome.is_nts
             && !outcome.is_raster_only
         {
