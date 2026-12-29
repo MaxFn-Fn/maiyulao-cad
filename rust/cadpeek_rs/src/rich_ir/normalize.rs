@@ -2068,46 +2068,8 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) {
-        if self.decode_rasters {
-            let of_page = img.file_path.starts_with(crate::pdf_images::PAGE_IMAGE)
-                && self.raster_cache.contains_key(Path::new(&img.file_path));
-            let spec = if of_page {
-                raster_vpclip::raster_quad_spec_at(self.doc, img, (&img.file_path).into(), mat, alpha_u8)
-            } else {
-                raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
-            };
-            if let Some(spec) = spec {
-                let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
-                    cached.clone()
-                } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
-                    self.raster_cache.insert(spec.resolved_path.clone(), None);
-                    None
-                } else {
-                    let loaded = raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
-                        .ok()
-                        .map(Arc::new);
-                    if let Some(ref d) = loaded {
-                        let bytes = d
-                            .rgba_premul
-                            .len()
-                            .saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
-                        self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
-                    }
-                    self.raster_cache
-                        .insert(spec.resolved_path.clone(), loaded.clone());
-                    loaded
-                };
-                if let Some(decoded) = decoded_opt {
-                    self.raster_quads += 1;
-                    self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
-                        spec,
-                        decoded,
-                        style: style_id,
-                        clip_id,
-                    })));
-                    return;
-                }
-            }
+        if self.decode_rasters && self.emit_raster_quad(img, mat, alpha_u8, style_id, clip_id) {
+            return;
         }
 
         self.note_unsupported("IMAGE");
@@ -2210,6 +2172,67 @@ impl<'a> RichBuildCtx<'a> {
                 clip_id,
             })));
         }
+    }
+
+    /// Draw the pixels of `img`. False when they cannot be found or decoded, and the caller
+    /// draws the placeholder instead.
+    fn emit_raster_quad(
+        &mut self,
+        img: &acadrust::entities::RasterImage,
+        mat: SceneMat2D,
+        alpha_u8: u8,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) -> bool {
+        let Some(spec) = self.raster_quad_spec(img, mat, alpha_u8) else {
+            return false;
+        };
+        let Some(decoded) = self.decoded_raster(&spec.resolved_path) else {
+            return false;
+        };
+        self.raster_quads += 1;
+        self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
+            spec,
+            decoded,
+            style: style_id,
+            clip_id,
+        })));
+        true
+    }
+
+    /// Where `img` is drawn. An image of an attached PDF page names pixels that are already in
+    /// memory; every other name is looked up as a file.
+    fn raster_quad_spec(
+        &self,
+        img: &acadrust::entities::RasterImage,
+        mat: SceneMat2D,
+        alpha_u8: u8,
+    ) -> Option<raster_vpclip::RasterQuadSpec> {
+        let of_page = img.file_path.starts_with(crate::pdf_images::PAGE_IMAGE)
+            && self.raster_cache.contains_key(Path::new(&img.file_path));
+        if of_page {
+            raster_vpclip::raster_quad_spec_at(self.doc, img, (&img.file_path).into(), mat, alpha_u8)
+        } else {
+            raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
+        }
+    }
+
+    /// The pixels of the image at `path`, decoded once per layout. Once the decoded images hold
+    /// [`MAX_TOTAL_RASTER_DECODED_BYTES`], images not yet read are left out.
+    fn decoded_raster(&mut self, path: &Path) -> Option<Arc<raster_vpclip::DecodedRasterImage>> {
+        if let Some(cached) = self.raster_cache.get(path) {
+            return cached.clone();
+        }
+        let loaded = if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
+            None
+        } else {
+            raster_vpclip::decode_raster_image_safe(path).ok().map(Arc::new)
+        };
+        if let Some(decoded) = &loaded {
+            self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(decoded.held_bytes());
+        }
+        self.raster_cache.insert(path.to_path_buf(), loaded.clone());
+        loaded
     }
 
     fn emit_ole2frame_fallback(
@@ -7859,6 +7882,131 @@ mod tests {
             raster_decoded_bytes: 0,
             block_protos: Default::default(),
         }
+    }
+
+    /// A 2 by 1 image: an opaque red pixel and a half-transparent blue one.
+    fn two_pixels() -> raster_vpclip::DecodedRasterImage {
+        raster_vpclip::DecodedRasterImage {
+            width: 2,
+            height: 1,
+            rgba_premul: vec![255, 0, 0, 255, 0, 0, 128, 128],
+            raw_jpeg: None,
+            source_path: PathBuf::from("pdf-image:2x1:ab"),
+        }
+    }
+
+    fn write_two_pixels_png(dir: &Path) -> PathBuf {
+        let path = dir.join("two.png");
+        image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128])
+            .unwrap()
+            .save(&path)
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn a_raster_file_is_decoded_once_and_its_bytes_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = write_two_pixels_png(dir.path());
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        let first = ctx.decoded_raster(&png).expect("decoded");
+        assert_eq!((first.width, first.height, first.held_bytes()), (2, 1, 8));
+        assert_eq!(ctx.raster_decoded_bytes, 8);
+        let again = ctx.decoded_raster(&png).expect("cached");
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(ctx.raster_decoded_bytes, 8);
+    }
+
+    #[test]
+    fn a_raster_file_is_still_read_one_byte_below_the_budget_but_not_at_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = write_two_pixels_png(dir.path());
+        let doc = CadDocument::new();
+
+        let mut below = test_context(&doc);
+        below.raster_decoded_bytes = MAX_TOTAL_RASTER_DECODED_BYTES - 1;
+        assert!(below.decoded_raster(&png).is_some());
+        assert_eq!(below.raster_decoded_bytes, MAX_TOTAL_RASTER_DECODED_BYTES + 7);
+
+        let mut spent = test_context(&doc);
+        spent.raster_decoded_bytes = MAX_TOTAL_RASTER_DECODED_BYTES;
+        let kept = Arc::new(two_pixels());
+        spent.raster_cache.insert(PathBuf::from("kept.png"), Some(Arc::clone(&kept)));
+        assert!(spent.decoded_raster(&png).is_none());
+        assert!(matches!(spent.raster_cache.get(&png), Some(None)));
+        assert_eq!(spent.raster_decoded_bytes, MAX_TOTAL_RASTER_DECODED_BYTES);
+        let served = spent.decoded_raster(Path::new("kept.png")).expect("already decoded");
+        assert!(Arc::ptr_eq(&served, &kept));
+    }
+
+    #[test]
+    fn a_raster_file_that_cannot_be_read_is_remembered_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.png");
+        let broken = dir.path().join("broken.png");
+        std::fs::write(&broken, b"not an image").unwrap();
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        for path in [&missing, &broken] {
+            assert!(ctx.decoded_raster(path).is_none());
+            assert!(matches!(ctx.raster_cache.get(path), Some(None)));
+        }
+        assert_eq!(ctx.raster_decoded_bytes, 0);
+    }
+
+    #[test]
+    fn the_image_of_a_pdf_page_is_drawn_from_memory_at_its_place() {
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        ctx.decode_rasters = true;
+        let page = Arc::new(two_pixels());
+        ctx.raster_cache.insert(page.source_path.clone(), Some(Arc::clone(&page)));
+        let style = ctx.intern_fixed_style("0", [0, 0, 0]);
+        let img = acadrust::entities::RasterImage::new(
+            "pdf-image:2x1:ab",
+            Vector3::new(10.0, 20.0, 0.0),
+            2.0,
+            1.0,
+        );
+        let mat = SceneMat2D::from_array([3.0, 0.0, 0.0, 3.0, 1.0, 2.0]);
+        ctx.emit_raster_image_or_placeholder(&img, mat, 255, "0", style, Some(4));
+        assert_eq!((ctx.raster_quads, ctx.unsupported_count), (1, 0));
+        let [RichPrimitive::RasterQuad(quad)] = ctx.primitives.as_slice() else {
+            panic!("one raster quad expected");
+        };
+        assert!(Arc::ptr_eq(&quad.decoded, &page));
+        assert_eq!(quad.spec.resolved_path, page.source_path);
+        assert_eq!(quad.spec.pixel_size, [2, 1]);
+        assert_eq!(quad.spec.origin, [31.0, 62.0]);
+        assert_eq!(quad.clip_id, Some(4));
+        assert_eq!(ctx.raster_decoded_bytes, 0);
+    }
+
+    #[test]
+    fn an_image_that_names_no_page_in_memory_gets_the_placeholder() {
+        let doc = CadDocument::new();
+        let identity = SceneMat2D::identity();
+        let img = |name: &str| {
+            acadrust::entities::RasterImage::new(name, Vector3::new(0.0, 0.0, 0.0), 2.0, 1.0)
+        };
+
+        // Decoding is on, but no page in memory has this name and no file has it either.
+        let mut unknown = test_context(&doc);
+        unknown.decode_rasters = true;
+        unknown.raster_cache.insert(PathBuf::from("pdf-image:2x1:ab"), Some(Arc::new(two_pixels())));
+        let style = unknown.intern_fixed_style("0", [0, 0, 0]);
+        unknown.emit_raster_image_or_placeholder(&img("pdf-image:2x1:cd"), identity, 255, "0", style, None);
+        assert_eq!((unknown.raster_quads, unknown.unsupported_count), (0, 1));
+        assert!(!unknown.primitives.iter().any(|p| matches!(p, RichPrimitive::RasterQuad(_))));
+
+        // The page is in memory, but decoding is off.
+        let mut off = test_context(&doc);
+        off.raster_cache.insert(PathBuf::from("pdf-image:2x1:ab"), Some(Arc::new(two_pixels())));
+        let style = off.intern_fixed_style("0", [0, 0, 0]);
+        off.emit_raster_image_or_placeholder(&img("pdf-image:2x1:ab"), identity, 255, "0", style, None);
+        assert_eq!((off.raster_quads, off.unsupported_count), (0, 1));
+        assert!(!off.primitives.iter().any(|p| matches!(p, RichPrimitive::RasterQuad(_))));
     }
 
     #[test]

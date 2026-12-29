@@ -41,6 +41,15 @@ pub struct DecodedRasterImage {
     pub source_path: PathBuf,
 }
 
+impl DecodedRasterImage {
+    /// Bytes this image keeps in memory: its pixels and, for a JPEG, the original file.
+    pub fn held_bytes(&self) -> usize {
+        self.rgba_premul
+            .len()
+            .saturating_add(self.raw_jpeg.as_ref().map_or(0, |jpeg| jpeg.len()))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RasterQuadSpec {
     pub resolved_path: PathBuf,
@@ -518,6 +527,22 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn held_bytes_counts_the_pixels_and_a_kept_jpeg() {
+        let mut image = DecodedRasterImage {
+            width: 1,
+            height: 1,
+            rgba_premul: vec![0; 4],
+            raw_jpeg: None,
+            source_path: PathBuf::from("a.png"),
+        };
+        assert_eq!(image.held_bytes(), 4);
+        image.raw_jpeg = Some(Arc::new(vec![0; 3]));
+        assert_eq!(image.held_bytes(), 7);
+        image.rgba_premul.clear();
+        assert_eq!(image.held_bytes(), 3);
     }
 
     #[test]
