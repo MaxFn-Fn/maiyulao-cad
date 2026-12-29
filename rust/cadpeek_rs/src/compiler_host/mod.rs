@@ -2336,7 +2336,8 @@ return dec.entities;
         let ents = out["result"].as_array().expect("entities").clone();
         let of = |ty: &str, n: usize| ents.iter().filter(|e| e["type"] == ty).nth(n).cloned().unwrap_or_else(|| panic!("no {ty} #{n}: {ents:?}"));
         let line = of("line", 0);
-        assert_eq!((&line["lineweight"], &line["linetype"], &line["linetype_scale"]), (&json!(50), &json!("DASH_X"), &json!(2.0)), "{line}");
+        assert_eq!((&line["lineweight"], &line["linetype"]), (&json!(50), &json!("DASH_X")), "{line}");
+        assert_eq!(line["linetype_scale"].as_f64(), Some(2.0), "{line}");
         let plain = of("line", 1);
         for key in ["lineweight", "linetype", "linetype_scale"] {
             assert!(plain.get(key).is_none(), "ByLayer and a scale of 1 add nothing: {plain}");
@@ -2344,9 +2345,10 @@ return dec.entities;
         assert_eq!(of("circle", 0)["lineweight"], json!(35));
         assert_eq!(of("text", 0)["linetype"], json!("DASH_X"));
         let wide = of("polyline", 0);
-        assert_eq!(wide["width"], json!(2.0), "{wide}");
+        assert_eq!(wide["width"].as_f64(), Some(2.0), "{wide}");
         assert!(wide.get("widths").is_none(), "{wide}");
-        assert_eq!(of("polyline", 1)["widths"], json!([[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]));
+        let widths: Vec<Vec<f64>> = serde_json::from_value(of("polyline", 1)["widths"].clone()).expect("widths");
+        assert_eq!(widths, [[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]);
         assert_eq!(of("ellipse", 0)["lineweight"], json!("ByBlock"));
         let _ = std::fs::remove_dir_all(&dir);
     }
