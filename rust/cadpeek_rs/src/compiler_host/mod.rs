@@ -2260,6 +2260,51 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
+    fn polyline_width_reads_the_same_for_code_and_entities_record() {
+        use acadrust::entities::{EntityType, LwPolyline, LwVertex};
+        use acadrust::types::Vector2;
+        use decompiler_ext::LwPolylineWidth as W;
+        let poly = |constant: f64, w: f64| {
+            let mut lp = LwPolyline::new();
+            lp.constant_width = constant;
+            for x in [0.0, 10.0] {
+                let mut v = LwVertex::new(Vector2::new(x, 0.0));
+                v.start_width = w;
+                v.end_width = w;
+                lp.vertices.push(v);
+            }
+            lp
+        };
+        let record = |lp: LwPolyline| {
+            let mut rec = json!({"type": "polyline"});
+            decompiler_ext::record_stroke(&EntityType::LwPolyline(lp), &mut rec);
+            rec
+        };
+        // A NaN constant width draws nothing wide, even over wide vertices:
+        // neither `code` nor the record may report a width.
+        let nan = poly(f64::NAN, 3.0);
+        assert_eq!(decompiler_ext::lwpolyline_width(&nan), W::Thin);
+        assert_eq!(decompiler_ext::lwpolyline_width_opt(&nan).as_deref(), Ok(""));
+        let rec = record(nan);
+        assert!(rec.get("width").is_none() && rec.get("widths").is_none(), "{rec}");
+        // An infinite constant width defers to the vertex widths.
+        let inf = poly(f64::INFINITY, 3.0);
+        assert_eq!(decompiler_ext::lwpolyline_width(&inf), W::PerVertex(vec![[3.0, 3.0], [3.0, 3.0]]));
+        assert_eq!(record(inf)["widths"], json!([[3.0, 3.0], [3.0, 3.0]]));
+        // The hairline boundary: 1e-6 is thin, the next width up is wide.
+        assert_eq!(decompiler_ext::lwpolyline_width(&poly(1e-6, 0.0)), W::Thin);
+        assert_eq!(decompiler_ext::lwpolyline_width(&poly(-1e-6, 1e-6)), W::Thin);
+        let above = 1e-6_f64.next_up();
+        assert_eq!(decompiler_ext::lwpolyline_width(&poly(above, 0.0)), W::Constant(above));
+        assert_eq!(decompiler_ext::lwpolyline_width(&poly(0.0, -above)), W::PerVertex(vec![[above, above], [above, above]]));
+        // Negative and huge widths are drawn and recorded by absolute value.
+        assert_eq!(record(poly(-2.5, 0.0))["width"], json!(2.5));
+        assert_eq!(decompiler_ext::lwpolyline_width_opt(&poly(-2.5, 0.0)).as_deref(), Ok(", width: 2.5"));
+        assert_eq!(record(poly(-1e300, 0.0))["width"], json!(1e300));
+        assert_eq!(decompiler_ext::lwpolyline_width(&poly(-1e300, 0.0)), W::Constant(1e300));
+    }
+
+    #[test]
     fn linetype_scale_is_written_and_round_trips() {
         let dir = std::env::temp_dir().join(format!("cadpeek_linetype_scale_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2352,17 +2397,27 @@ d.text(0, 100, "A", { height: 5, linetype: "DASH_X" });
 d.polyline([[0, 150], [50, 150]], { width: 2 });
 d.polyline([[0, 200], [40, 200], [60, 230]], { widths: [[0, 4], [4, 0], [0, 0]] });
 d.ellipse([120, 50], 20, 10, { lineweight: "ByBlock" });
+d.line(0, 300, 100, 300, { linetype: "DASH_X", linetype_scale: 0.25 });
+d.line(0, 310, 100, 310, { linetype: "DASH_X", linetype_scale: 1e-6 });
+d.line(0, 320, 100, 320, { linetype: "DASH_X", linetype_scale: 1e6 });
+d.polyline([[0, 400], [50, 400]], { width: 1.5 });
+d.polyline([[0, 410], [50, 410]], { width: 1e-7 });
+d.polyline([[0, 420], [50, 420]], { width: 1e6 });
 d.save("stroke.dxf");
 const doc = cad.open("stroke.dxf", { layout: "Model", auto_rotate: false });
 const dec = doc.decompile();
 doc.close();
-return dec.entities;
+return { entities: dec.entities, code: dec.code };
 "#;
         let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
-        let ents = out["result"].as_array().expect("entities").clone();
+        let ents = out["result"]["entities"].as_array().expect("entities").clone();
+        let code = out["result"]["code"].as_str().expect("code");
         let of = |ty: &str, n: usize| ents.iter().filter(|e| e["type"] == ty).nth(n).cloned().unwrap_or_else(|| panic!("no {ty} #{n}: {ents:?}"));
+        // The records reach the script as JavaScript numbers, which have one
+        // numeric type: cad-vm hands a whole f64 back as a JSON integer (2.0
+        // -> 2), while a fraction stays a float. Expect the exact JS values.
         let line = of("line", 0);
-        assert_eq!((&line["lineweight"], &line["linetype"], &line["linetype_scale"]), (&json!(50), &json!("DASH_X"), &json!(2.0)), "{line}");
+        assert_eq!((&line["lineweight"], &line["linetype"], &line["linetype_scale"]), (&json!(50), &json!("DASH_X"), &json!(2)), "{line}");
         let plain = of("line", 1);
         for key in ["lineweight", "linetype", "linetype_scale"] {
             assert!(plain.get(key).is_none(), "ByLayer and a scale of 1 add nothing: {plain}");
@@ -2370,10 +2425,26 @@ return dec.entities;
         assert_eq!(of("circle", 0)["lineweight"], json!(35));
         assert_eq!(of("text", 0)["linetype"], json!("DASH_X"));
         let wide = of("polyline", 0);
-        assert_eq!(wide["width"], json!(2.0), "{wide}");
+        assert_eq!(wide["width"], json!(2), "{wide}");
         assert!(wide.get("widths").is_none(), "{wide}");
-        assert_eq!(of("polyline", 1)["widths"], json!([[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]));
+        assert_eq!(of("polyline", 1)["widths"], json!([[0, 4], [4, 0], [0, 0]]));
         assert_eq!(of("ellipse", 0)["lineweight"], json!("ByBlock"));
+        // Fractions and the extremes of the scale come back exactly.
+        assert_eq!(of("line", 2)["linetype_scale"], json!(0.25));
+        assert_eq!(of("line", 3)["linetype_scale"], json!(1e-6));
+        assert_eq!(of("line", 4)["linetype_scale"], json!(1_000_000));
+        assert_eq!(of("polyline", 2)["width"], json!(1.5));
+        let hairline = of("polyline", 3);
+        assert!(hairline.get("width").is_none() && hairline.get("widths").is_none(), "a width at or below the hairline adds nothing: {hairline}");
+        assert_eq!(of("polyline", 4)["width"], json!(1_000_000));
+        // The record and `code` agree on which polyline is wide.
+        let polylines: Vec<&str> = code.lines().filter(|l| l.starts_with("d.polyline(")).collect();
+        let recs: Vec<Value> = ents.iter().filter(|e| e["type"] == "polyline").cloned().collect();
+        assert_eq!(polylines.len(), recs.len(), "{code}");
+        for (src, rec) in polylines.iter().zip(&recs) {
+            assert_eq!(src.contains(" width: "), rec.get("width").is_some(), "{src} vs {rec}");
+            assert_eq!(src.contains(" widths: "), rec.get("widths").is_some(), "{src} vs {rec}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
