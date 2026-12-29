@@ -88,6 +88,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "booleanPolygons",
     "path",
     "layoutLabels",
+    "match",
     "exportXlsx",
     "dts",
     "help",
@@ -117,6 +118,7 @@ const NATIVE_METHODS: &[&str] = &[
     "booleanPolygons",
     "cubicToBulges",
     "layoutLabels",
+    "match",
     "exportXlsx",
     "dts",
     "sourceLine",
@@ -628,6 +630,9 @@ impl CadCompilerHost {
             "layoutLabels" => label_layout::eval_layout_labels(args)
                 .map(HostReturn::Json)
                 .map_err(|e| e.to_string()),
+            "match" => geometry_ops::eval_match(args)
+                .map(HostReturn::Json)
+                .map_err(String::from),
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "sourceLine" => Ok(HostReturn::Json(json!(self.traced_line))),
@@ -1739,6 +1744,10 @@ mod tests {
     fn exports_stay_in_sync_with_dts_and_stdlib_ast() {
         let module = cad_stdlib().expect("embedded module");
         assert_eq!(module, include_str!("cad_stdlib.js"));
+        assert!(module.contains(&format!(
+            "const maxMatchCells = {};",
+            cad_kernel::matching::MAX_MATCH_CELLS
+        )));
         let report = cad_vm::preflight::inspect_module_contract(
             module,
             COMPILER_DTS,
@@ -2440,7 +2449,8 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
 
         let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
         let line = |needle: &str| code.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle}: {code}"));
-        assert!(line("\"WIDE\"").contains("width_factor: 0.5, oblique_deg: 15"), "{code}");
+        let angle = wide.oblique_angle.to_degrees();
+        assert!(line("\"WIDE\"").contains(&format!("width_factor: 0.5, oblique_deg: {angle}")), "{code}");
         assert!(line("\"MIRR\"").contains("backward: true, upside_down: true"), "{code}");
         let plain = line("\"PLAIN\"");
         assert!(!plain.contains("width_factor") && !plain.contains("oblique_deg") && !plain.contains("backward"), "{code}");
@@ -2597,9 +2607,8 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
             lt.add_element(acadrust::tables::LineTypeElement { length: 1.0, complex: None });
         }
         doc.line_types.add(lt).expect("add linetype");
-        // Lengths that `d.linetype` rejects once written: all zero after
-        // rounding, or a total that overflows.
-        for (name, lengths) in [("TINY", vec![1e-20]), ("HUGE", vec![1e308, -1e308])] {
+        // Tiny nonzero elements survive replay. Zero and overflowing patterns remain invalid.
+        for (name, lengths) in [("TINY", vec![1e-20]), ("ZERO", vec![0.0]), ("HUGE", vec![1e308, -1e308])] {
             let mut lt = acadrust::tables::LineType::new(name);
             for length in lengths {
                 lt.add_element(acadrust::tables::LineTypeElement { length, complex: None });
@@ -2612,10 +2621,14 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert_eq!(decompiler::layer_linetype_opt(&doc, "TOO_LONG", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "too_long", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "MISSING", &mut defs, &mut lost), "");
-        assert_eq!(decompiler::layer_linetype_opt(&doc, "TINY", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "ZERO", &mut defs, &mut lost), "");
         assert_eq!(decompiler::layer_linetype_opt(&doc, "HUGE", &mut defs, &mut lost), "");
         assert_eq!(lost, 5, "each layer that loses its linetype is counted");
         assert!(defs.iter().all(|(_, def)| def.is_empty()));
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "TINY", &mut defs, &mut lost), r#", linetype: "TINY""#);
+        let (_, code) = defs.last().expect("tiny pattern definition");
+        assert_eq!(code, &format!(r#"d.linetype("TINY", [{}]);"#, 1e-20_f64));
+        assert_eq!(lost, 5);
     }
 
     #[test]
@@ -3546,6 +3559,63 @@ return dec.code;
         assert!(list.is_empty() && code.is_empty());
     }
 
+    /// #878: a complete ellipse must decompile to a complete ellipse, and an
+    /// open arc to the very same parameter span, whatever the mirroring.
+    #[test]
+    fn decompiler_writes_ellipse_parameters_that_round_trip_exactly() {
+        use acadrust::types::Vector3;
+        use std::f64::consts::{PI, TAU};
+        let opts = |s: f64, e: f64| decompiler_ext::ellipse_param_opts(s, e).expect("finite span");
+        // Positive: a full turn from 0 is the Drawing default and writes nothing,
+        // also when it arrives mirrored as [-TAU, -0] or one ULP off TAU.
+        assert_eq!(opts(0.0, TAU), "");
+        assert_eq!(opts(-TAU, -0.0), "");
+        assert_eq!(opts(0.0, f64::from_bits(TAU.to_bits() - 1)), "");
+        assert_eq!(opts(TAU, 2.0 * TAU), "");
+        // Positive: a full turn from elsewhere keeps its start and spans exactly one turn.
+        let shifted = opts(1.0, 1.0 + TAU);
+        assert_eq!(shifted, format!(", startParamRad: 1, endParamRad: {}", 1.0 + TAU));
+        // Negative: a real near-full arc stays open with its exact bits, not 6.283185.
+        for (s, e) in [(0.0, TAU - 1e-7), (0.3, 0.3 + TAU - 2e-7), (-PI / 2.0, -0.0), (0.5235987755982988, 2.356194490192345)] {
+            let text = opts(s, e);
+            let num = |key: &str| -> f64 {
+                let at = text.find(key).unwrap_or_else(|| panic!("{key} in {text}")) + key.len();
+                text[at..].split(',').next().unwrap().trim().parse().unwrap()
+            };
+            assert_eq!(num("startParamRad: ").to_bits(), (if s == 0.0 { 0.0 } else { s }).to_bits(), "{text}");
+            assert_eq!(num("endParamRad: ").to_bits(), (if e == 0.0 { 0.0 } else { e }).to_bits(), "{text}");
+            assert!(!text.contains("-0,") && !text.ends_with("-0"), "{text}");
+        }
+        assert_ne!(opts(0.0, TAU - 1e-7), opts(0.0, TAU), "a near-full arc is not promoted to a full ellipse");
+        assert!(decompiler_ext::ellipse_param_opts(0.0, f64::NAN).is_none());
+
+        // The emitted call: a full ellipse carries no parameters, mirrored or not.
+        let mut el = acadrust::entities::Ellipse::new();
+        el.center = Vector3::new(0.0, 0.0, 0.0);
+        el.major_axis = Vector3::new(20.0, 0.0, 0.0);
+        el.minor_axis_ratio = 0.5;
+        el.start_parameter = 0.0;
+        el.end_parameter = TAU;
+        let emit = |el: &acadrust::entities::Ellipse| {
+            let mut list = Some(Vec::new());
+            let mut code = String::new();
+            let e = acadrust::EntityType::Ellipse(el.clone());
+            let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut list, &mut code);
+            assert_eq!(done, Ok(true), "{code}");
+            code
+        };
+        for nz in [1.0, -1.0] {
+            el.normal = Vector3::new(0.0, 0.0, nz);
+            let code = emit(&el);
+            assert!(code.contains(r#"d.ellipse([0, 0], [20, 0], 0.5, { layer: "0""#), "nz={nz}: {code}");
+            assert!(!code.contains("ParamRad"), "nz={nz}: {code}");
+        }
+        el.normal = Vector3::new(0.0, 0.0, 1.0);
+        el.end_parameter = TAU - 1e-7;
+        let code = emit(&el);
+        assert!(code.contains(&format!("startParamRad: 0, endParamRad: {}", TAU - 1e-7)), "{code}");
+    }
+
     #[test]
     fn decompiler_preserves_entity_level_aci_colors_across_types_and_blocks() {
         let dir = std::env::temp_dir().join(format!("cadpeek_decompile_color_{}", std::process::id()));
@@ -3797,6 +3867,73 @@ return { p2Ents, p2Texts, editErr, savedAsOk: savedAs.ok, imp, editedOk: edited.
         assert_eq!(r["hybOk"], json!(true), "{r}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #919: a script that converts a whole book learns which pages were blank, by their source
+    /// page number, instead of receiving zero-entity drawings reported as converted.
+    #[test]
+    fn import_pdf_batch_reports_blank_pages_by_number_and_save_as_refuses_empty_pdfs() {
+        use crate::pdf_ingest::tests::{build_book_pdf, build_mesh_only_pdf};
+        let dir = tempfile::tempdir().unwrap();
+        let pages = [
+            (612.0, 792.0, "0 0 0 RG 1 w 72 72 m 540 720 l S"),
+            (612.0, 792.0, ""),
+            (3.0, 3.0, "BT /F1 0.5 Tf 0 0.2 Td (A) Tj ET"),
+            (14_400.0, 14_400.0, "q q q Q Q Q"),
+        ];
+        std::fs::write(dir.path().join("book.pdf"), build_book_pdf(&pages, false)).unwrap();
+        std::fs::write(dir.path().join("blank.pdf"), build_book_pdf(&[(612.0, 792.0, "")], false)).unwrap();
+        std::fs::write(dir.path().join("mesh.pdf"), build_mesh_only_pdf()).unwrap();
+        let opts = CompilerEvalOpts { workspace: Some(dir.path().to_path_buf()), ..Default::default() };
+        let script = r#"
+const converted = [], skipped = [];
+for (let page = 1; page <= 4; page++) {
+  for (const ext of ["dwg", "dxf"]) {
+    try {
+      const r = cad.importPdf("book.pdf", "p" + page + "." + ext, { page });
+      converted.push({ page: r.page, ext, content: r.page_content, empty: r.empty_output });
+    } catch (e) {
+      skipped.push({ page: e.detail.page, pages: e.detail.page_count, ext, code: e.code, content: e.detail.page_content });
+    }
+  }
+}
+const kept = cad.importPdf("book.pdf", "kept.dwg", { page: 2, allowEmptyPage: true });
+let renderKept = "";
+try { cad.render("kept.dwg", "kept.pdf"); } catch (e) { renderKept = e.code + ":" + e.message; }
+let meshErr = null;
+try { cad.importPdf("mesh.pdf", "mesh.dwg", { allowEmptyPage: true }); } catch (e) { meshErr = e.code; }
+const doc = cad.open("blank.pdf");
+let saveErr = null;
+try { doc.saveAs("blank-save.dxf"); } catch (e) { saveErr = e.code; }
+const saved = doc.saveAs("blank-kept.dxf", { allowEmptyPage: true });
+doc.close();
+return { converted, skipped, kept, renderKept, meshErr, saveErr, savedOk: saved.ok, savedCount: saved.entity_count };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let r = &out["result"];
+        let converted: Vec<_> = r["converted"].as_array().unwrap().iter()
+            .map(|c| (c["page"].as_u64().unwrap(), c["content"].as_str().unwrap(), c["empty"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(converted, [(1_u64, "drawing", false), (1, "drawing", false), (3, "drawing", false), (3, "drawing", false)], "{r}");
+        let skipped: Vec<_> = r["skipped"].as_array().unwrap().iter()
+            .map(|s| (s["page"].as_u64().unwrap(), s["pages"].as_u64().unwrap(), s["code"].as_str().unwrap(), s["content"].as_str().unwrap()))
+            .collect();
+        let blank = |page: u64| (page, 4_u64, "EMPTY_DRAWING", "blank");
+        assert_eq!(skipped, [blank(2), blank(2), blank(4), blank(4)], "{r}");
+        for page in [2, 4] {
+            for ext in ["dwg", "dxf"] {
+                assert!(!dir.path().join(format!("p{page}.{ext}")).exists(), "page {page} {ext} written");
+            }
+        }
+        assert_eq!(r["kept"]["page_content"], json!("blank"), "{r}");
+        assert_eq!(r["kept"]["empty_output"], json!(true), "{r}");
+        let render_kept = r["renderKept"].as_str().unwrap_or("");
+        assert!(render_kept.contains("EMPTY_DRAWING") || render_kept.contains("EmptyFile"), "{r}");
+        assert_eq!(r["meshErr"], json!("PDF_CONTENT_UNMATERIALIZED"), "{r}");
+        assert_eq!(r["saveErr"], json!("EMPTY_DRAWING"), "{r}");
+        assert!(!dir.path().join("blank-save.dxf").exists());
+        assert_eq!(r["savedOk"], json!(true), "{r}");
+        assert_eq!(r["savedCount"], json!(0), "{r}");
     }
 
     #[test]

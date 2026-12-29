@@ -155,6 +155,8 @@ declare namespace cad {
   }
   interface HatchInfo {
     pattern: Record<string, any>;
+    /** The loops of the fill the row shows, the input of booleanPolygons(). In a HATCH cut by a viewport they are
+     * the cut rings: `index` is the position in this list and `edge_types` is ["line"]. */
     boundary_loops?: HatchLoopInfo[];
     boundary_loops_omitted?: boolean;
     loop_count?: number;
@@ -200,7 +202,20 @@ declare namespace cad {
   }
   interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; }
   interface SegmentRelationMetrics {
-    raw_count: number; raw_len: number; short_cap_count: number; short_cap_len: number;
+    raw_count: number; raw_len: number;
+    /** Short-cap **candidates**: source (pre-`bbox`) length <= `max_cap_len`. A long segment the
+     *  `bbox` cut short is never a candidate; it stays in `main_*`/`unique_*` (see `clip_short_*`). */
+    short_cap_count: number; short_cap_len: number;
+    /** Candidates whose both ends touch a transverse same-layer segment: genuine closing caps. */
+    short_cap_bridged_count: number; short_cap_bridged_len: number;
+    /** Candidates with exactly one end on a transverse same-layer segment (ticks, stubs). */
+    short_cap_dangling_count: number; short_cap_dangling_len: number;
+    /** Free-standing short lines: neither end touches a transverse same-layer segment. */
+    short_cap_isolated_count: number; short_cap_isolated_len: number;
+    /** Segments the `bbox` trimmed: length kept inside and their native length before clipping. */
+    clipped_count: number; clipped_len: number; clipped_src_len: number;
+    /** Long segments left `<= max_cap_len` only by `bbox` clipping (kept in `main_*`/`unique_*`). */
+    clip_short_count: number; clip_short_len: number;
     main_count: number; main_len: number; unique_count: number; unique_len: number;
     collinear_dup_len: number; paired_face_len: number; paired_centerline_approx_len: number;
     unpaired_len: number; against_matched_len: number; against_unmatched_len: number;
@@ -271,7 +286,8 @@ declare namespace cad {
     audit(opts?: Opts): Result;
     /** source accepts a lineage ID or source_ref to highlight one entity in a PNG. */
     render(out: string, opts?: Opts): Result;
-    saveAs(out: string, opts?: { allowPartialHybrid?: boolean; reencode?: true }): Result;
+    /** A PDF that decoded to nothing throws EMPTY_DRAWING unless allowEmptyPage is true. */
+    saveAs(out: string, opts?: { allowPartialHybrid?: boolean; allowEmptyPage?: boolean; reencode?: true }): Result;
     note(out: string, notes: object[], opts?: Opts): Result;
     close(): Result;
     dispose(): Result;
@@ -632,8 +648,11 @@ declare namespace cad {
    * In recover mode the placement table groups visible Model members into nested INSERTs.
    * recover_report.source_inserts_recovered and source_inserts_skipped count top-level instances.
    * source_blocks_recovered includes nested definitions. Old exports use geometric recovery.
-   * source_entities and unattributed_entities count decoded vectors and text before recovery. */
-  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; useSourceIdentity?: boolean; allowPartialHybrid?: boolean }): Result;
+   * source_entities and unattributed_entities count decoded vectors and text before recovery.
+   * page_content is "drawing", "raster_only", "unmaterialized" or "blank"; empty_output is true when the written drawing holds no entities.
+   * A blank page throws EMPTY_DRAWING (detail.page, detail.page_count) and writes nothing unless allowEmptyPage is true.
+   * A page whose only paint is unsupported throws PDF_CONTENT_UNMATERIALIZED and has no opt-in. */
+  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; useSourceIdentity?: boolean; allowPartialHybrid?: boolean; allowEmptyPage?: boolean }): Result;
   function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
   function note(path: string, out: string, notes: object[], opts?: Opts): Result;
   function assert(condition: boolean, message: string, detail?: object): void;
@@ -649,6 +668,17 @@ declare namespace cad {
   function path(startPt: PtLike): Path;
   /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */
   function layoutLabels(labels: LabelLayoutInput[], obstacles?: BBox4[], opts?: LabelLayoutOpts): LabelLayoutResult;
+  interface MatchResult {
+    pairs: Array<{ source_index: number; target_index: number; cost: number }>;
+    total_cost: number;
+  }
+  /** Minimum-cost one-to-one matching of source rows to target columns.
+   * Supply a rectangular array of finite nonnegative costs, up to 65,536 rows and 65,536 cells.
+   * Returns min(rows, columns) pairs in ascending source order with zero-based indices.
+   * An empty matrix or zero columns gives no pairs and zero cost.
+   * The exact sum of selected costs must not exceed Number.MAX_VALUE.
+   * @example cad.match([[1, 2], [1, 8]]).total_cost // 3 */
+  function match(costMatrix: number[][]): MatchResult;
   interface XlsxCellSpec {
     v?: string | number | boolean | null;
     f?: string;
@@ -670,7 +700,7 @@ declare namespace cad {
     align?: "left" | "center" | "right";
     /** Symbolic formula template expanded per row (`"{Length} * {Height}"` -> `"=B3*C3"`). */
     row_formula?: string;
-    /** Auto footer aggregation (`"sum" | "avg" | "count" | "min" | "max"`) or static total label string. */
+    /** Auto footer aggregation (`"sum" | "avg" | "count" | "min" | "max"`) or static total label string. The footer keeps a live formula and caches the value it evaluates to over the written rows; formulas whose result is unknown (no `v`) cache an empty string, never a fake 0. */
     total?: string;
   }
   interface XlsxImageSpec {
