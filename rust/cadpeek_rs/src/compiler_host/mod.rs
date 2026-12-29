@@ -19,6 +19,7 @@ mod segment_relations;
 mod sketch_dm;
 mod sketch_solver;
 mod som_overlay;
+mod verify_deliverable;
 
 use crate::command_dispatch::{canonical_query_group, QueryFlagSpec};
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
@@ -79,6 +80,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "note",
     "assert",
     "assertProtected",
+    "verifyDeliverable",
     "checkAll",
     "polarPoints",
     "axisGrid",
@@ -114,6 +116,7 @@ const NATIVE_METHODS: &[&str] = &[
     "historyOp",
     "note",
     "assertProtected",
+    "verifyDeliverable",
     "solveSketch",
     "irCreate",
     "irLoad",
@@ -649,8 +652,17 @@ impl CadCompilerHost {
     fn try_neuro_symbolic(&self, method: &str, args: &[Value]) -> Option<Result<HostReturn, crate::CadError>> {
         match method {
             "renderContactSheet" => Some(self.call_render_contact_sheet(args)),
+            "verifyDeliverable" => Some(self.call_verify_deliverable(args)),
             _ => None,
         }
+    }
+
+    fn call_verify_deliverable(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let raw_in = req_arg_str(args, 0, "verifyDeliverable(path, checks, opts?)").map_err(crate::CadError::from)?;
+        let checks = args.get(1).ok_or_else(|| crate::CadError::invalid_args("verifyDeliverable requires checks object"))?;
+        let pi = self.resolve_str(raw_in).map_err(crate::CadError::from)?;
+        verify_deliverable::verify_deliverable_in_process(&pi, checks, args.get(2).and_then(Value::as_object))
+            .map(HostReturn::Json)
     }
 
     fn call_render_contact_sheet(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {

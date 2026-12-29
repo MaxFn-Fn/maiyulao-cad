@@ -1878,9 +1878,16 @@ class Drawing {
 
   save(outPath, opts) {
     this._assertUsable();
-    __checkKeys("save", opts, ["version", "dwg_version", "include_entities", "include_changes"]);
+    __checkKeys("save", opts, ["version", "dwg_version", "include_entities", "include_changes", "verify"]);
+    const o = opts || {};
+    const saveOpts = {};
+    for (const k of ["version", "dwg_version", "include_entities", "include_changes"]) {
+      if (o[k] !== undefined) saveOpts[k] = o[k];
+    }
     if (this._collector) {
-      return __native.compileDrawing(this.toSpec(), outPath, opts || {});
+      const res = __native.compileDrawing(this.toSpec(), outPath, saveOpts);
+      if (o.verify) res.verification = verifyDeliverable(outPath, o.verify, { strict: true });
+      return res;
     }
     // Without a session, check the path before one is opened. Opening a session can release saved
     // drawings to make room, and a wrong or occupied path must not cost them.
@@ -1904,13 +1911,14 @@ class Drawing {
       this._operationLines = [];
       this._moved();
     }
-    const receipt = sess.save(outPath, opts || {});
+    const receipt = sess.save(outPath, saveOpts);
     this._state = "saved";
     this._changed = false;
     const self = this;
     __savedDrawings = __savedDrawings.filter(function (d) { return d !== self; });
     __savedDrawings.push(this);
     __makeRoom(this);
+    if (o.verify) receipt.verification = verifyDeliverable(outPath, o.verify, { strict: true });
     return receipt;
   }
 
@@ -2379,7 +2387,7 @@ class EditTransaction {
     // A misspelled dry_run or strict option must fail before any file is written.
     const flags = ["strict", "strict_lossless", "allow_lossy", "dry_run", "include_entities", "include_changes"];
     const limits = ["max_operations", "max_entities", "max_geometry_budget"];
-    __checkKeys("commit", opts, flags.concat(limits));
+    __checkKeys("commit", opts, flags.concat(limits, ["verify"]));
     const o = opts || {};
     for (let i = 0; i < flags.length; i++) {
       const key = flags[i];
@@ -2414,7 +2422,11 @@ class EditTransaction {
     if (__isFiniteNum(o.max_geometry_budget)) tx.max_geometry_budget = o.max_geometry_budget;
     if (o.include_entities === true) tx.include_entities = true;
     if (o.include_changes === true) tx.include_changes = true;
-    return __native.commitEdit(this._path, tx, outPath, this._protect);
+    const receipt = __native.commitEdit(this._path, tx, outPath, this._protect);
+    if (o.verify && o.dry_run !== true) {
+      receipt.verification = verifyDeliverable(outPath, o.verify, { strict: true });
+    }
+    return receipt;
   }
 }
 
@@ -2469,10 +2481,27 @@ class DrawingDoc {
     const o = Object.assign({ layout: this.layout }, opts || {});
     return __native.renderContactSheet(this.path, items, out, o);
   }
+  verifyDeliverable(checks, opts) {
+    const o = Object.assign({ layout: this.layout }, opts || {});
+    return verifyDeliverable(this.path, checks, o);
+  }
   saveAs(out, opts) { return this._h.saveAs(out, opts || {}); }
   note(out, notes, opts) { return this._h.note(out, notes, opts || {}); }
   close() { return this._h.close(); }
   dispose() { return this._h.close(); }
+}
+
+function verifyDeliverable(path, checks, opts) {
+  const o = opts || {};
+  const res = __native.verifyDeliverable(path, checks || {}, o);
+  if (o.strict === true && !res.passed) {
+    throw new CoachError(
+      "COACH_DELIVERABLE_VERIFICATION_FAILED",
+      "Deliverable failed deterministic verification (" + res.failed_count + " failure(s))",
+      res
+    );
+  }
+  return res;
 }
 
 function coachAssert(condition, message, detail) {
@@ -3260,6 +3289,7 @@ return {
   assertProtected: function (beforePath, afterPath, opts) {
     return __native.assertProtected(beforePath, afterPath, opts || {});
   },
+  verifyDeliverable: verifyDeliverable,
   polarPoints: polarPoints,
   axisGrid: axisGrid,
   sketch: function (opts) { return new Sketch(opts); },

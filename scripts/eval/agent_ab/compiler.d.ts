@@ -287,6 +287,7 @@ declare namespace cad {
     /** source accepts a lineage ID or source_ref to highlight one entity in a PNG. */
     render(out: string, opts?: Opts): Result;
     renderContactSheet(items: ContactSheetItemSpec[], out: string, opts?: ContactSheetOpts): ContactSheetResult;
+    verifyDeliverable(checks: DeliverableChecks, opts?: DeliverableVerifyOpts): DeliverableVerificationResult;
     /** A PDF that decoded to nothing throws EMPTY_DRAWING unless allowEmptyPage is true. */
     saveAs(out: string, opts?: { allowPartialHybrid?: boolean; allowEmptyPage?: boolean; reencode?: true }): Result;
     note(out: string, notes: object[], opts?: Opts): Result;
@@ -785,6 +786,31 @@ declare namespace cad {
   function exportXlsx(outPath: string, spec: XlsxExportSpec): XlsxExportResult;
   /** Return this full built-in TypeScript API declaration string at runtime. */
   function dts(): string;
+  interface DeliverableChecks {
+    no_dim_overrides?: boolean;
+    expected_dims?: Array<{ value: number; tol?: number; layer?: string; label?: string }>;
+    no_text_overlaps?: boolean | { layer?: string; max_overlaps?: number };
+    closed_loops?: { min_count?: number; max_count?: number; expected_total_area?: number; area_tol_ratio?: number; layer?: string; zero_open_gaps?: boolean };
+    expected_blocks?: Array<{ name: string; count?: number; min_count?: number }>;
+    expected_entities?: { min_total?: number; required_layers?: string[] };
+    axis_span?: { axis?: "x" | "y"; expected: number; tol_ratio?: number };
+  }
+  interface DeliverableVerifyOpts {
+    layout?: string;
+    no_rotate?: boolean;
+    strict?: boolean;
+  }
+  interface DeliverableVerificationResult {
+    ok: true;
+    passed: boolean;
+    checks_run: number;
+    failed_count: number;
+    failures: Array<{ code: string; [k: string]: any }>;
+    metrics: { visible_entities: number; dim_count: number; overridden_dim_count: number; text_overlap_count: number; loop_count: number; total_net_area: number };
+    next_action_hint: string;
+  }
+  /** Deterministic Measure-Then-Claim gate validating dimensions, text collisions, closed loops, blocks, and axis spans. */
+  function verifyDeliverable(path: string, checks: DeliverableChecks, opts?: DeliverableVerifyOpts): DeliverableVerificationResult;
   /** Alias for `cad.dts()`. */
   function help(): string;
 }
