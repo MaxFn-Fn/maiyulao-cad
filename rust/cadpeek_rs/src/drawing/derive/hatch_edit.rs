@@ -9,8 +9,8 @@ use crate::drawing::{
     schema::{HatchEdgeSpec, HatchGradientSpec, HatchLineSpec, Point},
     transforms::unlocked_on_layout,
 };
-use crate::CadError;
 use crate::text_decode::{coord_is_valid, vec2_is_valid};
+use crate::{writeback, CadError};
 use acadrust::{
     entities::hatch::{BoundaryEdge, Hatch},
     CadDocument, EntityType, Handle, Vector3,
@@ -19,8 +19,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::f64::consts::{PI, TAU};
 
-/// Radians. DXF writes angles in degrees with 15 or more digits.
-const ANGLE_TOLERANCE: f64 = 1e-6;
+/// Radians: half a unit in the fourth decimal place of a degree. Some writers round the DXF
+/// line angles (group 53) to four decimals (311.9872), so a stored line can sit this far from
+/// the angle its definition gives. A mirrored or different definition is off by whole degrees.
+/// Only `lines_match_angle` uses this; an angle that is asked for is never rounded by it.
+const STORED_LINE_ANGLE_ROUNDING: f64 = 0.5e-4 * (PI / 180.0);
 
 const BOUNDARY_FIELDS: [&str; 6] = [
     "points",
@@ -76,6 +79,14 @@ pub(super) fn requested(raw: &Value) -> bool {
             .any(|field| raw.get(field).is_some())
 }
 
+/// Whether `a` is `b` plus a whole number of `period`s, up to the rounding of the values
+/// themselves (`writeback::close`). A file may store the direction 270 degrees as -90 or 630;
+/// any angle that differs by more than that rounding is another direction.
+fn same_direction(a: f64, b: f64, period: f64) -> bool {
+    let turns = ((a - b) / period).round();
+    turns.is_finite() && writeback::close(a, b + turns * period)
+}
+
 /// Whether the stored lines of a library pattern run where `pattern_angle` says. A pattern that
 /// the library does not know cannot be checked.
 fn lines_match_angle(h: &Hatch) -> bool {
@@ -87,7 +98,7 @@ fn lines_match_angle(h: &Hatch) -> bool {
     // A line has no direction, so angles are compared modulo a half turn.
     let same = |a: f64, b: f64| {
         let gap = (a - b).rem_euclid(PI);
-        gap.min(PI - gap) <= ANGLE_TOLERANCE
+        gap.min(PI - gap) <= STORED_LINE_ANGLE_ROUNDING
     };
     h.pattern
         .lines
@@ -303,15 +314,16 @@ impl Request {
             if !h.pattern_angle.is_finite() {
                 return Err(invalid("stored pattern_angle is not finite; pass pattern too"));
             }
+            // Stored as `add` stores it, so the same values give the same hatch.
             let angle = degrees.rem_euclid(360.0).to_radians();
-            let turn = angle - h.pattern_angle;
-            // A file may store the same direction as -90 or 450 degrees. That is the angle
-            // asked for, so the lines stay untouched instead of turning a full circle.
-            let gap = turn.rem_euclid(TAU);
-            if gap.min(TAU - gap) > ANGLE_TOLERANCE {
-                h.rotate_pattern_about_origin(turn);
-                h.pattern_angle = angle;
+            // A file may store the same direction as -90 or 450 degrees: then the lines stay
+            // untouched instead of turning a full circle. Every other angle turns them, however
+            // little it differs.
+            if !same_direction(angle, h.pattern_angle, TAU) {
+                let turn = angle - h.pattern_angle;
+                h.rotate_pattern_about_origin(turn - (turn / TAU).round() * TAU);
             }
+            h.pattern_angle = angle;
         }
         Ok(())
     }

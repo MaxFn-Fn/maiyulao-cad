@@ -148,6 +148,22 @@ fn numbers(h: &Hatch) -> Vec<f64> {
     out
 }
 
+/// Relative tolerance for one value reached two ways: turned or scaled about the pattern origin
+/// by an edit, or built fresh by `add`, each saved and read back. Their rounding stays within a
+/// few hundred ulps of the value; an angle left unapplied by 1e-9 degrees (1.7e-11 rad) is not.
+const SAME: f64 = 1e-12;
+
+/// Equal up to rounding, relative to the size of the values, so that coordinates a million
+/// units from the origin are held to the same digits as small ones.
+fn close(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= SAME * a.abs().max(b.abs()).max(1.0)
+}
+
+/// Every stored line number of the pattern, without the pattern angle.
+fn line_numbers(h: &Hatch) -> Vec<f64> {
+    numbers(h).split_off(2)
+}
+
 /// Same fill as `add` gives with these values.
 #[track_caller]
 fn assert_fill(edited: &Hatch, added: &Hatch, case: &str) {
@@ -167,7 +183,7 @@ fn assert_fill(edited: &Hatch, added: &Hatch, case: &str) {
         let (a, b) = (numbers(edited), numbers(added));
         assert_eq!(a.len(), b.len(), "{case}");
         for (x, y) in a.iter().zip(&b) {
-            assert!((x - y).abs() < 1e-6, "{case}: {a:?} != {b:?}");
+            assert!(close(*x, *y), "{case}: {x} != {y} in {a:?} != {b:?}");
         }
     }
 }
@@ -464,7 +480,7 @@ fn a_linked_hatch_keeps_its_links_and_refuses_a_new_boundary() {
             let got = only_hatch(&read(&edit(&src, name, ops)));
             assert!(got.is_associative, "{ext} {name}");
             assert!(
-                (got.pattern_angle.to_degrees() - degrees).abs() < 1e-6,
+                close(got.pattern_angle.to_degrees(), degrees),
                 "{ext} {name}: {}",
                 got.pattern_angle.to_degrees()
             );
@@ -475,10 +491,7 @@ fn a_linked_hatch_keeps_its_links_and_refuses_a_new_boundary() {
             "grow_set",
             json!([grow, set(&h, json!({"pattern_scale": 3}))]),
         )));
-        assert!(
-            (got.pattern_scale - 3.).abs() < 1e-9 && got.is_associative,
-            "{ext}"
-        );
+        assert!(close(got.pattern_scale, 3.) && got.is_associative, "{ext}");
     }
 }
 
@@ -776,7 +789,7 @@ fn values_are_corrected_only_when_the_hatch_follows() {
             let got = hatch_at(&read(&edit(&src, name, ops)), id);
             let seen = (got.pattern_angle.to_degrees(), got.pattern_scale);
             assert!(
-                (seen.0 - angle).abs() < 1e-6 && (seen.1 - scale).abs() < 1e-9,
+                close(seen.0, angle) && close(seen.1, scale),
                 "{ext} {name}: {seen:?}"
             );
             assert!(got.is_associative, "{ext} {name}");
@@ -999,7 +1012,7 @@ fn a_mirrored_hatch_is_edited_as_seen_or_refused() {
             json!([set(&h, json!({"pattern_scale": 2}))]),
         )));
         assert!(
-            (got.pattern.lines[0].angle - h.pattern.lines[0].angle).abs() < 1e-9,
+            close(got.pattern.lines[0].angle, h.pattern.lines[0].angle),
             "{ext}"
         );
         assert_eq!(got.pattern_scale, 2., "{ext}");
@@ -1023,9 +1036,22 @@ fn a_flipped_normal_allows_only_a_scale_change() {
         });
         let h = only_hatch(&read(&src));
         assert_eq!(h.normal.z, -1., "{ext}: fixture");
-        for fields in [json!({"pattern_angle": 30}), json!({"pattern": "ANSI37"})] {
+        let gradient = json!({"name": "LINEAR", "colors": [{"pos": 0, "aci": 1}, {"pos": 1, "aci": 5}]});
+        let line = json!({"angle_deg": 0, "offset": [0, 5]});
+        for fields in [
+            json!({"pattern_angle": 30}),
+            json!({"pattern": "ANSI37"}),
+            json!({"pattern": "U1", "pattern_lines": [line]}),
+            json!({"gradient": gradient}),
+            json!({"pattern_scale": 2, "pattern_angle": 0}),
+        ] {
             refused(&src, json!([set(&h, fields)]), "mirrored");
         }
+        refused(
+            &src,
+            json!([set(&h, json!({"points": square(0., 10.)}))]),
+            "requires a HATCH in the XY plane",
+        );
         let got = only_hatch(&read(&edit(
             &src,
             "scaled",
@@ -1039,43 +1065,170 @@ fn a_flipped_normal_allows_only_a_scale_change() {
 
 #[test]
 fn an_angle_stored_another_way_round_is_already_the_angle_asked_for() {
-    use std::f64::consts::{FRAC_PI_2, TAU};
+    use std::f64::consts::FRAC_PI_2;
+    let fill = |degrees: f64| json!({"pattern": "ANSI31", "pattern_scale": 2, "pattern_angle": degrees});
     for ext in FORMATS {
-        let dir = tempfile::tempdir().unwrap();
-        let start = json!({"pattern": "ANSI31", "pattern_scale": 2, "pattern_angle": 270});
-        let made = create(dir.path(), "made", ext, json!([hatch(start)]));
-        // Another writer stores the same direction as -90 degrees.
-        let src = altered(&made, "src", |h| h.pattern_angle = -FRAC_PI_2);
-        let h = only_hatch(&read(&src));
-        assert!((h.pattern_angle + FRAC_PI_2).abs() < 1e-12, "{ext}: fixture");
-        for (i, degrees) in [270., -90., 630., 270. - 1e-9].into_iter().enumerate() {
-            let out = edit(
+        // Other writers store 270 degrees as -90, and 90 degrees as 450.
+        for (made, stored, asked) in [
+            (270., -FRAC_PI_2, [270., -90., 630.]),
+            (90., 5. * FRAC_PI_2, [90., 450., -270.]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = create(dir.path(), "made", ext, json!([hatch(fill(made))]));
+            let src = altered(&src, "src", |h| h.pattern_angle = stored);
+            let h = only_hatch(&read(&src));
+            assert!(close(h.pattern_angle, stored), "{ext}: fixture");
+            let want = added(dir.path(), ext, fill(made));
+            for (i, degrees) in asked.into_iter().enumerate() {
+                let case = format!("{ext} stored {stored} asked {degrees}");
+                let got = only_hatch(&read(&edit(
+                    &src,
+                    &format!("same{i}"),
+                    json!([set(&h, json!({"pattern_angle": degrees}))]),
+                )));
+                // The lines do not turn a full circle and come back with other last digits.
+                assert_eq!(line_numbers(&got), line_numbers(&h), "{case}");
+                // The angle reads as `add` stores it.
+                assert_eq!(got.pattern_angle, want.pattern_angle, "{case}");
+                assert_fill(&got, &want, &case);
+            }
+            // An angle a hair away from the stored one is another angle, and it applies.
+            let near = made - 1e-9;
+            let got = only_hatch(&read(&edit(
                 &src,
-                &format!("same{i}"),
-                json!([set(&h, json!({"pattern_angle": degrees}))]),
-            );
-            // Before, the lines turned a full circle and came back with other last digits.
-            assert_eq!(numbers(&only_hatch(&read(&out))), numbers(&h), "{ext} {degrees}");
+                "near",
+                json!([set(&h, json!({"pattern_angle": near}))]),
+            )));
+            assert_ne!(line_numbers(&got), line_numbers(&h), "{ext} {near}");
+            assert_fill(&got, &added(dir.path(), ext, fill(near)), &format!("{ext} {near}"));
         }
         // A real turn still turns: from the stored -90 to 0 is a quarter turn.
+        let dir = tempfile::tempdir().unwrap();
+        let src = create(dir.path(), "quarter", ext, json!([hatch(fill(270.))]));
+        let src = altered(&src, "quarter_src", |h| h.pattern_angle = -FRAC_PI_2);
+        let h = only_hatch(&read(&src));
         let got = only_hatch(&read(&edit(
             &src,
             "turned",
             json!([set(&h, json!({"pattern_angle": 0}))]),
         )));
-        let want = added(
-            dir.path(),
-            ext,
-            json!({"pattern": "ANSI31", "pattern_scale": 2, "pattern_angle": 0}),
-        );
-        assert!(got.pattern_angle.abs() < 1e-9, "{ext}: {}", got.pattern_angle);
-        assert_eq!(got.pattern.lines.len(), want.pattern.lines.len(), "{ext}");
-        for (a, b) in got.pattern.lines.iter().zip(&want.pattern.lines) {
-            let gap = (a.angle - b.angle).rem_euclid(TAU);
-            assert!(gap.min(TAU - gap) < 1e-9, "{ext}: {} != {}", a.angle, b.angle);
-            let close = |u: acadrust::Vector2, v: acadrust::Vector2| (u.x - v.x).hypot(u.y - v.y) < 1e-6;
-            assert!(close(a.offset, b.offset), "{ext}");
-            assert!(close(a.base_point, b.base_point), "{ext}");
+        assert_fill(&got, &added(dir.path(), ext, fill(0.)), ext);
+    }
+}
+
+#[test]
+fn an_angle_a_little_off_the_stored_one_ends_where_add_puts_it() {
+    // Far from the drawing origin, as on a survey drawing: an angle left 1e-5 degrees off moves
+    // a line a million units away by about 0.17 units.
+    let far = |degrees: f64| {
+        json!({"pattern": "ANSI31", "pattern_scale": 2, "pattern_angle": degrees,
+            "origin": [1e6, 2e6]})
+    };
+    for ext in FORMATS {
+        let dir = tempfile::tempdir().unwrap();
+        let src = create(dir.path(), "src", ext, json!([hatch(far(30.))]));
+        let h = only_hatch(&read(&src));
+        for degrees in [30.00001, 30. + 1e-9, 29.99999] {
+            let case = format!("{ext} {degrees}");
+            let got = only_hatch(&read(&edit(
+                &src,
+                &format!("near{}", degrees.to_bits()),
+                json!([set(&h, json!({"pattern_angle": degrees}))]),
+            )));
+            assert_ne!(got.pattern_angle, h.pattern_angle, "{case}: not applied");
+            assert_fill(&got, &added(dir.path(), ext, far(degrees)), &case);
+            assert_eq!(got.stored_pattern_origin(), h.stored_pattern_origin(), "{case}");
+        }
+        // The same angle again changes nothing.
+        let got = only_hatch(&read(&edit(
+            &src,
+            "again",
+            json!([set(&h, json!({"pattern_angle": 30}))]),
+        )));
+        assert_eq!(numbers(&got), numbers(&h), "{ext}");
+    }
+}
+
+#[test]
+fn stored_lines_rounded_by_the_writer_turn_but_other_lines_are_refused() {
+    let start = json!({"pattern": "ANSI31", "pattern_angle": 30.12341});
+    for ext in FORMATS {
+        let dir = tempfile::tempdir().unwrap();
+        let made = create(dir.path(), "made", ext, json!([hatch(start.clone())]));
+        // A writer that keeps four decimals of a degree: 75.12341 is stored as 75.1234.
+        let rounded = altered(&made, "rounded", |h| {
+            for l in &mut h.pattern.lines {
+                l.angle = ((l.angle.to_degrees() * 1e4).round() / 1e4).to_radians();
+            }
+        });
+        let h = only_hatch(&read(&rounded));
+        let got = only_hatch(&read(&edit(
+            &rounded,
+            "turned",
+            json!([set(&h, json!({"pattern_angle": 60}))]),
+        )));
+        assert!(close(got.pattern_angle.to_degrees(), 60.), "{ext}");
+        // A thousandth of a degree is no rounding: those lines belong to another definition.
+        let off = altered(&made, "off", |h| {
+            for l in &mut h.pattern.lines {
+                l.angle += 1e-3_f64.to_radians();
+            }
+        });
+        let h = only_hatch(&read(&off));
+        for fields in [json!({"pattern_angle": 60}), json!({"pattern": "ANSI37"})] {
+            refused(&off, json!([set(&h, fields)]), "pass pattern and pattern_angle");
+        }
+        let both = json!({"pattern": "ANSI31", "pattern_angle": 60});
+        let got = only_hatch(&read(&edit(&off, "both", json!([set(&h, both.clone())]))));
+        assert_fill(&got, &added(dir.path(), ext, both), ext);
+    }
+}
+
+#[test]
+fn an_mpolygon_or_a_hatch_inside_a_block_is_refused() {
+    let fields = [
+        json!({"pattern": "ANSI37"}),
+        json!({"pattern_scale": 2}),
+        json!({"points": square(0., 10.)}),
+    ];
+    // The DXF writer saves a flagged hatch as MPOLYGON, and the reader reads it back so.
+    let dir = tempfile::tempdir().unwrap();
+    let made = create(dir.path(), "made", "dxf", json!([hatch(json!({"pattern": "ANSI31"}))]));
+    let polygon = altered(&made, "polygon", |h| h.is_mpolygon = true);
+    let h = only_hatch(&read(&polygon));
+    assert!(h.is_mpolygon, "fixture");
+    for f in &fields {
+        refused(&polygon, json!([set(&h, f.clone())]), "MPOLYGON cannot be edited");
+        // The same edit of the same hatch as a HATCH goes through.
+        edit(&made, "plain", json!([set(&h, f.clone())]));
+        std::fs::remove_file(made.with_file_name("plain.dxf")).unwrap();
+    }
+
+    for ext in FORMATS {
+        let dir = tempfile::tempdir().unwrap();
+        let src = create(dir.path(), "src", ext, json!([hatch(json!({"pattern": "ANSI31"}))]));
+        let h = only_hatch(&read(&src));
+        let block = json!({"op": "blockify", "name": "B", "handles": [hex(h.common.handle)]});
+        let blocked = edit(&src, "blocked", json!([block]));
+        let doc = read(&blocked);
+        let record = doc.block_records.get("B").expect("block B");
+        let member = record
+            .entity_handles
+            .iter()
+            .copied()
+            .find(|&id| matches!(doc.get_entity(id), Some(EntityType::Hatch(_))))
+            .expect("the hatch inside B");
+        let insert = doc
+            .entities()
+            .find_map(|e| matches!(e, EntityType::Insert(_)).then_some(e.common().handle))
+            .expect("the INSERT of B");
+        for f in &fields {
+            let mut op = f.clone();
+            op["op"] = json!("set");
+            op["handle_hex"] = json!(hex(member));
+            refused(&blocked, json!([op.clone()]), "top-level entity");
+            op["handle_hex"] = json!(hex(insert));
+            refused(&blocked, json!([op]), "require a HATCH");
         }
     }
 }
@@ -1093,14 +1246,35 @@ fn a_boundary_or_fill_beyond_safe_coordinates_is_refused() {
             json!({"edges": [{"type": "arc", "center": [0, 0], "radius": radius,
                 "start_deg": 0, "end_deg": 360}]})
         };
-        for fields in [json!({"points": square(-far, far)}), arc(far)] {
+        let up = max.next_up();
+        let ellipse = |x: f64| {
+            json!({"edges": [{"type": "ellipse", "center": [0, 0], "major_axis": [x, 0], "ratio": 0.5}]})
+        };
+        let spline = json!({"edges": [
+            {"type": "spline", "degree": 3, "control_points": [[0, 0], [far, 0], [far, 10], [0, 10]],
+             "knots": [0, 0, 0, 0, 1, 1, 1, 1]},
+            {"type": "line", "from": [0, 10], "to": [0, 0]}]});
+        for fields in [
+            json!({"points": square(-far, far)}),
+            // One step past the bound is past it.
+            json!({"points": [[-max, -max], [up, -max], [max, max], [-max, max]]}),
+            arc(far),
+            ellipse(far),
+            spline,
+        ] {
             refused(&src, json!([set(&h, fields)]), "boundary coordinates exceed safe bounds");
         }
+        let got = only_hatch(&read(&edit(&src, "ellipse", json!([set(&h, ellipse(100.))]))));
+        assert!(matches!(got.paths[0].edges[0], BoundaryEdge::EllipticArc(_)), "{ext}");
         let far_line = json!({"angle_deg": 0, "offset": [0, far], "dashes": []});
+        // A scale inside the bound can still carry the library's offsets past it.
+        let half = max / 2.;
         for fields in [
             json!({"pattern_scale": 1e300}),
             json!({"pattern": "U1", "pattern_lines": [far_line]}),
             json!({"pattern": "ANSI31", "pattern_scale": far}),
+            json!({"pattern_scale": half}),
+            json!({"pattern": "ANSI31", "pattern_scale": half}),
         ] {
             refused(&src, json!([set(&h, fields)]), "pattern lines exceed safe bounds");
         }
@@ -1116,11 +1290,13 @@ fn a_boundary_or_fill_beyond_safe_coordinates_is_refused() {
         assert!(outer.vertices.iter().any(|v| v.x == max && v.y == max), "{ext}");
         let got = only_hatch(&read(&edit(&src, "arc", json!([set(&h, arc(500.))]))));
         assert!(matches!(got.paths[0].edges[0], BoundaryEdge::CircularArc(_)), "{ext}");
-        let got = only_hatch(&read(&edit(
-            &src,
-            "scaled",
-            json!([set(&h, json!({"pattern_scale": 1e6}))]),
-        )));
-        assert_eq!(got.pattern_scale, 1e6, "{ext}");
+        for (name, fields) in [
+            ("scaled", json!({"pattern_scale": 1e8})),
+            ("renamed", json!({"pattern": "ANSI31", "pattern_scale": 1e8})),
+        ] {
+            let got = only_hatch(&read(&edit(&src, name, json!([set(&h, fields)]))));
+            let want = added(dir.path(), ext, json!({"pattern": "ANSI31", "pattern_scale": 1e8}));
+            assert_fill(&got, &want, &format!("{ext} {name}"));
+        }
     }
 }
