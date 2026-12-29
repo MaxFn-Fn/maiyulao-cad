@@ -141,6 +141,53 @@ fn push_stroked_text_tasks(
     }
 }
 
+/// Partially recognised SHX words were kept whole as strokes (all-or-nothing write-back). Hand
+/// each one over with its `?`-masked hint so a reviewer or VLM confirms the full identifier
+/// instead of a wrong matched prefix becoming searchable text.
+fn push_partial_shx_tasks(report: &PdfRecoverReport, out_path: &str, tasks: &mut Vec<Value>) {
+    for (idx, cand) in report.shx_partial_candidates.iter().enumerate() {
+        let pad = 0.5 * cand.height;
+        let crop_bbox = [
+            cand.bbox[0] - pad,
+            cand.bbox[1] - pad,
+            cand.bbox[2] + pad,
+            cand.bbox[3] + pad,
+        ];
+        let writeback_call = if cand.handles_truncated {
+            "Word exceeds the inline handle limit; inspect crop_bbox and batch-query handles via doc.rawEntities({ bbox: task.bbox })".to_owned()
+        } else {
+            format!(
+                "tx.replaceStrokesWithText(task.handles, {:.3}, {:.3}, \"<CONFIRMED_TEXT>\", {{ height: {:.3}, rotation_deg: {:.6}, layer: {:?} }})",
+                cand.insert_at[0], cand.insert_at[1], cand.height, cand.rotation.to_degrees(), cand.layer
+            )
+        };
+        tasks.push(json!({
+            "id": format!("confirm_partial_shx_text:{}", idx + 1),
+            "limit": "L3_stroked_text_ocr",
+            "kind": "confirm_partial_shx_text",
+            "partial": cand.partial,
+            "candidate": cand.candidate,
+            "matched_chars": cand.matched_chars,
+            "total_chars": cand.total_chars,
+            "coverage": cand.coverage,
+            "stroke_count": cand.stroke_count,
+            "handles": cand.handles,
+            "handles_truncated": cand.handles_truncated,
+            "layer": cand.layer,
+            "height": cand.height,
+            "rotation": cand.rotation,
+            "insert_at": cand.insert_at,
+            "bbox": cand.bbox,
+            "crop_bbox": crop_bbox,
+            "render_call": {
+                "path": out_path,
+                "opts": { "bbox": crop_bbox, "max_px": 800 }
+            },
+            "writeback_call": writeback_call,
+        }));
+    }
+}
+
 fn push_raster_task(
     is_raster_only: bool,
     raster_images: usize,
@@ -179,6 +226,7 @@ pub(super) fn build_pdf_ai_handoff(ctx: &PdfHandoffCtx<'_>) -> Value {
     let mut tasks = Vec::new();
     if let Some(report) = ctx.recover_report {
         push_block_tasks(report, ctx.out_path, &mut tasks);
+        push_partial_shx_tasks(report, ctx.out_path, &mut tasks);
     }
     push_clipped_and_scale_tasks(ctx, &mut tasks);
     push_stroked_text_tasks(ctx.stroked_text_rois, ctx.out_path, &mut tasks);

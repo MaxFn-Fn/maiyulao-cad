@@ -64,6 +64,10 @@ pub(crate) struct PdfRecoverReport {
     pub center_count: usize,
     pub shx_texts_recovered: usize,
     pub shx_strokes_removed: usize,
+    /// Stroked words with at least one unrecognised glyph, kept whole as original strokes.
+    pub shx_partial_runs_kept: usize,
+    pub shx_partial_candidates: Vec<shx_match::ShxPartialCandidate>,
+    pub shx_partial_candidates_truncated: bool,
     pub dimensions_recovered: usize,
     pub dimension_primitives_removed: usize,
     pub source_blocks_recovered: usize,
@@ -105,7 +109,8 @@ pub(crate) fn run_full_pdf_recovery_for_export(
         "stage" => "shx_match",
         "ms" => t_shx.elapsed().as_millis() as u64,
         "texts" => shx_rep.texts_recovered,
-        "strokes_removed" => shx_rep.strokes_removed
+        "strokes_removed" => shx_rep.strokes_removed,
+        "partial_kept" => shx_rep.partial_runs_kept
     );
     if shx_rep.texts_recovered > 0 {
         outcome.text_entities = outcome.text_entities.saturating_add(shx_rep.texts_recovered);
@@ -199,6 +204,9 @@ fn run_post_shx_recovery(
         center_count: dash_rep.center_count,
         shx_texts_recovered: shx_rep.texts_recovered,
         shx_strokes_removed: shx_rep.strokes_removed,
+        shx_partial_runs_kept: shx_rep.partial_runs_kept,
+        shx_partial_candidates: shx_rep.partial_candidates,
+        shx_partial_candidates_truncated: shx_rep.partial_candidates_truncated,
         dimensions_recovered: dim_rep.dimensions_recovered,
         dimension_primitives_removed: dim_rep.primitives_removed,
         blocks_recovered: blk_rep.blocks_recovered,
