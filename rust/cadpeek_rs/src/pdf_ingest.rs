@@ -10,6 +10,8 @@
 //! - Strictly pure kernel (zero `domains::` imports, zero CJK/domain lexicons).
 //! - Raster-only scanned PDFs (`0` vector paths + `0` text + `>=1` raster images) are flagged
 //!   explicitly as `is_raster_only = true` with `$INSUNITS = 0` so downstream takeoff fails closed.
+//! - Pages are classified by [`PdfPageContent`]; blank pages and pages whose only paint cannot be
+//!   materialized are never written as zero-entity drawings reported as success (#919).
 //! - Scale calibration reuses `scale_consensus::resolve_pdf_paper_scale` (`graphic_scale_bar`,
 //!   `NTS` abstention, metric `1:N`, imperial `1/8" = 1'-0"` / `1" = 20'`). Uncalibrated or NTS
 //!   PDFs keep `$INSUNITS = 0` (unitless paper mm) and never invent real-world metres/m².
@@ -42,6 +44,7 @@ use hayro_interpret::{
 use rayon::prelude::*;
 
 use crate::error_classify::CadError;
+use crate::pdf_clip::{ClipRegion, ClipRule, RectRelation, StrokeCut};
 use crate::pdf_curves::{
     bez_to_biarc_polyline, bez_to_clamped_cubic_spline, classify_loop_external_flags,
     fit_circle_or_arc_exact, fit_ellipse_exact, FittedCurve, PdfCurveMode,
@@ -78,6 +81,64 @@ const HYBRID_RASTER_COVERAGE_THRESHOLD: f64 = 0.50;
 
 pub(crate) use cad_scene_ir::doc_loader::{PdfIngestOutcome, PdfLoadScope};
 
+/// What a decoded PDF page holds, judged from what the interpreter painted (#919).
+///
+/// A page that paints nothing and a page whose only paint the importer cannot represent both
+/// decode to zero vectors, zero text runs and zero images, yet only the first is truly blank.
+/// Writing either as a zero-entity DWG/DXF and reporting `ok` hides the outcome until a later
+/// render fails with `EMPTY_DRAWING`, so every materializing caller classifies the page first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PdfPageContent {
+    /// At least one vector path or text run was decoded (raster underlays may sit beneath).
+    Drawing,
+    /// Raster imagery only: a scanned sheet that belongs to a multimodal VLM, not CAD.
+    RasterOnly,
+    /// Paint was seen but none of it could be materialized: unsupported shadings or tiling
+    /// patterns, or an entity budget exhausted before the first entity. Not blank.
+    Unmaterialized,
+    /// Nothing visible was painted: an empty content stream, or paint that is invisible,
+    /// fully transparent or clipped away entirely (ISO 32000-2 §8.5.4, §9.3.6, §11).
+    Blank,
+}
+
+impl PdfPageContent {
+    /// Classify one page (or, for read-only ingestion, a whole book) from its decode counters.
+    pub(crate) fn classify(
+        vector_entities: usize,
+        text_entities: usize,
+        raster_images: usize,
+        unsupported_paints: usize,
+        truncated_entities: bool,
+    ) -> Self {
+        if vector_entities > 0 || text_entities > 0 {
+            Self::Drawing
+        } else if raster_images > 0 {
+            Self::RasterOnly
+        } else if unsupported_paints > 0 || truncated_entities {
+            Self::Unmaterialized
+        } else {
+            Self::Blank
+        }
+    }
+
+    /// Scanned sheet with raster imagery only. The single definition every `is_raster_only`
+    /// flag derives from; `Copy`, so it stays readable after the decoded document has been moved
+    /// out of its outcome.
+    pub(crate) const fn is_raster_only(self) -> bool {
+        matches!(self, Self::RasterOnly)
+    }
+
+    /// Stable wire name reported as `page_content` by `cad.importPdf`.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Drawing => "drawing",
+            Self::RasterOnly => "raster_only",
+            Self::Unmaterialized => "unmaterialized",
+            Self::Blank => "blank",
+        }
+    }
+}
+
 /// Scale policy for explicit single-page PDF materialization (`cad.importPdf`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum PdfScaleMode {
@@ -107,10 +168,14 @@ pub(crate) struct PdfExportOutcome {
     pub raster_images: usize,
     pub raster_coverage_ratio: f64,
     pub has_raster_underlay: bool,
-    pub is_raster_only: bool,
+    /// Content class of the source page as decoded, before any recovery pass (#919).
+    pub page_content: PdfPageContent,
     pub stroked_text_suspected: bool,
     pub unsupported_shadings: usize,
     pub unsupported_patterns: usize,
+    /// Clip operations or clipped paints that exceeded the exact-clip budget and were
+    /// approximated by their bounding box (#896); 0 means every clip was applied exactly.
+    pub approximate_clips: usize,
     pub scale_ratio: Option<f64>,
     pub scale_source: &'static str,
     pub is_nts: bool,
@@ -120,6 +185,14 @@ pub(crate) struct PdfExportOutcome {
     pub skipped_raster_images: usize,
     pub dimension_layer: Option<String>,
     pub entity_stream_order: Vec<(acadrust::Handle, usize)>,
+}
+
+impl PdfExportOutcome {
+    /// Scanned sheet with raster imagery only; derived from [`Self::page_content`] so the two
+    /// can never disagree.
+    pub(crate) fn is_raster_only(&self) -> bool {
+        self.page_content.is_raster_only()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -355,8 +428,8 @@ struct PdfVectorCollector<'b> {
     source_error: Option<&'static str>,
     preserve_coincident_lines: bool,
     unmatched_end: bool,
-    clip_stack: Vec<Rect>,
-    clip_loops_stack: Vec<Option<Vec<Vec<[f64; 2]>>>>,
+    clip_stack: Vec<ClipRegion>,
+    approximate_clips: usize,
     opacity_stack: Vec<f32>,
     paths: Vec<RawPathEntity>,
     seen_round_dots: HashMap<(Source, RoundDotKey), usize>,
@@ -418,7 +491,7 @@ impl<'b> PdfVectorCollector<'b> {
             preserve_coincident_lines: false,
             unmatched_end: false,
             clip_stack: Vec::new(),
-            clip_loops_stack: Vec::new(),
+            approximate_clips: 0,
             opacity_stack: Vec::new(),
             paths: Vec::new(),
             seen_round_dots: HashMap::new(),
@@ -505,7 +578,19 @@ impl<'b> PdfVectorCollector<'b> {
     /// hayro's initial transform maps the rotated crop box to page space.
     /// Each explicit clip narrows that page, including when the result is empty.
     fn current_clip(&self) -> Rect {
-        self.clip_stack.last().copied().unwrap_or(self.page_bbox_mm)
+        self.clip_stack.last().map_or(self.page_bbox_mm, ClipRegion::bbox)
+    }
+
+    /// The exact clipping region (ISO 32000-2 §8.5.4); `current_clip` is its bounding box.
+    fn current_region(&self) -> ClipRegion {
+        self.clip_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| ClipRegion::from_rect(self.page_bbox_mm))
+    }
+
+    fn note_approximate_clips(&mut self, n: usize) {
+        self.approximate_clips = self.approximate_clips.saturating_add(n);
     }
 
     #[inline]
@@ -972,9 +1057,15 @@ fn affine_mean_scale(aff: Affine) -> f64 {
     0.5 * (a.hypot(b) + c.hypot(d))
 }
 
-struct SubpathCtx {
+struct SubpathCtx<'a> {
     transform: Affine,
     clip: Rect,
+    /// Exact non-rectangular clip region; `None` when `clip` is the exact clip.
+    exact_clip: Option<&'a ClipRegion>,
+    /// Fill rule of a filled path, used to intersect its area with `exact_clip`.
+    fill_rule: ClipRule,
+    /// Paints whose exact clipping exceeded the budget and fell back to `clip`.
+    approximated: std::cell::Cell<usize>,
     is_fill_only: bool,
     is_white_fill: bool,
     page_area_mm2: f64,
@@ -1060,17 +1151,11 @@ fn adaptive_flatten_tol(bb: Rect) -> f64 {
     }
 }
 
-fn adaptive_close_tol(bb: Rect) -> f64 {
-    let span = bb.width().max(bb.height());
-    if span.is_finite() && span > 0.0 {
-        (span * 1e-4).clamp(1e-7, 1e-3)
-    } else {
-        1e-7
-    }
+fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
+    flatten_with_spacing(bez, tol, (tol * 0.002).max(1e-7))
 }
 
-fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
-    let dedup_eps = (tol * 0.002).max(1e-7);
+fn flatten_with_spacing(bez: &BezPath, tol: f64, dedup_eps: f64) -> Vec<[f64; 2]> {
     let mut pts = Vec::new();
     kurbo::flatten(bez.elements().iter().copied(), tol, |el| match el {
         PathEl::MoveTo(p) | PathEl::LineTo(p) => {
@@ -1097,41 +1182,25 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             }
             let bez = BezPath::from_vec(sp);
             let bb = bez.bounding_box();
-            if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.width().max(bb.height()) < 1e-7 {
+            if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.is_zero_area() {
                 continue;
             }
             if ctx.is_white_fill && (bb.width() * bb.height()) >= ctx.page_area_mm2 * 0.70 {
                 continue;
             }
-            let close_tol = adaptive_close_tol(bb);
-            let mut pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
-            if pts.len() >= 3 {
-                let first = pts[0];
-                if let Some(&last) = pts.last() {
-                    if (first[0] - last[0]).hypot(first[1] - last[1]) <= close_tol {
-                        pts.pop();
-                    }
-                }
-            }
+            // Fill implicitly closes every subpath. A short closing edge is still an
+            // edge, even when much smaller than the curve flattening tolerance.
+            let mut pts = flatten_with_spacing(&bez, adaptive_flatten_tol(bb), 0.0);
             pts = if ctx.clip.contains_rect(bb) {
                 crate::pdf_guard::dedup_closed_polygon(pts)
             } else {
                 crate::pdf_guard::clip_polygon_rect(&pts, ctx.clip)
             };
-            if pts.len() >= 3 {
-                let area2 = (0..pts.len())
-                    .map(|i| {
-                        let a = pts[i];
-                        let b = pts[(i + 1) % pts.len()];
-                        a[0] * b[1] - b[0] * a[1]
-                    })
-                    .sum::<f64>()
-                    .abs();
-                if area2 > 0.0 {
-                    loops.push(pts);
-                }
+            if pts.len() >= 3 && cad_kernel::geom2d::contour_signed_area(&pts).abs() > 0.0 {
+                loops.push(pts);
             }
         }
+        let loops = clip_fill_to_region(loops, ctx);
         return if loops.is_empty() {
             Vec::new()
         } else {
@@ -1150,7 +1219,8 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             if ctx.line_cap == Cap::Round {
                 if let Some(d) = ctx.stroke_width_mm.filter(|d| d.is_finite() && *d > 0.0) {
                     let c_pt = ctx.transform * p0;
-                    let in_clip = ctx.clip.overlaps(Rect::from_center_size(c_pt, (d, d)));
+                    let in_clip = ctx.clip.overlaps(Rect::from_center_size(c_pt, (d, d)))
+                        && ctx.exact_clip.is_none_or(|r| r.contains_point([c_pt.x, c_pt.y]));
                     if in_clip && c_pt.x.is_finite() && c_pt.y.is_finite() {
                         out.push(RawGeom::RoundDot {
                             center: [c_pt.x, c_pt.y],
@@ -1166,11 +1236,14 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
         if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.width().max(bb.height()) < 1e-7 {
             continue;
         }
+        let explicit_closed = sp.iter().any(|el| matches!(el, PathEl::ClosePath));
+        if emit_region_clipped_stroke(&mut out, &bez, bb, explicit_closed, ctx) {
+            continue;
+        }
         let clipped_inside = ctx.clip.contains_rect(bb);
         let has_curves = sp
             .iter()
             .any(|el| matches!(el, PathEl::CurveTo(..) | PathEl::QuadTo(..)));
-        let explicit_closed = sp.iter().any(|el| matches!(el, PathEl::ClosePath));
 
         if has_curves && clipped_inside {
             if let Some(c) = fit_circle_or_arc_exact(&sp, &bez, explicit_closed)
@@ -1194,6 +1267,74 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
         emit_stroke(&mut out, pts, explicit_closed, (!clipped_inside).then_some(ctx.clip));
     }
     out
+}
+
+/// Intersect fill loops with a non-rectangular clip area under the fill's own rule (#896).
+fn clip_fill_to_region(loops: Vec<Vec<[f64; 2]>>, ctx: &SubpathCtx<'_>) -> Vec<Vec<[f64; 2]>> {
+    use crate::scene_ir::{resolve_fill_rule_rings, PathFillRule};
+    let rule = match ctx.fill_rule {
+        ClipRule::NonZero => PathFillRule::NonZero,
+        ClipRule::EvenOdd => PathFillRule::EvenOdd,
+    };
+    // Resolve winding before any clip fast path. The resulting HATCH rings use parity.
+    let loops = resolve_fill_rule_rings(loops, rule);
+    let Some(region) = ctx.exact_clip else {
+        return loops;
+    };
+    if loops.is_empty() {
+        return loops;
+    }
+    let (loops, exact) = region.clip_fill_loops(loops, ClipRule::EvenOdd);
+    if !exact {
+        ctx.approximated.set(ctx.approximated.get().saturating_add(1));
+    }
+    loops
+}
+
+/// Exact-clip a stroked subpath against a non-rectangular clip region (#896): split it at
+/// every boundary crossing and emit only the visible pieces, so holes and the gaps between
+/// disjoint clip windows are never bridged. Returns `true` when the pieces (possibly none)
+/// were emitted; `false` keeps the native rectangle path because the subpath is wholly visible
+/// or the exact test exceeded its budget (then counted as an approximate clip).
+fn emit_region_clipped_stroke(
+    out: &mut Vec<RawGeom>,
+    bez: &BezPath,
+    bb: Rect,
+    explicit_closed: bool,
+    ctx: &SubpathCtx<'_>,
+) -> bool {
+    let Some(region) = ctx.exact_clip else {
+        return false;
+    };
+    match region.rect_relation(bb) {
+        RectRelation::Outside => return true,
+        RectRelation::Inside => return false,
+        RectRelation::Crossing => {}
+    }
+    let mut pts = flatten_bez_points(bez, adaptive_flatten_tol(bb));
+    let closed = pts.len() >= 3
+        && (explicit_closed
+            || pts.first().zip(pts.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= 1e-3));
+    if closed {
+        if let Some(&first) = pts.first() {
+            if pts.last() != Some(&first) {
+                pts.push(first);
+            }
+        }
+    }
+    match region.clip_polyline(&pts, closed) {
+        StrokeCut::Unchanged => false,
+        StrokeCut::Pieces(pieces) => {
+            for piece in pieces {
+                emit_stroke(out, piece, false, None);
+            }
+            true
+        }
+        StrokeCut::OverBudget => {
+            ctx.approximated.set(ctx.approximated.get().saturating_add(1));
+            false
+        }
+    }
 }
 
 fn emit_stroke(
@@ -1240,35 +1381,22 @@ fn emit_points(out: &mut Vec<RawGeom>, pts: Vec<[f64; 2]>, closed: bool) {
 }
 
 impl<'b> PdfVectorCollector<'b> {
+    /// Fill loops of a pattern-painted path intersected with the exact clip region (a full-page
+    /// `sh` therefore yields exactly the clip area, holes and disjoint windows included).
     fn resolve_pattern_fill_loops(
-        &self,
+        &mut self,
         path: &BezPath,
         transform: Affine,
-        clip: Rect,
+        fill_rule: ClipRule,
     ) -> Vec<Vec<[f64; 2]>> {
-        let tr_bb = (transform * path.clone()).bounding_box();
-        let is_full_page_sh = tr_bb.x0.is_finite()
-            && tr_bb.y0.is_finite()
-            && tr_bb.x1.is_finite()
-            && tr_bb.y1.is_finite()
-            && (tr_bb.width().abs() * tr_bb.height().abs()) >= 0.96 * self.page_area_mm2;
-        if is_full_page_sh {
-            if let Some(active_loops) = self.clip_loops_stack.iter().rev().flatten().next() {
-                let mut out = Vec::new();
-                for ring in active_loops {
-                    let pts = crate::pdf_guard::clip_polygon_rect(ring, clip);
-                    if pts.len() >= 3 {
-                        out.push(pts);
-                    }
-                }
-                if !out.is_empty() {
-                    return out;
-                }
-            }
-        }
+        let region = self.current_region();
+        let clip = region.bbox();
         let ctx = SubpathCtx {
             transform,
             clip,
+            exact_clip: region.exact(),
+            fill_rule,
+            approximated: std::cell::Cell::new(0),
             is_fill_only: true,
             is_white_fill: false,
             page_area_mm2: self.page_area_mm2,
@@ -1276,13 +1404,15 @@ impl<'b> PdfVectorCollector<'b> {
             line_cap: Cap::Butt,
             stroke_width_mm: None,
         };
-        convert_subpaths(path, &ctx)
+        let loops = convert_subpaths(path, &ctx)
             .into_iter()
             .flat_map(|g| match g {
                 RawGeom::SolidHatch { loops } => loops,
                 _ => Vec::new(),
             })
-            .collect()
+            .collect();
+        self.note_approximate_clips(ctx.approximated.get());
+        loops
     }
 
     fn push_or_fuse_pattern_hatch(
@@ -1332,8 +1462,12 @@ impl<'b> PdfVectorCollector<'b> {
         if matches!(draw_mode, DrawMode::Invisible) {
             return;
         }
-        let is_fill = matches!(draw_mode, DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _));
-        let clip = self.current_clip();
+        let fill_rule = match draw_mode {
+            DrawMode::Fill(rule) | DrawMode::FillAndStroke(rule, _) => Some(ClipRule::from(*rule)),
+            _ => None,
+        };
+        let is_fill = fill_rule.is_some();
+        let fill_rule = fill_rule.unwrap_or(ClipRule::NonZero);
         match pat {
             hayro_interpret::pattern::Pattern::Shading(sp) => {
                 let Some(spec) = is_fill
@@ -1348,7 +1482,7 @@ impl<'b> PdfVectorCollector<'b> {
                 if alpha == 0 {
                     return;
                 }
-                let loops = self.resolve_pattern_fill_loops(path, transform, clip);
+                let loops = self.resolve_pattern_fill_loops(path, transform, fill_rule);
                 if !loops.is_empty() {
                     self.push_geom(
                         RawGeom::GradientHatch { loops, spec },
@@ -1375,7 +1509,7 @@ impl<'b> PdfVectorCollector<'b> {
                     self.unsupported_patterns = self.unsupported_patterns.saturating_add(1);
                     return;
                 };
-                let loops = self.resolve_pattern_fill_loops(path, transform, clip);
+                let loops = self.resolve_pattern_fill_loops(path, transform, fill_rule);
                 if !loops.is_empty() {
                     self.push_or_fuse_pattern_hatch(loops, lines);
                 }
@@ -1384,10 +1518,17 @@ impl<'b> PdfVectorCollector<'b> {
     }
 }
 
+// hayro's raster-oriented fill_path_impl turns paths with a nearly zero
+// device extent into strokes before dispatch. Use one f32 ULP at 1 mm as
+// the vector device unit. Power-of-two scaling is exact in both directions.
+const DEVICE_TO_MM: Affine = Affine::scale(f32::EPSILON as f64);
+
 impl Device<'_> for PdfVectorCollector<'_> {
-    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
+    fn draw_path(&mut self, path: &BezPath, mut props: DrawProps<'_>, draw_mode: &DrawMode) {
+        props.transform = DEVICE_TO_MM * props.transform;
         self.last_fill_glyph_run = None;
-        let clip = self.current_clip();
+        let region = self.current_region();
+        let clip = region.bbox();
         if clip.is_zero_area() {
             return;
         }
@@ -1395,7 +1536,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
             self.truncated_entities = true;
             return;
         }
-        if let Paint::Pattern(ref pat) = props.paint {
+        if let Paint::Pattern(ref mut pat) = props.paint {
+            use hayro_interpret::pattern::Pattern;
+            let matrix = match pat.as_mut() {
+                Pattern::Shading(shading) => &mut shading.matrix,
+                Pattern::Tiling(tiling) => &mut tiling.matrix,
+            };
+            *matrix = DEVICE_TO_MM * *matrix;
             self.handle_pattern_draw(pat, path, props.transform, draw_mode);
             return;
         }
@@ -1417,10 +1564,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 return;
             }
         };
-        if matches!(draw_mode, DrawMode::Fill(_) | DrawMode::FillAndStroke(_, _)) {
+        if let DrawMode::Fill(rule) | DrawMode::FillAndStroke(rule, _) = draw_mode {
             let ctx = SubpathCtx {
                 transform: props.transform,
                 clip,
+                exact_clip: region.exact(),
+                fill_rule: ClipRule::from(*rule),
+                approximated: std::cell::Cell::new(0),
                 is_fill_only: true,
                 is_white_fill: rgb.is_some_and(crate::pdf_guard::is_near_white_rgb),
                 page_area_mm2: self.page_area_mm2,
@@ -1440,6 +1590,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     },
                 );
             }
+            self.note_approximate_clips(ctx.approximated.get());
         }
         if let DrawMode::Stroke(stroke) | DrawMode::FillAndStroke(_, stroke) = draw_mode {
             let lw = (stroke.line_width as f64) * affine_mean_scale(props.transform);
@@ -1447,6 +1598,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let ctx = SubpathCtx {
                 transform: props.transform,
                 clip,
+                exact_clip: region.exact(),
+                fill_rule: ClipRule::NonZero,
+                approximated: std::cell::Cell::new(0),
                 is_fill_only: false,
                 is_white_fill: false,
                 page_area_mm2: self.page_area_mm2,
@@ -1467,47 +1621,36 @@ impl Device<'_> for PdfVectorCollector<'_> {
                     },
                 );
             }
+            self.note_approximate_clips(ctx.approximated.get());
         }
     }
 
+    /// ISO 32000-2 §8.5.4: the new clipping path is the intersection of the current one with
+    /// the `W` (nonzero) / `W*` (even-odd) path, kept exactly; the rectangle is only its bounds.
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
-        let bb = clip_path.path.bounding_box();
-        if bb.x0.is_finite() && bb.y0.is_finite() && bb.x1.is_finite() && bb.y1.is_finite() {
-            self.clip_stack.push(self.current_clip().intersect(bb));
-            let ctx = SubpathCtx {
-                transform: Affine::IDENTITY,
-                clip: self.current_clip(),
-                is_fill_only: true,
-                is_white_fill: false,
-                page_area_mm2: self.page_area_mm2,
-                curve_mode: self.curve_mode,
-                line_cap: Cap::Butt,
-                stroke_width_mm: None,
-            };
-            let loops: Vec<Vec<[f64; 2]>> = convert_subpaths(&clip_path.path, &ctx)
-                .into_iter()
-                .flat_map(|g| match g {
-                    RawGeom::SolidHatch { loops } => loops,
-                    _ => Vec::new(),
-                })
-                .collect();
-            self.clip_loops_stack
-                .push((!loops.is_empty()).then_some(loops));
-        } else {
-            self.clip_stack.push(self.current_clip());
-            self.clip_loops_stack.push(None);
+        let parent = self.current_region();
+        let path = DEVICE_TO_MM * &clip_path.path;
+        let bb = path.bounding_box();
+        if !bb.is_finite() {
+            self.clip_stack.push(parent);
+            return;
         }
+        let rings = crate::pdf_clip::flatten_clip_rings(&path, adaptive_flatten_tol(bb));
+        let (region, exact) = parent.intersect_path(&rings, ClipRule::from(clip_path.fill));
+        if !exact {
+            self.note_approximate_clips(1);
+        }
+        self.clip_stack.push(region);
     }
 
     fn push_clip_rect(&mut self, rect: &Rect) {
-        let previous = self.current_clip();
-        self.clip_stack.push(if rect.is_finite() { previous.intersect(*rect) } else { previous });
-        self.clip_loops_stack.push(None);
+        let parent = self.current_region();
+        let rect = DEVICE_TO_MM.transform_rect_bbox(*rect);
+        self.clip_stack.push(if rect.is_finite() { parent.intersect_rect(rect) } else { parent });
     }
 
     fn pop_clip(&mut self) {
         self.clip_stack.pop();
-        self.clip_loops_stack.pop();
     }
 
     fn push_transparency_group(
@@ -1534,9 +1677,10 @@ impl Device<'_> for PdfVectorCollector<'_> {
     fn draw_glyph_run(
         &mut self,
         glyph_run: &GlyphRun<'_, '_>,
-        props: DrawProps<'_>,
+        mut props: DrawProps<'_>,
         draw_mode: &DrawMode,
     ) {
+        props.transform = DEVICE_TO_MM * props.transform;
         // NOTE: Intentionally keep `DrawMode::Invisible` (`3 Tr` in PDF) because AutoCAD
         // `DWG To PDF.pc3` exports SHX text as vector strokes plus an invisible searchable
         // Unicode text overlay (`3 Tr`) carrying room labels, dimensions, and scale notes.
@@ -1561,7 +1705,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
         else {
             return;
         };
-        let clip = self.current_clip();
+        let region = self.current_region();
+        let clip = region.bbox();
         if clip.is_zero_area() {
             return;
         }
@@ -1613,7 +1758,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let up = kurbo::Vec2::new(-uy * height_mm, ux * height_mm);
             let glyph_bounds = Rect::from_points(origin, endpoint)
                 .union(Rect::from_points(origin + up, endpoint + up));
-            if !clip.overlaps(glyph_bounds) {
+            if !clip.overlaps(glyph_bounds)
+                || region.exact().is_some_and(|r| r.rect_relation(glyph_bounds) == RectRelation::Outside)
+            {
                 continue;
             }
             let font_key = match &**g {
@@ -1643,7 +1790,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
         }
     }
 
-    fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
+    fn draw_image(&mut self, image: Image<'_, '_>, mut props: ImageDrawProps<'_>) {
+        props.transform = DEVICE_TO_MM * props.transform;
         self.last_fill_glyph_run = None;
         let clip_rect = self.current_clip();
         if clip_rect.is_zero_area() {
@@ -2194,8 +2342,27 @@ struct DecodedPdfPage {
     page_area_mm2: f64,
     unsupported_shadings: usize,
     unsupported_patterns: usize,
+    approximate_clips: usize,
     truncated_entities: bool,
     scale: PdfScaleResolution,
+}
+
+impl DecodedPdfPage {
+    /// Fraction of the page area covered by raster imagery, in `0.0..=1.0`.
+    fn raster_coverage_ratio(&self) -> f64 {
+        (self.raster_area_mm2 / self.page_area_mm2.max(1.0)).clamp(0.0, 1.0)
+    }
+
+    /// Content class of the page as decoded (#919).
+    fn content(&self) -> PdfPageContent {
+        PdfPageContent::classify(
+            self.paths.len(),
+            self.texts.len(),
+            self.raster_images,
+            self.unsupported_shadings.saturating_add(self.unsupported_patterns),
+            self.truncated_entities,
+        )
+    }
 }
 
 /// Derive the total decoded-entity ceiling directly from repository-wide budgets
@@ -2266,9 +2433,10 @@ fn decode_single_pdf_page(
         Affine::scale(pt_to_mm) * Affine::new(page.initial_transform(false).as_coeffs());
 
     let page_cache = InterpreterCache::new();
+    let device = DEVICE_TO_MM.inverse();
     let mut context = Context::new(
-        init_aff,
-        page_bbox_mm,
+        device * init_aff,
+        device.transform_rect_bbox(page_bbox_mm),
         &page_cache,
         pdf.xref(),
         opts.settings.clone(),
@@ -2325,6 +2493,7 @@ fn decode_single_pdf_page(
         page_area_mm2: collector.page_area_mm2,
         unsupported_shadings: collector.unsupported_shadings,
         unsupported_patterns: collector.unsupported_patterns,
+        approximate_clips: collector.approximate_clips,
         truncated_entities: collector.truncated_entities,
         scale,
     })
@@ -2621,7 +2790,7 @@ fn decode_all_pdf_pages_parallel(
             if decoded.page_idx == 0 {
                 out.primary_scale = decoded.scale.clone();
             }
-            let ratio = (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
+            let ratio = decoded.raster_coverage_ratio();
             out.max_raster_coverage_ratio = out.max_raster_coverage_ratio.max(ratio);
             out.total_vectors = out.total_vectors.saturating_add(decoded.paths.len());
             out.total_texts = out.total_texts.saturating_add(decoded.texts.len());
@@ -2708,8 +2877,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
                         materialization: PdfMaterialization::default(),
                     },
                 )?;
-                single.max_raster_coverage_ratio =
-                    (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
+                single.max_raster_coverage_ratio = decoded.raster_coverage_ratio();
                 single.total_vectors = decoded.paths.len();
                 single.total_texts = decoded.texts.len();
                 single.total_short_strokes = decoded.short_strokes;
@@ -2737,8 +2905,16 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         }
     }
 
-    let is_raster_only =
-        fold.total_vectors == 0 && fold.total_texts == 0 && fold.total_rasters > 0;
+    // Read-only ingestion does not count unsupported paints across pages; only the raster-only
+    // verdict is consumed here, and it does not depend on that counter.
+    let is_raster_only = PdfPageContent::classify(
+        fold.total_vectors,
+        fold.total_texts,
+        fold.total_rasters,
+        0,
+        fold.truncated_entities,
+    )
+    .is_raster_only();
     let has_raster_underlay = fold.max_raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected = is_stroked_text_suspected(
         is_raster_only,
@@ -2920,8 +3096,8 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     } else {
         HashMap::new()
     };
-    let raster_coverage_ratio =
-        (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
+    let raster_coverage_ratio = decoded.raster_coverage_ratio();
+    let page_content = decoded.content();
     let vector_entities = decoded.paths.len();
     let text_entities = decoded.texts.len();
     let raster_images = decoded.raster_images;
@@ -2935,6 +3111,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let short_strokes = decoded.short_strokes;
     let unsupported_shadings = decoded.unsupported_shadings;
     let unsupported_patterns = decoded.unsupported_patterns;
+    let approximate_clips = decoded.approximate_clips;
     let truncated_entities = decoded.truncated_entities;
     let is_nts = decoded.scale.is_nts;
     let (mut scale_ratio, mut scale_source, mut coord_scale, mut insunits) = match scale_mode {
@@ -2948,7 +3125,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
             }
         }
     };
-    let is_raster_only = vector_entities == 0 && text_entities == 0 && raster_images > 0;
+    let is_raster_only = page_content.is_raster_only();
     let has_raster_underlay = raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected =
         is_stroked_text_suspected(is_raster_only, text_entities, short_strokes);
@@ -3013,10 +3190,11 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         raster_images,
         raster_coverage_ratio,
         has_raster_underlay,
-        is_raster_only,
+        page_content,
         stroked_text_suspected,
         unsupported_shadings,
         unsupported_patterns,
+        approximate_clips,
         scale_ratio,
         scale_source,
         is_nts,
@@ -3147,7 +3325,7 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
@@ -3451,6 +3629,114 @@ mod tests {
         assert_eq!(out.images.len(), 1);
         assert_eq!(out.raster_images, 1);
         assert!((out.images[0].clip_rect.unwrap().x1 - 127.0).abs() < 1e-6);
+    }
+
+    /// Visible stroke pieces as `(x_min, x_max, length)` in paper mm, sorted by x.
+    fn stroke_pieces(out: &PdfExportOutcome) -> Vec<(f64, f64, f64)> {
+        let mut pieces: Vec<(f64, f64, f64)> = out.doc.entities().filter_map(|e| match e {
+            EntityType::Line(l) => Some((
+                l.start.x.min(l.end.x),
+                l.start.x.max(l.end.x),
+                (l.end.x - l.start.x).hypot(l.end.y - l.start.y),
+            )),
+            EntityType::LwPolyline(p) => {
+                let xs: Vec<f64> = p.vertices.iter().map(|v| v.location.x).collect();
+                let mut pts: Vec<(f64, f64)> = p.vertices.iter().map(|v| (v.location.x, v.location.y)).collect();
+                if p.is_closed {
+                    pts.push(pts[0]);
+                }
+                let len = pts.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+                Some((xs.iter().copied().fold(f64::INFINITY, f64::min), xs.iter().copied().fold(f64::NEG_INFINITY, f64::max), len))
+            }
+            _ => None,
+        }).collect();
+        // Exact boolean clips snap to i_overlay's integer grid (~1e-7 mm), so order on a 1 nm key.
+        let key = |v: f64| (v * 1e6).round();
+        pieces.sort_by(|a, b| key(a.0).total_cmp(&key(b.0)).then(key(a.1).total_cmp(&key(b.1))));
+        pieces
+    }
+
+    /// Import `stream` and require exactly the visible x-spans `want_pt` (PDF points), their
+    /// count, positions and summed length, with every clip applied exactly.
+    fn assert_visible_spans(stream: &str, want_pt: &[(f64, f64)]) {
+        let out = import_clipped_page(stream, 0);
+        let got = stroke_pieces(&out);
+        assert_eq!(got.len(), want_pt.len(), "{stream}: {got:?}");
+        for (g, w) in got.iter().zip(want_pt) {
+            let ok = (g.0 - w.0 * PT_TO_MM).abs() < 1e-6 && (g.1 - w.1 * PT_TO_MM).abs() < 1e-6;
+            assert!(ok, "{stream}: {got:?} vs {want_pt:?} pt");
+        }
+        let total: f64 = got.iter().map(|p| p.2).sum();
+        let want: f64 = want_pt.iter().map(|w| (w.1 - w.0) * PT_TO_MM).sum();
+        assert!((total - want).abs() < 1e-6, "{stream}: {total} mm vs {want} mm");
+        assert_eq!(out.approximate_clips, 0, "{stream}");
+    }
+
+    #[test]
+    fn non_rectangular_clips_split_strokes_without_bridging_holes_or_gaps() {
+        // #896: Poppler/Ghostscript show 144 pt of the 252 pt line; the bbox clip kept 216 pt.
+        let line = "2 w 18 72 m 270 72 l S";
+        let holed = [(36.0, 108.0), (180.0, 252.0)];
+        let ccw_outer_cw_inner = "36 36 m 252 36 l 252 144 l 36 144 l h 108 54 m 108 126 l 180 126 l 180 54 l h";
+        let cases: [(String, &[(f64, f64)]); 7] = [
+            (format!("36 36 216 108 re 108 54 72 72 re W* n {line}"), &holed),
+            (format!("36 36 216 108 re 108 54 72 72 re W n {line}"), &[(36.0, 252.0)]),
+            (format!("{ccw_outer_cw_inner} W n {line}"), &holed),
+            (format!("{ccw_outer_cw_inner} W* n {line}"), &holed),
+            (format!("36 36 72 108 re 180 36 72 108 re W n {line}"), &holed),
+            (format!("36 36 m 252 36 l 144 144 l h W n {line}"), &[(72.0, 216.0)]),
+            (format!("36 36 216 108 re W n {line}"), &[(36.0, 252.0)]),
+        ];
+        for (stream, want) in &cases {
+            assert_visible_spans(stream, want);
+        }
+    }
+
+    #[test]
+    fn exact_clip_restores_on_q_q_and_nests_by_intersection() {
+        assert_visible_spans(
+            "q 36 36 216 108 re 108 54 72 72 re W* n 2 w 18 72 m 270 72 l S Q 18 160 m 270 160 l S",
+            &[(18.0, 270.0), (36.0, 108.0), (180.0, 252.0)],
+        );
+        assert_visible_spans(
+            "q 36 36 216 108 re W n q 0 0 360 180 re 108 54 72 72 re W* n 18 72 m 270 72 l S Q \
+             18 100 m 270 100 l S Q",
+            &[(36.0, 108.0), (36.0, 252.0), (180.0, 252.0)],
+        );
+    }
+
+    #[test]
+    fn exact_clip_keeps_visible_shapes_whole_and_cuts_fills_closed_strokes_and_text() {
+        let hole = "36 36 216 108 re 108 54 72 72 re W* n";
+        let inside = import_clipped_page(&format!("{hole} 50 50 m 90 50 l 90 70 l 50 70 l h S"), 0);
+        let outline = inside.doc.entities().find_map(|e| match e {
+            EntityType::LwPolyline(p) => Some(p),
+            _ => None,
+        }).unwrap();
+        assert!(outline.is_closed && outline.vertices.len() == 4);
+
+        let wrapped = import_clipped_page(&format!("{hole} 90 60 m 200 60 l 200 70 l 90 70 l h S"), 0);
+        let mut lens: Vec<f64> = stroke_pieces(&wrapped).iter().map(|p| p.2 / PT_TO_MM).collect();
+        lens.sort_by(f64::total_cmp);
+        assert_eq!(lens.len(), 2, "{lens:?}");
+        assert!((lens[0] - 46.0).abs() < 1e-6 && (lens[1] - 50.0).abs() < 1e-6, "{lens:?}");
+        assert!(wrapped.doc.entities().all(|e| !matches!(e, EntityType::LwPolyline(p) if p.is_closed)));
+
+        let fill = import_clipped_page(&format!("{hole} 20 20 300 140 re f"), 0);
+        let hatches: Vec<_> = fill.doc.entities().filter_map(|e| match e {
+            EntityType::Hatch(h) => Some(h),
+            _ => None,
+        }).collect();
+        assert_eq!(hatches.len(), 1);
+        assert_eq!(hatches[0].paths.len(), 2);
+        assert!(hatches[0].paths.iter().any(|p| p.flags.is_external()));
+
+        let text = import_clipped_page(
+            &format!("{hole} BT /F1 12 Tf 130 80 Td (HOLE) Tj ET BT /F1 12 Tf 50 80 Td (KEPT) Tj ET"),
+            0,
+        );
+        assert!(text.doc.entities().any(|e| matches!(e, EntityType::Text(t) if t.value == "KEPT")));
+        assert!(!text.doc.entities().any(|e| matches!(e, EntityType::Text(t) if t.value.contains("HOLE"))));
     }
 
     #[test]
@@ -4524,6 +4810,112 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         assert_eq!(standard_fonts(&doc), ("simplex.shx".to_string(), "hztxt.shx".to_string()));
     }
 
+    /// Rings (paper mm) of every solid HATCH on the imported page.
+    fn solid_hatch_rings(out: &PdfExportOutcome) -> Vec<Vec<Vec<[f64; 2]>>> {
+        out.doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Hatch(h) if h.is_solid => Some(
+                    h.paths
+                        .iter()
+                        .flat_map(|p| p.edges.iter())
+                        .filter_map(|edge| match edge {
+                            BoundaryEdge::Polyline(pl) => {
+                                Some(pl.vertices.iter().map(|v| [v.x, v.y]).collect::<Vec<_>>())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn crossing_parity(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
+        let mut inside = false;
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+
+    /// HATCH `Normal` (odd-parity) membership of a point given in PDF points.
+    fn hatch_fills_pt(rings_mm: &[Vec<[f64; 2]>], p_pt: [f64; 2]) -> bool {
+        let p = [p_pt[0] * PT_TO_MM, p_pt[1] * PT_TO_MM];
+        rings_mm.iter().filter(|r| crossing_parity(p, r)).count() % 2 == 1
+    }
+
+    /// Exact odd-parity HATCH area in pt² for rings whose source edges sit on whole points:
+    /// half-point lattice samples can never lie on such a boundary.
+    fn hatch_parity_area_pt2(rings_mm: &[Vec<[f64; 2]>]) -> f64 {
+        let pts = rings_mm.iter().flatten();
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for p in pts {
+            x0 = x0.min(p[0] / PT_TO_MM);
+            y0 = y0.min(p[1] / PT_TO_MM);
+            x1 = x1.max(p[0] / PT_TO_MM);
+            y1 = y1.max(p[1] / PT_TO_MM);
+        }
+        let mut hits = 0usize;
+        for y in (y0.round() as i64)..(y1.round() as i64) {
+            for x in (x0.round() as i64)..(x1.round() as i64) {
+                if hatch_fills_pt(rings_mm, [x as f64 + 0.5, y as f64 + 0.5]) {
+                    hits += 1;
+                }
+            }
+        }
+        hits as f64
+    }
+
+    #[test]
+    fn fill_rule_and_subpath_direction_decide_hatch_region_issue_897() {
+        const OUTER: &str = "36 36 216 108 re";
+        const SAME: &str = "108 54 72 72 re";
+        const REV: &str = "108 54 m 108 126 l 180 126 l 180 54 l h";
+        const MIRROR: &str = "-1 0 0 1 360 0 cm";
+        // (case, stream, expected HATCH area pt², probe pt, probe filled, ring count if fixed)
+        let cases: Vec<(&str, String, f64, [f64; 2], bool, Option<usize>)> = vec![
+            ("clip hole, same f", format!("0 0 360 288 re 72 54 18 36 re W* n {OUTER} {SAME} f"),
+                22680.0, [144.0, 90.0], true, Some(2)),
+            ("clip hole, same f*", format!("0 0 360 288 re 72 54 18 36 re W* n {OUTER} {SAME} f*"),
+                17496.0, [144.0, 90.0], false, Some(3)),
+            ("same f", format!("{OUTER} {SAME} f"), 23328.0, [144.0, 90.0], true, Some(1)),
+            ("same f*", format!("{OUTER} {SAME} f*"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("reverse f", format!("{OUTER} {REV} f"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("reverse f*", format!("{OUTER} {REV} f*"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("single f", format!("{OUTER} f"), 23328.0, [144.0, 90.0], true, Some(1)),
+            ("same B", format!("1 w {OUTER} {SAME} B"), 23328.0, [144.0, 90.0], true, Some(1)),
+            ("same B*", format!("1 w {OUTER} {SAME} B*"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("mirrored same f", format!("{MIRROR} {OUTER} {SAME} f"), 23328.0, [216.0, 90.0], true, Some(1)),
+            ("mirrored reverse f", format!("{MIRROR} {OUTER} {REV} f"), 18144.0, [216.0, 90.0], false, Some(2)),
+            ("crossing f", "36 36 144 108 re 108 54 144 72 re f".to_string(), 20736.0, [144.0, 90.0], true, Some(1)),
+            ("crossing f*", "36 36 144 108 re 108 54 144 72 re f*".to_string(), 15552.0, [144.0, 90.0], false, None),
+            ("disjoint f", "36 36 72 72 re 180 36 m 180 108 l 252 108 l 252 36 l h f".to_string(), 10368.0, [216.0, 72.0], true, Some(2)),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body, want_pt2, probe, want_filled, want_rings) in cases {
+            let path = dir.path().join("fill_rule.pdf");
+            let stream = format!("0 0 0 rg 0 0 0 RG {body}\n");
+            std::fs::write(&path, build_minimal_pdf(360.0, 288.0, 0, &stream, None, false)).unwrap();
+            let out = load_single_pdf_page_for_export(&path, 1, PdfScaleMode::Paper, PdfCurveMode::Native)
+                .unwrap_or_else(|e| panic!("{name}: import failed: {e:?}"));
+            let hatches = solid_hatch_rings(&out);
+            assert_eq!(hatches.len(), 1, "{name}: expected one solid HATCH, got {hatches:?}");
+            let rings = &hatches[0];
+            assert!(want_rings.is_none_or(|n| rings.len() == n), "{name}: rings {rings:?}");
+            let area = hatch_parity_area_pt2(rings);
+            assert_eq!(area, want_pt2, "{name}: HATCH area {:.2} mm² != {:.2} mm²",
+                area * PT_TO_MM * PT_TO_MM, want_pt2 * PT_TO_MM * PT_TO_MM);
+            assert_eq!(hatch_fills_pt(rings, probe), want_filled, "{name}: probe {probe:?}");
+            // The band between the rings is painted under every rule.
+            let band = if name.starts_with("mirrored") { [306.0, 40.0] } else { [54.0, 40.0] };
+            assert!(hatch_fills_pt(rings, band), "{name}: band {band:?} must stay filled");
+        }
+    }
+
     #[test]
     fn pdf_inspection_keeps_standard_fonts_cleared() {
         let stream = "BT /F1 10 Tf 20 20 Td (NOTE) Tj ET\n";
@@ -4553,5 +4945,364 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             ("simplex.shx".to_string(), "gbcbig.shx".to_string()),
             "PDF-to-DXF export must not leave Standard fonts empty (#850)"
         );
+    }
+
+    /// Multi-page PDF with one `(width_pt, height_pt, content)` triple per page, the standard
+    /// Helvetica font as `/F1` and, when `with_image`, a 1x1 gray image as `/Im0` (#919).
+    pub(crate) fn build_book_pdf(pages: &[(f64, f64, &str)], with_image: bool) -> Vec<u8> {
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            String::new(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x7f\nendstream".to_string(),
+        ];
+        let xobj = if with_image { " /XObject << /Im0 4 0 R >>" } else { "" };
+        let mut kids = Vec::new();
+        for (w, h, stream) in pages {
+            let page_id = objs.len() + 1;
+            kids.push(format!("{page_id} 0 R"));
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << /Font << /F1 3 0 R >>{xobj} >> /Contents {} 0 R >>",
+                page_id + 1
+            ));
+            objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+        }
+        objs[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len());
+        let mut buf: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = Vec::new();
+        for (idx, body) in objs.iter().enumerate() {
+            offsets.push(buf.len());
+            let _ = writeln!(buf, "{} 0 obj\n{body}\nendobj", idx + 1);
+        }
+        let xref_pos = buf.len();
+        let _ = writeln!(buf, "xref\n0 {}\n0000000000 65535 f ", objs.len() + 1);
+        for off in offsets {
+            let _ = writeln!(buf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            buf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
+            objs.len() + 1
+        );
+        buf
+    }
+
+    /// One page whose only paint is a Coons patch mesh (`/ShadingType 6`), which the importer
+    /// reports as an unsupported shading and does not materialize.
+    pub(crate) fn build_mesh_only_pdf() -> Vec<u8> {
+        let stream = "q 10 10 40 40 re W n /Sh0 sh Q\n";
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            "<< /ShadingType 6 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1] /Length 0 >>\nstream\n\nendstream".to_string(),
+        ];
+        let mut buf: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = Vec::new();
+        for (idx, body) in objs.iter().enumerate() {
+            offsets.push(buf.len());
+            let _ = writeln!(buf, "{} 0 obj\n{body}\nendobj", idx + 1);
+        }
+        let xref_pos = buf.len();
+        let _ = writeln!(buf, "xref\n0 {}\n0000000000 65535 f ", objs.len() + 1);
+        for off in offsets {
+            let _ = writeln!(buf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            buf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
+            objs.len() + 1
+        );
+        buf
+    }
+
+    /// The 3 x 3 unit minimum, US Letter and the 14 400 unit (200 in) maximum page size of
+    /// ISO 32000-1 Annex C.2.
+    const PAGE_SIZES_PT: [(f64, f64); 3] = [(3.0, 3.0), (612.0, 792.0), (14_400.0, 14_400.0)];
+
+    /// Content streams that paint nothing: empty, nested `q`/`Q`, state and transforms only,
+    /// an empty text object, nested clips that are never painted, and a path ended with `n`.
+    const BLANK_STREAMS: [&str; 7] = [
+        "",
+        "q Q",
+        "q q q q Q Q Q Q",
+        "q 1 0 0 1 0 0 cm 0 0 0 rg 0 0 0 RG 2 w Q",
+        "BT ET",
+        "q 0 0 1 1 re W n q 0 0 1 1 re W n Q Q",
+        "0 0 m 1 1 l n",
+    ];
+
+    fn export_page(bytes: Vec<u8>, page: usize) -> PdfExportOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.pdf");
+        std::fs::write(&path, bytes).unwrap();
+        load_single_pdf_page_for_export(&path, page, PdfScaleMode::Paper, PdfCurveMode::Native)
+            .unwrap_or_else(|e| panic!("export page {page}: {e:?}"))
+    }
+
+    #[test]
+    fn pdf_page_content_classify_covers_every_class_and_extreme_counts() {
+        use PdfPageContent::*;
+        let max = usize::MAX;
+        let cases = [
+            ((0, 0, 0, 0, false), Blank),
+            ((1, 0, 0, 0, false), Drawing),
+            ((0, 1, 0, 0, false), Drawing),
+            ((max, max, max, max, true), Drawing),
+            ((1, 0, max, max, true), Drawing),
+            ((0, 0, 1, 0, false), RasterOnly),
+            ((0, 0, max, max, true), RasterOnly),
+            ((0, 0, 0, 1, false), Unmaterialized),
+            ((0, 0, 0, max, false), Unmaterialized),
+            ((0, 0, 0, 0, true), Unmaterialized),
+        ];
+        for ((v, t, r, u, trunc), want) in cases {
+            assert_eq!(PdfPageContent::classify(v, t, r, u, trunc), want, "{:?}", (v, t, r, u, trunc));
+        }
+        let names: Vec<_> = [Drawing, RasterOnly, Unmaterialized, Blank].map(PdfPageContent::as_str).to_vec();
+        assert_eq!(names, ["drawing", "raster_only", "unmaterialized", "blank"]);
+    }
+
+    /// `is_raster_only` is derived from the page class alone: exactly one class answers `true`,
+    /// whatever the counters behind it, so no caller can re-derive a conflicting verdict.
+    #[test]
+    fn raster_only_verdict_is_derived_from_the_page_class_alone() {
+        use PdfPageContent::*;
+        for class in [Drawing, RasterOnly, Unmaterialized, Blank] {
+            assert_eq!(class.is_raster_only(), class == RasterOnly, "{class:?}");
+        }
+        let max = usize::MAX;
+        for (v, t, r, u, trunc) in [
+            (0, 0, 1, 0, false),
+            (0, 0, max, max, true),
+            (0, 0, 0, max, true),
+            (1, 0, max, 0, false),
+            (0, max, max, max, true),
+            (0, 0, 0, 0, false),
+        ] {
+            let class = PdfPageContent::classify(v, t, r, u, trunc);
+            let by_counts = v == 0 && t == 0 && r > 0;
+            assert_eq!(class.is_raster_only(), by_counts, "{:?}", (v, t, r, u, trunc));
+        }
+    }
+
+    #[test]
+    fn blank_pages_classify_as_blank_at_every_page_scale_and_nesting_depth() {
+        for (w, h) in PAGE_SIZES_PT {
+            for rotate in [0, 90] {
+                for stream in BLANK_STREAMS {
+                    let out = export_page(build_minimal_pdf(w, h, rotate, stream, None, false), 1);
+                    let what = format!("{w}x{h} pt, rotate {rotate}, stream {stream:?}");
+                    assert_eq!(out.page_content, PdfPageContent::Blank, "{what}");
+                    assert!(!out.is_raster_only(), "{what}");
+                    assert_eq!(out.doc.entities().count(), 0, "{what}");
+                    assert_eq!(out.page_1based, 1, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn painted_pages_are_never_blank_at_any_page_scale() {
+        for (w, h) in PAGE_SIZES_PT {
+            let line = format!("0 0 0 RG 0.1 w 0 0 m {w} {h} l S");
+            let out = export_page(build_minimal_pdf(w, h, 0, &line, None, false), 1);
+            assert_eq!(out.page_content, PdfPageContent::Drawing, "{w}x{h} line");
+            assert!(out.vector_entities > 0, "{w}x{h} line");
+
+            let nested = format!("q q q {line} Q Q Q");
+            let out = export_page(build_minimal_pdf(w, h, 0, &nested, None, false), 1);
+            assert_eq!(out.page_content, PdfPageContent::Drawing, "{w}x{h} nested line");
+
+            let text = "BT /F1 0.5 Tf 0 0.2 Td (A) Tj ET";
+            let out = export_page(build_minimal_pdf(w, h, 0, text, None, false), 1);
+            assert_eq!(out.page_content, PdfPageContent::Drawing, "{w}x{h} text");
+
+            let scan = format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q");
+            let out = export_page(build_minimal_pdf(w, h, 0, &scan, None, true), 1);
+            assert_eq!(out.page_content, PdfPageContent::RasterOnly, "{w}x{h} scan");
+            assert!(out.is_raster_only(), "{w}x{h} scan");
+        }
+    }
+
+    #[test]
+    fn unsupported_paint_only_page_is_unmaterialized_not_blank() {
+        let out = export_page(build_mesh_only_pdf(), 1);
+        assert_eq!(out.doc.entities().count(), 0);
+        assert!(out.unsupported_shadings >= 1);
+        assert_eq!(out.page_content, PdfPageContent::Unmaterialized);
+        assert!(!out.is_raster_only());
+    }
+
+    #[test]
+    fn book_pages_keep_their_own_content_class_and_page_number() {
+        let pages = [
+            (612.0, 792.0, "0 0 0 RG 1 w 72 72 m 540 720 l S"),
+            (612.0, 792.0, ""),
+            (612.0, 792.0, "BT /F1 12 Tf 72 72 Td (NOTE) Tj ET"),
+            (612.0, 792.0, "q Q"),
+        ];
+        let bytes = build_book_pdf(&pages, false);
+        let want = [
+            PdfPageContent::Drawing,
+            PdfPageContent::Blank,
+            PdfPageContent::Drawing,
+            PdfPageContent::Blank,
+        ];
+        for (idx, want) in want.into_iter().enumerate() {
+            let out = export_page(bytes.clone(), idx + 1);
+            assert_eq!(out.page_content, want, "page {}", idx + 1);
+            assert_eq!((out.page_1based, out.page_count), (idx + 1, 4));
+        }
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    fn import_err(pdf: &Path, out: &Path, opts: Option<serde_json::Value>) -> serde_json::Value {
+        let opts = opts.map(|v| v.as_object().cloned().unwrap());
+        let err = crate::compiler_host::pdf_import::import_pdf_in_process(pdf, out, opts.as_ref())
+            .expect_err("import must be refused");
+        assert!(!out.exists(), "refused import wrote {}", out.display());
+        serde_json::from_str(&err).unwrap_or_else(|_| serde_json::json!({ "raw": err }))
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn import_pdf_refuses_blank_pages_with_their_page_number_and_writes_nothing() {
+        use crate::compiler_host::pdf_import::{cad_error_from_host, import_pdf_in_process};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("book.pdf");
+        let pages = [
+            (612.0, 792.0, "0 0 0 RG 1 w 72 72 m 540 720 l S"),
+            (612.0, 792.0, ""),
+            (14_400.0, 14_400.0, "q q Q Q"),
+            (3.0, 3.0, "0 0 0 RG 0.1 w 0 0 m 3 3 l S"),
+        ];
+        std::fs::write(&pdf, build_book_pdf(&pages, false)).unwrap();
+
+        for (page, ext) in [(2, "dwg"), (2, "dxf"), (3, "dwg"), (3, "dxf")] {
+            let out = dir.path().join(format!("p{page}.{ext}"));
+            let err = import_err(&pdf, &out, Some(json!({ "page": page })));
+            assert_eq!(err["code"], "EMPTY_DRAWING", "{err}");
+            assert_eq!(err["detail"]["page"], page, "{err}");
+            assert_eq!(err["detail"]["page_count"], 4, "{err}");
+            assert_eq!(err["detail"]["page_content"], "blank", "{err}");
+            assert_eq!(err["detail"]["handoff_to_vlm"], false, "{err}");
+            let typed = cad_error_from_host(&err.to_string());
+            assert_eq!(typed.code(), crate::CadErrorCode::EmptyDrawing, "{typed}");
+            // Recover mode with source identity is what the CLI asks for.
+            let recover = json!({ "page": page, "mode": "recover", "useSourceIdentity": true });
+            assert_eq!(import_err(&pdf, &out, Some(recover))["code"], "EMPTY_DRAWING");
+        }
+
+        for page in [1, 4] {
+            let out = dir.path().join(format!("p{page}.dwg"));
+            let opts = json!({ "page": page }).as_object().cloned().unwrap();
+            let ok = import_pdf_in_process(&pdf, &out, Some(&opts)).expect("drawn page imports");
+            assert_eq!(ok["page_content"], "drawing", "{ok}");
+            assert_eq!(ok["empty_output"], false, "{ok}");
+            assert!(out.exists());
+        }
+
+        let kept = dir.path().join("kept.dxf");
+        let opts = json!({ "page": 2, "allowEmptyPage": true }).as_object().cloned().unwrap();
+        let ok = import_pdf_in_process(&pdf, &kept, Some(&opts)).expect("explicit empty page");
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["page"], 2, "{ok}");
+        assert_eq!(ok["page_content"], "blank", "{ok}");
+        assert_eq!(ok["empty_output"], true, "{ok}");
+        let read = acadrust::DxfReader::from_file(&kept).unwrap().read().unwrap();
+        assert_eq!(read.entities().count(), 0);
+
+        let bad = json!({ "page": 2, "allowEmptyPage": "yes" });
+        let err = import_err(&pdf, &dir.path().join("bad.dwg"), Some(bad));
+        assert!(err["raw"].as_str().unwrap_or("").contains("allowEmptyPage must be a boolean"), "{err}");
+    }
+
+    /// The success path reads the page class after the decoded document has been moved into the
+    /// writer: a scan kept with `allowPartialHybrid` still reports itself as raster-only to the
+    /// AI handoff at every page scale and image mode, while a drawn page never does (#919).
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn import_pdf_reports_raster_only_after_writing_kept_scans_at_every_page_scale() {
+        use crate::compiler_host::pdf_import::import_pdf_in_process;
+        use serde_json::json;
+        let raster_tasks = |ok: &serde_json::Value| -> Vec<serde_json::Value> {
+            ok["ai_handoff"]["tasks"]
+                .as_array()
+                .map(|tasks| {
+                    tasks.iter().filter(|t| t["kind"] == "trace_raster_underlay").cloned().collect()
+                })
+                .unwrap_or_default()
+        };
+        let read_back = |path: &Path| {
+            acadrust::DxfReader::from_file(path).unwrap().read().unwrap().entities().count()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (idx, (w, h)) in PAGE_SIZES_PT.into_iter().enumerate() {
+            let scan_stream = format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q");
+            let scan = dir.path().join(format!("scan{idx}.pdf"));
+            std::fs::write(&scan, build_book_pdf(&[(w, h, scan_stream.as_str())], true)).unwrap();
+            for images in ["sidecar", "skip"] {
+                let what = format!("{w}x{h} pt scan, images={images}");
+                let out = dir.path().join(format!("scan{idx}-{images}.dxf"));
+                let opts = json!({ "allowPartialHybrid": true, "images": images });
+                let ok = import_pdf_in_process(&scan, &out, opts.as_object())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(ok["ok"], true, "{what}: {ok}");
+                assert_eq!(ok["page_content"], "raster_only", "{what}: {ok}");
+                assert_eq!(ok["handoff_to_vlm"], true, "{what}: {ok}");
+                let tasks = raster_tasks(&ok);
+                assert_eq!(tasks.len(), 1, "{what}: {ok}");
+                assert_eq!(tasks[0]["is_raster_only"], true, "{what}: {ok}");
+                assert!(out.exists(), "{what}");
+                assert_eq!(ok["empty_output"], json!(read_back(&out) == 0), "{what}: {ok}");
+            }
+
+            // Control: the same page drawn with a nested stroke is never raster-only.
+            let line = format!("q q 0 0 0 RG 0.1 w 0 0 m {w} {h} l S Q Q");
+            let drawn = dir.path().join(format!("drawn{idx}.pdf"));
+            std::fs::write(&drawn, build_book_pdf(&[(w, h, line.as_str())], false)).unwrap();
+            let out = dir.path().join(format!("drawn{idx}.dxf"));
+            let opts = json!({ "allowPartialHybrid": true });
+            let ok = import_pdf_in_process(&drawn, &out, opts.as_object())
+                .unwrap_or_else(|e| panic!("{w}x{h} drawn: {e}"));
+            assert_eq!(ok["page_content"], "drawing", "{w}x{h}: {ok}");
+            assert_eq!(ok["handoff_to_vlm"], false, "{w}x{h}: {ok}");
+            assert!(raster_tasks(&ok).is_empty(), "{w}x{h}: {ok}");
+            assert_eq!(ok["empty_output"], false, "{w}x{h}: {ok}");
+            assert!(read_back(&out) > 0, "{w}x{h}: {ok}");
+        }
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn import_pdf_keeps_unsupported_and_scanned_pages_apart_from_blank_ones() {
+        use crate::compiler_host::pdf_import::cad_error_from_host;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+
+        let mesh = dir.path().join("mesh.pdf");
+        std::fs::write(&mesh, build_mesh_only_pdf()).unwrap();
+        for opts in [None, Some(json!({ "allowEmptyPage": true }))] {
+            let err = import_err(&mesh, &dir.path().join("mesh.dwg"), opts);
+            assert_eq!(err["code"], "PDF_CONTENT_UNMATERIALIZED", "{err}");
+            assert_eq!(err["detail"]["page_content"], "unmaterialized", "{err}");
+            assert!(err["detail"]["unsupported_shadings"].as_u64().unwrap_or(0) >= 1, "{err}");
+        }
+
+        let scan = dir.path().join("scan.pdf");
+        let pages = [(200.0, 200.0, "q 100 0 0 100 10 10 cm /Im0 Do Q")];
+        std::fs::write(&scan, build_book_pdf(&pages, true)).unwrap();
+        let err = import_err(&scan, &dir.path().join("scan.dwg"), Some(json!({ "allowEmptyPage": true })));
+        assert_eq!(err["code"], "RASTER_ONLY_HANDOFF_TO_VLM", "{err}");
+        assert_eq!(err["detail"]["page_content"], "raster_only", "{err}");
+
+        // Non-canonical codes keep their previous CLI classification; plain strings are unchanged.
+        assert_eq!(cad_error_from_host(&err.to_string()).code(), crate::CadErrorCode::RuntimeError);
+        assert_eq!(cad_error_from_host("EmptyFile: x.pdf").code(), crate::CadErrorCode::EmptyDrawing);
+        let forged = json!({ "code": "EMPTY_DRAWING", "message": "no canonical prefix" }).to_string();
+        assert_eq!(cad_error_from_host(&forged).code(), crate::CadErrorCode::RuntimeError);
     }
 }
