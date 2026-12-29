@@ -3659,18 +3659,18 @@ impl<'a> RichBuildCtx<'a> {
             label.height,
             0.88,
         );
-        // Scene geometry, viewport culling and `cad.edit` share this rule. Group 11
-        // anchors Center, Right and Middle, and Left at Top or Middle, even when
-        // it sits at the block origin. Treating an origin anchor as missing and
-        // falling back to the cached group 10 there applies the justification
-        // offset twice (#932). Aligned and Fit start at group 10.
+        // One justification rule with `attrib_anchor_xy` in scene geometry: group 11
+        // is the anchor for DXF 72 = 1, 2, 4 and for Left with 73 = Bottom, Middle or
+        // Top, even at the block origin; Aligned and Fit start at group 10. Treating
+        // an origin anchor as missing and falling back to the cached group 10 would
+        // apply the justification offset twice.
         let justification = crate::geometry_core::attrib_justification(
             label.horizontal_alignment,
             label.vertical_alignment,
         );
         let align_x = justification.align_x as f32;
         let align_y = justification.align_y as f32;
-        let ap_ok = justification.anchored_at_alignment_point
+        let ap_ok = justification.anchor_is_alignment_point
             && label.alignment_point.x.is_finite()
             && label.alignment_point.y.is_finite();
         let pt = if ap_ok {
@@ -7770,23 +7770,22 @@ mod tests {
         let doc = CadDocument::new();
         let transform = Mat4::translation(100., 200., 0.);
         // Group 11 at the block origin is a real anchor for Center, Middle and
-        // Right, and for Left with a Top or Middle vertical justification. Left
-        // with a baseline has no group 11 and still draws from group 10, as do
-        // Aligned and Fit, whose group 11 is the end of the text.
+        // Right, and for Left with a Bottom, Middle or Top vertical justification.
+        // Left with a baseline has no group 11, and Aligned and Fit end their
+        // baseline at group 11, so those still draw from group 10.
         let cases = [
             (AttHAlign::Center, AttVAlign::Middle, [100., 200.], (0.5, 0.5)),
             (AttHAlign::Middle, AttVAlign::Baseline, [100., 200.], (0.5, 0.5)),
+            // DXF 72 = 4 is vertically centred whatever group 73 says.
+            (AttHAlign::Middle, AttVAlign::Top, [100., 200.], (0.5, 0.5)),
             (AttHAlign::Right, AttVAlign::Baseline, [100., 200.], (1., 0.)),
             (AttHAlign::Right, AttVAlign::Top, [100., 200.], (1., 1.)),
             (AttHAlign::Left, AttVAlign::Top, [100., 200.], (0., 1.)),
             (AttHAlign::Left, AttVAlign::Middle, [100., 200.], (0., 0.5)),
+            (AttHAlign::Left, AttVAlign::Bottom, [100., 200.], (0., 0.)),
             (AttHAlign::Left, AttVAlign::Baseline, [84., 195.], (0., 0.)),
-            // Left at Bottom keeps the baseline start; the box carries no descent.
-            (AttHAlign::Left, AttVAlign::Bottom, [84., 195.], (0., 0.)),
-            // Aligned and Fit run from group 10 to group 11 and ignore group 73.
             (AttHAlign::Aligned, AttVAlign::Baseline, [84., 195.], (0., 0.)),
-            (AttHAlign::Aligned, AttVAlign::Top, [84., 195.], (0., 0.)),
-            (AttHAlign::Fit, AttVAlign::Middle, [84., 195.], (0., 0.)),
+            (AttHAlign::Fit, AttVAlign::Baseline, [84., 195.], (0., 0.)),
         ];
         for (h, v, anchor, align) in cases {
             let mut ctx = test_context(&doc);
@@ -7806,8 +7805,34 @@ mod tests {
             let [RichPrimitive::PositionedText(label)] = ctx.primitives.as_slice() else {
                 panic!("expected a single attribute label for {h:?}");
             };
-            assert_eq!(label.anchor_world, anchor, "{h:?}");
-            assert_eq!((label.align_x, label.align_y), align, "{h:?}");
+            assert_eq!(label.anchor_world, anchor, "{h:?} {v:?}");
+            assert_eq!((label.align_x, label.align_y), align, "{h:?} {v:?}");
+        }
+    }
+
+    #[test]
+    fn anchored_attribute_with_a_non_finite_group_11_draws_from_group_10_932() {
+        let doc = CadDocument::new();
+        let transform = Mat4::translation(100., 200., 0.);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut ctx = test_context(&doc);
+            let walk = WalkCtx {
+                mat: &transform,
+                parent_color: ResolvedColor::Aci(7),
+                parent_lt: "continuous",
+                parent_layer: "0",
+                clip_id: None,
+                depth: 1,
+            };
+            let mut att = AttributeEntity::simple("TAG", "AAAA");
+            att.set_alignment(AttHAlign::Right, AttVAlign::Baseline);
+            att.insertion_point = Vector3::new(-16., -5., 0.);
+            att.alignment_point = Vector3::new(bad, 0., 0.);
+            ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut Vec::new());
+            let [RichPrimitive::PositionedText(label)] = ctx.primitives.as_slice() else {
+                panic!("expected a single attribute label for {bad}");
+            };
+            assert_eq!(label.anchor_world, [84., 195.], "{bad}");
         }
     }
 
