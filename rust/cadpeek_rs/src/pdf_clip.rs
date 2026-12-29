@@ -22,8 +22,11 @@ pub(crate) const MAX_EXACT_CLIP_VERTICES: usize = 65_536;
 pub(crate) const MAX_STROKE_CLIP_TESTS: usize = 4_000_000;
 /// Relative tolerance (of the ring's bounding-box diagonal) for an axis-aligned rectangle corner.
 const AXIS_RECT_REL_TOL: f64 = 1e-12;
-/// Visible stroke pieces shorter than this (paper mm) are numerical slivers at boundary vertices.
-const MIN_STROKE_PIECE_MM: f64 = 1e-6;
+/// Visible stroke pieces no longer than this many ULPs of the source coordinates' magnitude are
+/// numerical slivers left by `lerp` / intersection rounding at boundary vertices. The bound is
+/// relative to the coordinate magnitude, so it holds at any drawing scale: a fixed length would
+/// drop genuine pieces of micro-scale geometry and keep rounding noise at very large coordinates.
+const STROKE_SLIVER_ULPS: f64 = 64.0;
 
 /// Winding rule of one clipping path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,9 +301,20 @@ impl PieceBuilder {
                 tail.extend(head.into_iter().skip(1));
             }
         }
-        pieces.retain(|p| polyline_len(p) > MIN_STROKE_PIECE_MM);
+        let min_len = stroke_sliver_len(src);
+        pieces.retain(|p| polyline_len(p) > min_len);
         StrokeCut::Pieces(pieces)
     }
+}
+
+/// Length below which a clipped piece of `src` is rounding noise (see [`STROKE_SLIVER_ULPS`]).
+fn stroke_sliver_len(src: &[[f64; 2]]) -> f64 {
+    let magnitude = src
+        .iter()
+        .flat_map(|p| [p[0].abs(), p[1].abs()])
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, f64::max);
+    STROKE_SLIVER_ULPS * f64::EPSILON * magnitude
 }
 
 fn polyline_len(pts: &[[f64; 2]]) -> f64 {
@@ -589,6 +603,85 @@ mod tests {
         let (d, exact) = page().intersect_path(&[star], ClipRule::NonZero);
         assert!(!exact && d.exact().is_none());
         assert!((d.bbox().x0 - 94.0).abs() < 1e-6 && (d.bbox().x1 - 194.0).abs() < 1e-6);
+    }
+
+    fn scaled_ring(ring: Vec<[f64; 2]>, k: f64) -> Vec<[f64; 2]> {
+        ring.into_iter().map(|p| [p[0] * k, p[1] * k]).collect()
+    }
+
+    /// Visible x-spans of the line `y = 72k` from `x = 18k` to `x = 270k`, divided back by `k`.
+    fn unit_spans(region: &ClipRegion, k: f64) -> Vec<(f64, f64)> {
+        visible(region, [18.0 * k, 72.0 * k], [270.0 * k, 72.0 * k])
+            .into_iter()
+            .map(|(a, b)| (a / k, b / k))
+            .collect()
+    }
+
+    fn assert_unit_spans(got: &[(f64, f64)], want: &[(f64, f64)], k: f64) {
+        assert_eq!(got.len(), want.len(), "scale {k:e}: {got:?} vs {want:?}");
+        for (g, w) in got.iter().zip(want) {
+            let ok = (g.0 - w.0).abs() < 1e-6 && (g.1 - w.1).abs() < 1e-6;
+            assert!(ok, "scale {k:e}: {got:?} vs {want:?}");
+        }
+    }
+
+    #[test]
+    fn hole_and_disjoint_windows_clip_identically_from_nano_to_giga_scale() {
+        for k in [1e-9, 1e-6, 1e-3, 1.0, 1e3, 1e6, 1e9] {
+            let page = ClipRegion::from_rect(Rect::new(0.0, 0.0, 360.0 * k, 288.0 * k));
+            let hole = [
+                scaled_ring(rect_ring(36.0, 36.0, 252.0, 144.0), k),
+                scaled_ring(rect_ring(108.0, 54.0, 180.0, 126.0), k),
+            ];
+            let (holed, exact) = page.intersect_path(&hole, ClipRule::EvenOdd);
+            assert!(exact && holed.exact().is_some(), "scale {k:e}");
+            // Positive: both sides of the hole stay visible, the hole is never bridged.
+            assert_unit_spans(&unit_spans(&holed, k), &[(36.0, 108.0), (180.0, 252.0)], k);
+            assert!(!holed.contains_point([144.0 * k, 72.0 * k]), "scale {k:e}");
+            assert!(holed.contains_point([72.0 * k, 72.0 * k]), "scale {k:e}");
+
+            let windows = [
+                scaled_ring(rect_ring(36.0, 36.0, 108.0, 144.0), k),
+                scaled_ring(rect_ring(180.0, 36.0, 252.0, 144.0), k),
+            ];
+            let (split, _) = page.intersect_path(&windows, ClipRule::NonZero);
+            assert_unit_spans(&unit_spans(&split, k), &[(36.0, 108.0), (180.0, 252.0)], k);
+
+            // Nested: a hole clip inside a rectangle clip is their intersection at every scale.
+            let outer_ring = [scaled_ring(rect_ring(36.0, 36.0, 252.0, 144.0), k)];
+            let (outer, _) = page.intersect_path(&outer_ring, ClipRule::NonZero);
+            assert!(outer.exact().is_none(), "scale {k:e}: a plain rectangle stays a rectangle");
+            let full_with_hole = [
+                scaled_ring(rect_ring(0.0, 0.0, 360.0, 288.0), k),
+                scaled_ring(rect_ring(108.0, 54.0, 180.0, 126.0), k),
+            ];
+            let (nested, _) = outer.intersect_path(&full_with_hole, ClipRule::EvenOdd);
+            assert_unit_spans(&unit_spans(&nested, k), &[(36.0, 108.0), (180.0, 252.0)], k);
+
+            // Negative: a stroke lying only in the gap between the windows, or wholly inside
+            // the hole, is fully hidden instead of being kept by the bounding box.
+            match split.clip_polyline(&[[120.0 * k, 72.0 * k], [170.0 * k, 72.0 * k]], false) {
+                StrokeCut::Pieces(p) => assert!(p.is_empty(), "scale {k:e}: {p:?}"),
+                other => panic!("scale {k:e}: stroke in the gap must vanish, got {other:?}"),
+            }
+            match holed.clip_polyline(&[[120.0 * k, 90.0 * k], [170.0 * k, 90.0 * k]], false) {
+                StrokeCut::Pieces(p) => assert!(p.is_empty(), "scale {k:e}: {p:?}"),
+                other => panic!("scale {k:e}: stroke in the hole must vanish, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn sliver_threshold_follows_coordinate_magnitude() {
+        // Micro-scale geometry far below any fixed paper-mm threshold keeps its real length.
+        let micro = [[0.0, 0.0], [1e-9, 0.0]];
+        assert!(polyline_len(&micro) > stroke_sliver_len(&micro));
+        // Rounding noise next to huge coordinates is still classified as a sliver.
+        let huge = [[1e9, 1e9], [1e9 + 1e-6, 1e9]];
+        assert!(polyline_len(&huge) <= stroke_sliver_len(&huge));
+        assert_eq!(stroke_sliver_len(&[[0.0, 0.0], [0.0, 0.0]]), 0.0);
+        let non_finite = [[f64::NAN, 1.0], [2.0, f64::INFINITY]];
+        assert_eq!(stroke_sliver_len(&non_finite), STROKE_SLIVER_ULPS * f64::EPSILON * 2.0);
     }
 
     #[test]

@@ -1091,6 +1091,20 @@ fn adaptive_close_tol(bb: Rect) -> f64 {
     }
 }
 
+/// Closing tolerance of an already flattened polyline, relative to its own extent like
+/// [`adaptive_close_tol`], so micro-scale open strokes are never snapped shut.
+fn polyline_close_tol(pts: &[[f64; 2]]) -> f64 {
+    let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
+    let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in pts {
+        x0 = x0.min(p[0]);
+        y0 = y0.min(p[1]);
+        x1 = x1.max(p[0]);
+        y1 = y1.max(p[1]);
+    }
+    adaptive_close_tol(Rect::new(x0, y0, x1, y1))
+}
+
 fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
     let dedup_eps = (tol * 0.002).max(1e-7);
     let mut pts = Vec::new();
@@ -1223,15 +1237,23 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
     out
 }
 
-/// Intersect fill loops with a non-rectangular clip area under the fill's own rule (#896).
+/// Resolve the fill's own rule into parity rings (#897), then intersect them with a
+/// non-rectangular clip area (#896).
 fn clip_fill_to_region(loops: Vec<Vec<[f64; 2]>>, ctx: &SubpathCtx<'_>) -> Vec<Vec<[f64; 2]>> {
+    use crate::scene_ir::{resolve_fill_rule_rings, PathFillRule};
+    let rule = match ctx.fill_rule {
+        ClipRule::NonZero => PathFillRule::NonZero,
+        ClipRule::EvenOdd => PathFillRule::EvenOdd,
+    };
+    // Resolve winding before any clip fast path. The resulting HATCH rings use parity.
+    let loops = resolve_fill_rule_rings(loops, rule);
     let Some(region) = ctx.exact_clip else {
         return loops;
     };
     if loops.is_empty() {
         return loops;
     }
-    let (loops, exact) = region.clip_fill_loops(loops, ctx.fill_rule);
+    let (loops, exact) = region.clip_fill_loops(loops, ClipRule::EvenOdd);
     if !exact {
         ctx.approximated.set(ctx.approximated.get().saturating_add(1));
     }
@@ -1259,9 +1281,10 @@ fn emit_region_clipped_stroke(
         RectRelation::Crossing => {}
     }
     let mut pts = flatten_bez_points(bez, adaptive_flatten_tol(bb));
+    let close_tol = adaptive_close_tol(bb);
     let closed = pts.len() >= 3
         && (explicit_closed
-            || pts.first().zip(pts.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= 1e-3));
+            || pts.first().zip(pts.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= close_tol));
     if closed {
         if let Some(&first) = pts.first() {
             if pts.last() != Some(&first) {
@@ -1296,7 +1319,7 @@ fn emit_stroke(
     if pts.len() >= 3 {
         let first = pts[0];
         if let Some(&last) = pts.last() {
-            if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-3 {
+            if (first[0] - last[0]).hypot(first[1] - last[1]) <= polyline_close_tol(&pts) {
                 pts.pop();
                 closed = true;
             }
@@ -3597,6 +3620,32 @@ mod tests {
         }
     }
 
+    fn emitted_polyline(pts: Vec<[f64; 2]>) -> (usize, bool) {
+        let mut out = Vec::new();
+        emit_stroke(&mut out, pts, false, None);
+        match out.as_slice() {
+            [RawGeom::Polyline { pts, closed }] => (pts.len(), *closed),
+            other => panic!("expected one polyline, got {} geoms", other.len()),
+        }
+    }
+
+    #[test]
+    fn stroke_closing_tolerance_is_relative_from_micro_to_huge_scale() {
+        // Negative: a micro-scale open U whose ends are 0.4 µm apart (40 % of its span) stays
+        // open; a fixed 1e-3 mm tolerance used to snap it into a closed ring.
+        let u = vec![[0.0, 0.0], [0.0, 1e-3], [1e-3, 1e-3], [1e-3, 0.0], [4e-4, 0.0]];
+        assert_eq!(emitted_polyline(u), (5, false));
+        // Positive: the same micro ring closed up to rounding noise is closed.
+        let ring = vec![[0.0, 0.0], [1e-3, 0.0], [1e-3, 1e-3], [0.0, 1e-3], [1e-12, 0.0]];
+        assert_eq!(emitted_polyline(ring), (4, true));
+        // Huge drawings: a sub-tolerance gap closes, a real 0.5 mm gap stays open.
+        let big = |gap: f64| vec![[0.0, 0.0], [1e6, 0.0], [1e6, 1e6], [0.0, 1e6], [gap, 0.0]];
+        assert_eq!(emitted_polyline(big(1e-4)), (4, true));
+        assert_eq!(emitted_polyline(big(0.5)), (5, false));
+        // Degenerate input keeps the finite floor instead of NaN.
+        assert_eq!(polyline_close_tol(&[]), 1e-7);
+    }
+
     #[test]
     fn exact_clip_restores_on_q_q_and_nests_by_intersection() {
         assert_visible_spans(
@@ -4713,6 +4762,112 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         }
         restore_pdf_export_standard_fonts(&mut doc);
         assert_eq!(standard_fonts(&doc), ("simplex.shx".to_string(), "hztxt.shx".to_string()));
+    }
+
+    /// Rings (paper mm) of every solid HATCH on the imported page.
+    fn solid_hatch_rings(out: &PdfExportOutcome) -> Vec<Vec<Vec<[f64; 2]>>> {
+        out.doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Hatch(h) if h.is_solid => Some(
+                    h.paths
+                        .iter()
+                        .flat_map(|p| p.edges.iter())
+                        .filter_map(|edge| match edge {
+                            BoundaryEdge::Polyline(pl) => {
+                                Some(pl.vertices.iter().map(|v| [v.x, v.y]).collect::<Vec<_>>())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn crossing_parity(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
+        let mut inside = false;
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+
+    /// HATCH `Normal` (odd-parity) membership of a point given in PDF points.
+    fn hatch_fills_pt(rings_mm: &[Vec<[f64; 2]>], p_pt: [f64; 2]) -> bool {
+        let p = [p_pt[0] * PT_TO_MM, p_pt[1] * PT_TO_MM];
+        rings_mm.iter().filter(|r| crossing_parity(p, r)).count() % 2 == 1
+    }
+
+    /// Exact odd-parity HATCH area in pt² for rings whose source edges sit on whole points:
+    /// half-point lattice samples can never lie on such a boundary.
+    fn hatch_parity_area_pt2(rings_mm: &[Vec<[f64; 2]>]) -> f64 {
+        let pts = rings_mm.iter().flatten();
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for p in pts {
+            x0 = x0.min(p[0] / PT_TO_MM);
+            y0 = y0.min(p[1] / PT_TO_MM);
+            x1 = x1.max(p[0] / PT_TO_MM);
+            y1 = y1.max(p[1] / PT_TO_MM);
+        }
+        let mut hits = 0usize;
+        for y in (y0.round() as i64)..(y1.round() as i64) {
+            for x in (x0.round() as i64)..(x1.round() as i64) {
+                if hatch_fills_pt(rings_mm, [x as f64 + 0.5, y as f64 + 0.5]) {
+                    hits += 1;
+                }
+            }
+        }
+        hits as f64
+    }
+
+    #[test]
+    fn fill_rule_and_subpath_direction_decide_hatch_region_issue_897() {
+        const OUTER: &str = "36 36 216 108 re";
+        const SAME: &str = "108 54 72 72 re";
+        const REV: &str = "108 54 m 108 126 l 180 126 l 180 54 l h";
+        const MIRROR: &str = "-1 0 0 1 360 0 cm";
+        // (case, stream, expected HATCH area pt², probe pt, probe filled, ring count if fixed)
+        let cases: Vec<(&str, String, f64, [f64; 2], bool, Option<usize>)> = vec![
+            ("clip hole, same f", format!("0 0 360 288 re 72 54 18 36 re W* n {OUTER} {SAME} f"),
+                22680.0, [144.0, 90.0], true, Some(2)),
+            ("clip hole, same f*", format!("0 0 360 288 re 72 54 18 36 re W* n {OUTER} {SAME} f*"),
+                17496.0, [144.0, 90.0], false, Some(3)),
+            ("same f", format!("{OUTER} {SAME} f"), 23328.0, [144.0, 90.0], true, Some(1)),
+            ("same f*", format!("{OUTER} {SAME} f*"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("reverse f", format!("{OUTER} {REV} f"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("reverse f*", format!("{OUTER} {REV} f*"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("single f", format!("{OUTER} f"), 23328.0, [144.0, 90.0], true, Some(1)),
+            ("same B", format!("1 w {OUTER} {SAME} B"), 23328.0, [144.0, 90.0], true, Some(1)),
+            ("same B*", format!("1 w {OUTER} {SAME} B*"), 18144.0, [144.0, 90.0], false, Some(2)),
+            ("mirrored same f", format!("{MIRROR} {OUTER} {SAME} f"), 23328.0, [216.0, 90.0], true, Some(1)),
+            ("mirrored reverse f", format!("{MIRROR} {OUTER} {REV} f"), 18144.0, [216.0, 90.0], false, Some(2)),
+            ("crossing f", "36 36 144 108 re 108 54 144 72 re f".to_string(), 20736.0, [144.0, 90.0], true, Some(1)),
+            ("crossing f*", "36 36 144 108 re 108 54 144 72 re f*".to_string(), 15552.0, [144.0, 90.0], false, None),
+            ("disjoint f", "36 36 72 72 re 180 36 m 180 108 l 252 108 l 252 36 l h f".to_string(), 10368.0, [216.0, 72.0], true, Some(2)),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body, want_pt2, probe, want_filled, want_rings) in cases {
+            let path = dir.path().join("fill_rule.pdf");
+            let stream = format!("0 0 0 rg 0 0 0 RG {body}\n");
+            std::fs::write(&path, build_minimal_pdf(360.0, 288.0, 0, &stream, None, false)).unwrap();
+            let out = load_single_pdf_page_for_export(&path, 1, PdfScaleMode::Paper, PdfCurveMode::Native)
+                .unwrap_or_else(|e| panic!("{name}: import failed: {e:?}"));
+            let hatches = solid_hatch_rings(&out);
+            assert_eq!(hatches.len(), 1, "{name}: expected one solid HATCH, got {hatches:?}");
+            let rings = &hatches[0];
+            assert!(want_rings.is_none_or(|n| rings.len() == n), "{name}: rings {rings:?}");
+            let area = hatch_parity_area_pt2(rings);
+            assert_eq!(area, want_pt2, "{name}: HATCH area {:.2} mm² != {:.2} mm²",
+                area * PT_TO_MM * PT_TO_MM, want_pt2 * PT_TO_MM * PT_TO_MM);
+            assert_eq!(hatch_fills_pt(rings, probe), want_filled, "{name}: probe {probe:?}");
+            // The band between the rings is painted under every rule.
+            let band = if name.starts_with("mirrored") { [306.0, 40.0] } else { [54.0, 40.0] };
+            assert!(hatch_fills_pt(rings, band), "{name}: band {band:?} must stay filled");
+        }
     }
 
     #[test]
