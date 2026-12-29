@@ -26,22 +26,25 @@ fn unequal_disks_share_one_area_allowance_across_workers_and_consumers() {
         std::f64::consts::PI * (r * r + s * s) - r * r * (r / d).acos() - s * s * (s / d).acos()
             + r * s;
     let mut baseline = None;
-    for (action, threads) in [
-        ("measure", "1"),
-        ("loops", "2"),
-        ("audit", "4"),
-        ("measure", "8"),
-    ] {
-        let trace = dir.path().join(format!("{action}-{threads}.trace"));
+    let consumers: [&[&str]; 3] = [&["measure"], &["measure", "--loops"], &["audit"]];
+    for (args, threads) in consumers
+        .into_iter()
+        .flat_map(|args| ["1", "2", "4", "8"].map(|threads| (args, threads)))
+    {
+        let trace = dir
+            .path()
+            .join(format!("{}-{threads}.trace", args.join("-")));
         let output = hermetic_cmd()
-            .args([action, path_str(&file), "--layout", "Model", "--json"])
+            .args(args)
+            .args([path_str(&file), "--layout", "Model", "--json"])
             .env("MAIYULAO_TRACE_JSONL", &trace)
             .env("RAYON_NUM_THREADS", threads)
             .output()
             .unwrap();
         assert!(
             output.status.success(),
-            "{}",
+            "{args:?} with {threads} threads: {} {}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -68,6 +71,10 @@ fn unequal_disks_share_one_area_allowance_across_workers_and_consumers() {
             sampled["area_bound"]
         );
         let check = (error.clone(), plan, sampled);
-        assert_eq!(baseline.get_or_insert_with(|| check.clone()), &check);
+        assert_eq!(
+            baseline.get_or_insert_with(|| check.clone()),
+            &check,
+            "{args:?} {threads}"
+        );
     }
 }
