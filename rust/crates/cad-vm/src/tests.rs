@@ -1161,3 +1161,151 @@ fn bootstrap_snapshot_isolates_runs_honors_per_call_config_and_falls_back_for_st
     assert_eq!(r3.value, json!({ "id": "doc-boot-1", "path": "seed.dwg" }));
     assert_eq!(h3.opened, vec!["seed.dwg"]);
 }
+
+#[test]
+fn bootstrap_snapshot_matches_live_bootstrap_for_per_call_clock_and_prng() {
+    // A bootstrap that observes `Date.now()` / `Math.random()` must see the
+    // caller's config, and the user phase must continue the same PRNG stream,
+    // exactly as an uncached live bootstrap on one heap would.
+    let boot = r#"
+        const __native = require("__cad_native");
+        return { t: Date.now(), r: Math.random() };
+    "#;
+    let user = "return { t: cad.t, r: cad.r, next: Math.random() };";
+    let reference = "return { t: Date.now(), r: Math.random(), next: Math.random() };";
+    let configs = [
+        CadVmConfig {
+            random_seed: 7,
+            fixed_now_ms: 111,
+            ..CadVmConfig::default()
+        },
+        CadVmConfig {
+            random_seed: 99,
+            fixed_now_ms: 1_800_000_000_000,
+            ..CadVmConfig::default()
+        },
+    ];
+    let mut seen = Vec::new();
+    for config in configs {
+        let expected = CadVm::new(config.clone())
+            .eval(reference, &mut NativeBootstrapHost::new())
+            .expect("reference eval")
+            .value;
+        // Cold (first) and warm (cached clone) calls must both match.
+        for _ in 0..2 {
+            let got = CadVm::new(config.clone())
+                .eval_with_module_bootstrap("cad", boot, user, &mut NativeBootstrapHost::new())
+                .expect("bootstrap eval")
+                .value;
+            assert_eq!(got, expected, "snapshot diverged from live bootstrap for {config:?}");
+        }
+        seen.push(expected);
+    }
+    // Negative: different configs must not share one cached snapshot.
+    assert_ne!(seen[0], seen[1]);
+}
+
+#[test]
+fn bootstrap_user_phase_keeps_skip_gc_on_suspend_policy() {
+    // `VM_GC_STRESS` collects on every heartbeat by design.
+    if crate::heap::gc_stress() {
+        return;
+    }
+    let boot = r#"
+        const __native = require("__cad_native");
+        return { add: function (i) { return __native.addCircle(i, i, 1); } };
+    "#;
+    const HOST_CALLS: usize = 100;
+    let user = format!(
+        "let last = 0; for (let i = 0; i < {HOST_CALLS}; i++) {{ last = cad.add(i); }} return last;"
+    );
+    for _ in 0..2 {
+        let mut host = NativeBootstrapHost::new();
+        let out = CadVm::default()
+            .eval_with_module_bootstrap("cad", boot, &user, &mut host)
+            .expect("host-call loop");
+        assert_eq!(out.value, json!(HOST_CALLS));
+        assert_eq!(host.ops.len(), HOST_CALLS);
+        // Every host call suspends the runtime. With per-suspension compaction
+        // re-enabled this would be ~HOST_CALLS full-heap collections; the
+        // in-run collector may run at most once for this small working set
+        // (its first schedule), independent of the number of host calls.
+        assert!(
+            out.telemetry.gc_runs <= 1,
+            "user phase ran {} GCs for {HOST_CALLS} host calls",
+            out.telemetry.gc_runs
+        );
+    }
+}
+
+#[test]
+fn bootstrap_snapshot_runtime_failures_fall_back_to_live_classification() {
+    // A pure bootstrap that throws is not a compile error: it must surface the
+    // same runtime error on the cold and the warm call.
+    let boot = r#"
+        const __native = require("__cad_native");
+        throw new RangeError("boot exploded");
+    "#;
+    for _ in 0..2 {
+        let err = CadVm::default()
+            .eval_with_module_bootstrap("cad", boot, "return 1;", &mut NativeBootstrapHost::new())
+            .expect_err("throwing bootstrap must fail");
+        assert_eq!(err.name, "RangeError", "runtime failure mislabelled: {err:?}");
+        assert_ne!(err.code, "SYNTAX_ERROR", "{err:?}");
+        assert!(err.message.contains("boot exploded"), "{err:?}");
+    }
+    // A bootstrap that returns a non-object keeps its BOOTSTRAP_ERROR.
+    for _ in 0..2 {
+        let err = CadVm::default()
+            .eval_with_module_bootstrap("cad", "return 42;", "return 1;", &mut NativeBootstrapHost::new())
+            .expect_err("non-object bootstrap must fail");
+        assert_eq!(err.code, "BOOTSTRAP_ERROR", "{err:?}");
+    }
+}
+
+#[test]
+fn bootstrap_lru_evicts_only_the_coldest_entry_at_capacity() {
+    let mut lru = crate::BootstrapLru::new();
+    for i in 0..crate::BOOTSTRAP_CACHE_CAPACITY {
+        lru.insert(format!("k{i}"), i);
+    }
+    assert_eq!(lru.len(), crate::BOOTSTRAP_CACHE_CAPACITY);
+    // Touch k0 so k1 becomes the coldest.
+    assert_eq!(lru.get("k0"), Some(0));
+    // Re-inserting a resident key at capacity evicts nothing.
+    lru.insert("k2".to_owned(), 22);
+    assert_eq!(lru.len(), crate::BOOTSTRAP_CACHE_CAPACITY);
+    assert_eq!(lru.get("k2"), Some(22));
+    // One new key evicts exactly the coldest entry, never the hot one.
+    lru.insert("new".to_owned(), 100);
+    assert_eq!(lru.len(), crate::BOOTSTRAP_CACHE_CAPACITY);
+    assert!(lru.contains("k0"));
+    assert!(!lru.contains("k1"));
+    assert!(lru.contains("new"));
+    assert_eq!(lru.get("missing"), None);
+}
+
+#[test]
+fn program_version_15_reads_v14_shaped_json_but_refuses_to_run_it() {
+    let program = crate::compile("function f() { return 1; } f();").expect("compile");
+    let mut raw = serde_json::to_value(&program).expect("serialize");
+    // Strip every Stage 8 field so the JSON looks like a VERSION 14 program.
+    if let Some(functions) = raw.get_mut("functions").and_then(Value::as_object_mut) {
+        for function in functions.values_mut() {
+            if let Some(obj) = function.as_object_mut() {
+                obj.remove("is_generator");
+            }
+        }
+    }
+    let current: crate::Program = serde_json::from_value(raw.clone()).expect("serde(default) fills is_generator");
+    assert!(current.functions.values().all(|f| !f.is_generator));
+    assert_eq!(current.version, crate::VERSION);
+    crate::Runtime::new(current, crate::ENTRY, Vec::new()).expect("current version runs");
+
+    raw["version"] = json!(crate::VERSION - 1);
+    let legacy: crate::Program = serde_json::from_value(raw).expect("v14 JSON deserializes");
+    let err = crate::Runtime::new(legacy, crate::ENTRY, Vec::new())
+        .err()
+        .expect("v14 program must be refused, not run with new opcodes");
+    assert!(format!("{err:#}").contains("unsupported program version"), "{err:#}");
+}

@@ -513,7 +513,8 @@ impl CadVm {
                 return Err(vm_err);
             }
         };
-        let boot_snapshot = cached_bootstrap_snapshot(module_name, bootstrap_js, &libs);
+        let boot_snapshot =
+            cached_bootstrap_snapshot(module_name, bootstrap_js, &libs, &self.config);
         let mut rt = match boot_snapshot {
             Ok(Some((snapshot, boot_obj_id))) => {
                 telemetry.compile_us = elapsed_us(compile_start);
@@ -593,6 +594,12 @@ impl CadVm {
                 return Err(vm_err);
             }
         };
+        // `CadVm` drives the user phase synchronously in memory and never
+        // persists the suspended `Runtime`, so the per-suspension full-heap
+        // compaction (meant for host snapshots) would cost O(host calls x heap)
+        // over the whole stdlib heap. Keep the pre-split policy: skip it and let
+        // the allocation-driven in-run collector bound the heap.
+        rt.set_skip_gc_on_suspend(true);
 
         let exec_start = Instant::now();
         let value = match Self::drive_runtime(&mut rt, &libs, host) {
@@ -630,16 +637,75 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn bootstrap_cache_key(
-    module_name: &str,
-    bootstrap_js: &str,
-    libs: &libraries::Libraries,
-) -> String {
+/// Process-wide bound on distinct bootstrap entries in each bootstrap cache.
+///
+/// A host normally registers one bootstrap (`cad_stdlib.js`) under one
+/// `CadVmConfig`, so a handful of entries covers every steady-state caller;
+/// the bound only keeps long-lived embedders that cycle through many
+/// bootstrap/config combinations from growing memory without limit.
+const BOOTSTRAP_CACHE_CAPACITY: usize = 8;
+
+/// Least-recently-used map shared by the bootstrap program and snapshot caches.
+///
+/// Evicting only the coldest entry (instead of clearing the whole map at
+/// capacity) keeps the hot `cad_stdlib.js` entry resident when a ninth key
+/// appears, so alternating callers cannot thrash every entry.
+struct BootstrapLru<V> {
+    tick: u64,
+    entries: BTreeMap<String, (u64, V)>,
+}
+
+impl<V: Clone> BootstrapLru<V> {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<V> {
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = tick;
+        Some(entry.1.clone())
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        self.tick = self.tick.saturating_add(1);
+        if !self.entries.contains_key(&key) && self.entries.len() >= BOOTSTRAP_CACHE_CAPACITY {
+            let coldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (tick, _))| *tick)
+                .map(|(k, _)| k.clone());
+            if let Some(coldest) = coldest {
+                self.entries.remove(&coldest);
+            }
+        }
+        self.entries.insert(key, (self.tick, value));
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Content digest of every input that determines a bootstrap cache entry.
+/// Each part is length-prefixed so adjacent parts can never alias.
+fn bootstrap_digest(parts: &[&[u8]], libs: &libraries::Libraries) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(module_name.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(bootstrap_js.as_bytes());
+    for part in parts.iter().copied() {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
     for (module, methods) in libs {
         hasher.update([0u8]);
         hasher.update(module.as_bytes());
@@ -653,102 +719,117 @@ fn bootstrap_cache_key(
     hex_lower(&hasher.finalize())
 }
 
+/// A finalized bootstrap `Runtime` and the id of the object it returned.
+type BootstrapSnapshot = (std::sync::Arc<Runtime>, heap::HeapId);
+
 /// Pre-warm pure bootstrap scripts (those that only `require(...)` registered
 /// libraries without issuing host tool/handle calls) into a reusable `Runtime`
 /// snapshot so each `eval_with_module_bootstrap` call clones the initialized
 /// heap instead of re-executing the entire stdlib.
+///
+/// The snapshot is built under the caller's own `CadVmConfig`, and every
+/// config field the bootstrap phase can observe (instruction budget, heap
+/// limit, `Math.random()` seed, `Date.now()`) is part of the key, so a warm
+/// clone is byte-for-byte the state a live bootstrap would have produced for
+/// that call, including the PRNG position the user phase continues from.
 fn cached_bootstrap_snapshot(
     module_name: &str,
     bootstrap_js: &str,
     libs: &libraries::Libraries,
-) -> anyhow::Result<Option<(std::sync::Arc<Runtime>, heap::HeapId)>> {
-    use std::sync::{Arc, Mutex, OnceLock};
-    type SnapshotCache = BTreeMap<String, Option<(Arc<Runtime>, heap::HeapId)>>;
-    static CACHE: OnceLock<Mutex<SnapshotCache>> = OnceLock::new();
+    config: &CadVmConfig,
+) -> anyhow::Result<Option<BootstrapSnapshot>> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<BootstrapLru<Option<BootstrapSnapshot>>>> = OnceLock::new();
 
-    let key = bootstrap_cache_key(module_name, bootstrap_js, libs);
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Ok(guard) = cache.lock() {
+    let budget = (config.max_instructions as u64).to_le_bytes();
+    let heap_limit = (config.max_heap_bytes as u64).to_le_bytes();
+    let seed = config.random_seed.to_le_bytes();
+    let now = config.fixed_now_ms.to_le_bytes();
+    let key = bootstrap_digest(
+        &[
+            b"snapshot".as_slice(),
+            module_name.as_bytes(),
+            bootstrap_js.as_bytes(),
+            budget.as_slice(),
+            heap_limit.as_slice(),
+            seed.as_slice(),
+            now.as_slice(),
+        ],
+        libs,
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(BootstrapLru::new()));
+    if let Ok(mut guard) = cache.lock() {
         if let Some(hit) = guard.get(&key) {
-            return Ok(hit.clone());
+            return Ok(hit);
         }
     }
 
+    // Only compile errors propagate: they are reported against the bootstrap
+    // source exactly as the live path would.
     let boot_program = cached_bootstrap_program(bootstrap_js, libs)?;
-    let cfg = CadVmConfig::default();
-    let mut rt = Runtime::new_with_config(boot_program, ENTRY, Vec::new(), &cfg)?;
+    let snapshot = build_bootstrap_snapshot(module_name, boot_program, libs, config);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, snapshot.clone());
+    }
+    Ok(snapshot)
+}
+
+/// Run a compiled bootstrap without a host. Any runtime-phase outcome that is
+/// not a clean pure return (init failure, uncaught throw, unknown library,
+/// stateful host call, unresolved promise, non-object result, finalize
+/// failure) yields `None`, so the caller falls back to live execution, which
+/// reports it with the same error classification, logs and telemetry as an
+/// uncached bootstrap instead of mislabelling it as a compile error.
+fn build_bootstrap_snapshot(
+    module_name: &str,
+    boot_program: Program,
+    libs: &libraries::Libraries,
+    config: &CadVmConfig,
+) -> Option<BootstrapSnapshot> {
+    let mut rt = Runtime::new_with_config(boot_program, ENTRY, Vec::new(), config).ok()?;
     rt.set_skip_gc_on_suspend(true);
     rt.set_retain_root_vm_value(true);
     let mut state = rt.start();
-    let snapshot = loop {
+    loop {
         match state {
             State::Returned(_) => {
-                let Some(boot_obj_id) = rt.take_root_vm_value_id() else {
-                    break None;
-                };
-                rt.finalize_bootstrap_snapshot(module_name, boot_obj_id)?;
-                break Some((Arc::new(rt), boot_obj_id));
+                let boot_obj_id = rt.take_root_vm_value_id()?;
+                rt.finalize_bootstrap_snapshot(module_name, boot_obj_id).ok()?;
+                return Some((std::sync::Arc::new(rt), boot_obj_id));
             }
             State::Action(action) => match action.kind {
                 ActionKind::Require { library } => {
-                    if let Some(methods) = libs.get(&library) {
-                        state = rt.provide_library(&library, methods.clone());
-                    } else {
-                        break None;
-                    }
+                    let methods = libs.get(&library)?;
+                    state = rt.provide_library(&library, methods.clone());
                 }
                 ActionKind::Tool { .. }
                 | ActionKind::HandleMethod { .. }
                 | ActionKind::Call { .. } => {
                     // Bootstrap depends on stateful host calls; fall back to live execution.
-                    break None;
+                    return None;
                 }
             },
-            State::Failed(_) | State::Waiting => break None,
+            State::Failed(_) | State::Waiting => return None,
         }
-    };
-
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 8 {
-            guard.clear();
-        }
-        guard.insert(key, snapshot.clone());
     }
-    Ok(snapshot)
 }
 
 fn cached_bootstrap_program(
     bootstrap_js: &str,
     libs: &libraries::Libraries,
 ) -> anyhow::Result<Program> {
-    use sha2::{Digest, Sha256};
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<BTreeMap<String, Program>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<BootstrapLru<Program>>> = OnceLock::new();
 
-    let mut hasher = Sha256::new();
-    hasher.update(bootstrap_js.as_bytes());
-    for (module, methods) in libs {
-        hasher.update([0u8]);
-        hasher.update(module.as_bytes());
-        for (k, v) in methods {
-            hasher.update([1u8]);
-            hasher.update(k.as_bytes());
-            hasher.update([2u8]);
-            hasher.update(v.as_bytes());
-        }
-    }
-    let key = hex_lower(&hasher.finalize());
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Ok(guard) = cache.lock() {
+    let key = bootstrap_digest(&[b"program".as_slice(), bootstrap_js.as_bytes()], libs);
+    let cache = CACHE.get_or_init(|| Mutex::new(BootstrapLru::new()));
+    if let Ok(mut guard) = cache.lock() {
         if let Some(prog) = guard.get(&key) {
-            return Ok(prog.clone());
+            return Ok(prog);
         }
     }
     let compiled = compile_with_libraries(bootstrap_js, libs.clone())?;
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 8 {
-            guard.clear();
-        }
         guard.insert(key, compiled.clone());
     }
     Ok(compiled)

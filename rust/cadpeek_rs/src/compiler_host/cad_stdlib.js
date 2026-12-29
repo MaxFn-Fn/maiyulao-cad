@@ -2,16 +2,15 @@
 // Loaded once per VM execution on the same Heap via `CadVm::eval_with_module_bootstrap`.
 const __native = require("__cad_native");
 // Only a traced run asks which line of the script draws each entity.
-// Detected lazily on first draw so bootstrap stays pure and cacheable.
+// Whether the run is traced is asked once, on the first draw, so the bootstrap
+// itself makes no host call and stays snapshot-cacheable. It is a property of
+// the run, never of where that first draw happens: a draw with no script line
+// (e.g. a bound method run from a promise job) records `null` and tracing
+// continues for every later draw, exactly as the eager check did.
 let __TRACE_LINES = null;
 function __maybeTraceLine(arr) {
-  if (__TRACE_LINES === false) return;
-  const line = __native.sourceLine();
-  if (__TRACE_LINES === null) {
-    __TRACE_LINES = line !== null;
-    if (!__TRACE_LINES) return;
-  }
-  arr.push(line);
+  if (__TRACE_LINES === null) __TRACE_LINES = __native.traceEnabled() === true;
+  if (__TRACE_LINES) arr.push(__native.sourceLine());
 }
 
 class CoachError extends Error {

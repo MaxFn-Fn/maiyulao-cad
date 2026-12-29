@@ -628,12 +628,17 @@ impl Runtime {
         self.logs.clear();
         self.log_bytes = 0;
         self.rejected_console = None;
-        self.skip_gc_on_suspend = false;
+        // `skip_gc_on_suspend` is the embedding host's GC policy, not
+        // bootstrap state, so it is deliberately left as the host set it.
         Ok(())
     }
 
     /// Mount `user_program` onto a finalized (or freshly cloned) bootstrap
-    /// `Runtime` with independent 1-based source locations and per-call limits.
+    /// `Runtime` with independent 1-based source locations and a fresh
+    /// per-call instruction budget. Heap limit, PRNG position and clock are
+    /// inherited from the bootstrap, which ran (or was snapshotted) under the
+    /// same `config`, so `Math.random()` continues exactly where the
+    /// bootstrap left it, as in an uncached run.
     pub(crate) fn mount_user_on_bootstrap(
         &mut self,
         module_name: &str,
@@ -702,10 +707,7 @@ impl Runtime {
         self.fuel = config.max_instructions;
         self.segment_limit = config.max_instructions;
         self.total_instructions = 0;
-        self.heap
-            .set_limits(config.max_heap_bytes, config.random_seed, config.fixed_now_ms);
         self.heap.reset_gc_runs();
-        self.skip_gc_on_suspend = false;
         Ok(())
     }
 

@@ -122,6 +122,7 @@ const NATIVE_METHODS: &[&str] = &[
     "exportXlsx",
     "dts",
     "sourceLine",
+    "traceEnabled",
 ];
 
 /// Execution options for `maiyulao-cad eval` and MCP `cad_eval`.
@@ -627,6 +628,8 @@ impl CadCompilerHost {
             "cubicToBulges" => geometry_ops::eval_cubic_to_bulges(args)
                 .map(HostReturn::Json)
                 .map_err(|e| e.to_string()),
+            // Run-level, so the stdlib can decide line tracing on its first draw.
+            "traceEnabled" => Ok(HostReturn::Json(json!(crate::cad_trace::is_enabled()))),
             "layoutLabels" => label_layout::eval_layout_labels(args)
                 .map(HostReturn::Json)
                 .map_err(|e| e.to_string()),
@@ -955,7 +958,7 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine") {
+        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "traceEnabled") {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }
