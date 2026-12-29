@@ -941,8 +941,9 @@ fn emit_text_js(
             } else {
                 0.0
             };
-            let rot_opt = match finite_parameter(m.rotation.to_degrees().rem_euclid(360.0)) {
-                Some(deg) if deg != 0.0 && deg < 360.0 => format!(", rotation: {}", fmt_num(deg)),
+            // A DWG MTEXT keeps its direction only in the X axis, so read the loaded baseline.
+            let rot_opt = match finite_parameter(cad_kernel::mtext_rotation_deg(m)) {
+                Some(deg) if deg != 0.0 => format!(", rotation: {}", fmt_num(deg)),
                 _ => String::new(),
             };
             let color_opt = options();
@@ -1805,7 +1806,7 @@ fn emit_single_entity(
                     "handle": handle, "type": "mtext", "layer": raw_layer,
                     "at": [m.insertion_point.x, m.insertion_point.y],
                     "value": m.value, "height": m.height, "width": m.rectangle_width,
-                    "rotation_deg": m.rotation.to_degrees(),
+                    "rotation_deg": cad_kernel::mtext_rotation_deg(m),
                 });
                 // A tilted MTEXT is refused by `emit_text_js`; its record keeps
                 // the stored values and carries its `normal`, like `curve_to_json`.
