@@ -718,15 +718,19 @@ struct OrientationOut<'a> {
     partial_runs: &'a mut usize,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Where a word sits: the placement a recovered or confirmed `TEXT` takes.
+struct WordPlacement<'a> {
+    layer: &'a str,
+    insert_at: [f64; 2],
+    word_h: f64,
+    rot_rad: f64,
+}
+
 fn record_partial(
     strokes: &[StrokePrim],
     global_idxs: &[usize],
     chars: &[MatchedChar],
-    layer: &str,
-    insert_at: [f64; 2],
-    word_h: f64,
-    rot_rad: f64,
+    place: &WordPlacement<'_>,
     out: &mut OrientationOut<'_>,
 ) {
     *out.partial_runs += 1;
@@ -747,10 +751,10 @@ fn record_partial(
         total_chars: chars.len(),
         coverage: matched as f64 / chars.len() as f64,
         partial: true,
-        layer: layer.to_owned(),
-        insert_at,
-        height: word_h,
-        rotation: rot_rad,
+        layer: place.layer.to_owned(),
+        insert_at: place.insert_at,
+        height: place.word_h,
+        rotation: place.rot_rad,
         bbox,
         stroke_count: global_idxs.len(),
         handles: global_idxs
@@ -847,7 +851,8 @@ fn run_orientation_pass(
             // All-or-nothing write-back: keep every original stroke of the word (visual output
             // unchanged) and reserve them so the other orientation cannot reinterpret them.
             used_strokes.extend(global_idxs.iter().copied());
-            record_partial(strokes, &global_idxs, &chars, layer, insert_at, word_h, rot_rad, out);
+            let place = WordPlacement { layer, insert_at, word_h, rot_rad };
+            record_partial(strokes, &global_idxs, &chars, &place, out);
             continue;
         }
         let cnt_2d = chars.iter().filter(|m| m.is_2d).count();
