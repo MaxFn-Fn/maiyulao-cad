@@ -1051,6 +1051,205 @@ fn generators_yield_star_finally_throw_and_async_generators_work() {
 }
 
 #[test]
+fn sync_generator_throw_without_local_handler_unwinds_to_the_resuming_caller() {
+    let vm = CadVm::default();
+    let res = vm
+        .eval(
+            r#"
+            function* boom() {
+                yield 1;
+                throw new Error("gen-fail");
+            }
+
+            // next() caller catches; the generator is completed afterwards.
+            const g = boom();
+            const first = g.next();
+            let caught = null;
+            try { g.next(); } catch (e) { caught = e.message; }
+            const afterCatch = g.next();
+            const afterCatchState = [afterCatch.value === undefined, afterCatch.done];
+
+            // for...of driver catches after consuming the yielded value.
+            const seen = [];
+            let forOf = null;
+            try { for (const v of boom()) seen.push(v); } catch (e) { forOf = e.message; }
+
+            // Spread driver catches.
+            let spread = null;
+            try { [...boom()]; } catch (e) { spread = e.message; }
+
+            // yield* without a handler: escapes the inner AND outer generator.
+            function* outerNoCatch() { yield* boom(); yield "never"; }
+            const o = outerNoCatch();
+            o.next();
+            let nested = null;
+            try { o.next(); } catch (e) { nested = e.message; }
+            const outerAfterNext = o.next();
+            const outerAfter = [outerAfterNext.value === undefined, outerAfterNext.done];
+
+            // yield* inside the outer generator's own try/catch keeps it alive.
+            function* outerCatch() {
+                try { yield* boom(); } catch (e) { yield "outer:" + e.message; }
+                yield "outer-done";
+            }
+            const recovered = [...outerCatch()];
+
+            // throw() injected at a yield with no handler propagates back out.
+            function* plain() { yield 1; yield 2; }
+            const p = plain();
+            p.next();
+            let injected = null;
+            try { p.throw("injected"); } catch (e) { injected = e; }
+            const plainAfterNext = p.next();
+            const plainAfter = [plainAfterNext.value === undefined, plainAfterNext.done];
+
+            // An async caller sees the generator's exception as a rejection.
+            async function viaAsync() {
+                const it = boom();
+                it.next();
+                it.next();
+                return "unreached";
+            }
+            let asyncCaught = null;
+            try { await viaAsync(); } catch (e) { asyncCaught = e.message; }
+            const viaThen = await viaAsync().then(() => "fulfilled", (e) => "rejected:" + e.message);
+
+            // An async function failing inside a generator body owns its own
+            // exception: it rejects its promise and the generator keeps going.
+            async function failing() { throw new Error("inner-async"); }
+            function* withAsync() {
+                const pending = failing();
+                yield pending;
+                yield "still-alive";
+            }
+            const w = withAsync();
+            const innerRejection = await w.next().value.catch((e) => e.message);
+            const alive = w.next();
+
+            // Async generators keep rejecting the pending request.
+            async function* agen() { yield 1; throw new Error("ag-fail"); }
+            const agSeen = [];
+            let agCaught = null;
+            try { for await (const v of agen()) agSeen.push(v); } catch (e) { agCaught = e.message; }
+
+            return {
+                first, caught, afterCatch: afterCatchState,
+                seen, forOf, spread,
+                nested, outerAfter, recovered,
+                injected, plainAfter,
+                asyncCaught, viaThen,
+                innerRejection, alive,
+                agSeen, agCaught,
+            };
+            "#,
+            &mut NoopHost,
+        )
+        .expect("generator exceptions must reach the caller's handlers");
+    assert_eq!(
+        res.value,
+        json!({
+            "first": { "value": 1, "done": false },
+            "caught": "gen-fail",
+            "afterCatch": [true, true],
+            "seen": [1],
+            "forOf": "gen-fail",
+            "spread": "gen-fail",
+            "nested": "gen-fail",
+            "outerAfter": [true, true],
+            "recovered": [1, "outer:gen-fail", "outer-done"],
+            "injected": "injected",
+            "plainAfter": [true, true],
+            "asyncCaught": "gen-fail",
+            "viaThen": "rejected:gen-fail",
+            "innerRejection": "inner-async",
+            "alive": { "value": "still-alive", "done": false },
+            "agSeen": [1],
+            "agCaught": "ag-fail",
+        })
+    );
+
+    // Negative: with no handler anywhere the program still fails, with the
+    // generator's own error class and message.
+    let err = vm
+        .eval(
+            r#"
+            function* broken() { yield 1; throw new RangeError("gen-unhandled"); }
+            const it = broken();
+            it.next();
+            it.next();
+            return "unreached";
+            "#,
+            &mut NoopHost,
+        )
+        .expect_err("an exception no frame handles must still fail the program");
+    assert_eq!(err.name, "RangeError");
+    assert!(err.message.contains("gen-unhandled"), "{err:?}");
+}
+
+#[test]
+fn typescript_enums_fold_constant_and_member_reference_initializers() {
+    let vm = CadVm::default();
+    let res = vm
+        .eval(
+            r#"
+            enum Shift { A = 1 << 1, B, C = ~A, D }
+            enum Perm {
+                None = 0, R = 1 << 2, W = 1 << 1, X = 1,
+                RW = R | W, RWX = RW | X, Alias = Perm.R, Br = Perm["W"], Next,
+            }
+            const W = 100;
+            enum Shadow { W = 2, Y = W + 1 }
+            enum Mixed {
+                Base = 10, Neg = -Base, Pow = 2 ** 10, Mod = -7 % 3, Ushr = -1 >>> 28,
+                Sh = 1 << 33, Div = Base / 4, Tpl = `v${Base}`, Cat = "a" + Base + 0.5,
+            }
+            enum Self { One = 1, Three = Self.One * 3 }
+            let calls = 0;
+            function seed(): number { calls++; return 40; }
+            enum Computed { A = seed(), B, C = A + B, D }
+            enum Runtime { Base = 3, Scaled = Math.max(Base, 2) * 2, Next }
+            enum NonFinite { Inf = 1 / 0, NegZero = -0, Nan = 0 / 0, AfterNeg = -1 >>> 0 }
+            return {
+                shift: [Shift.A, Shift.B, Shift.C, Shift.D, Shift[3], Shift[-3]],
+                perm: [Perm.RW, Perm.RWX, Perm.Alias, Perm.Br, Perm.Next, Perm[6], Perm[7]],
+                shadow: [Shadow.W, Shadow.Y, W],
+                mixed: [Mixed.Neg, Mixed.Pow, Mixed.Mod, Mixed.Ushr, Mixed.Sh, Mixed.Div,
+                        Mixed.Tpl, Mixed.Cat, Mixed["v10"] === undefined, Mixed[1024]],
+                self: [Self.Three, Self[3]],
+                computed: [Computed.A, Computed.B, Computed.C, Computed.D,
+                           Computed[40], Computed[82], calls],
+                runtime: [Runtime.Scaled, Runtime.Next, Runtime[7]],
+                nonFinite: [NonFinite.Inf > 1e308, 1 / NonFinite.NegZero === -1 / 0,
+                            NonFinite.Nan !== NonFinite.Nan, NonFinite.AfterNeg],
+            };
+            "#,
+            &mut NoopHost,
+        )
+        .expect("computed and referencing enum initializers must execute");
+    assert_eq!(
+        res.value,
+        json!({
+            "shift": [2, 3, -3, -2, "B", "C"],
+            "perm": [6, 7, 4, 2, 3, "RW", "RWX"],
+            "shadow": [2, 3, 100],
+            "mixed": [-10, 1024, -1, 15, 2, 2.5, "v10", "a100.5", true, "Pow"],
+            "self": [3, "Three"],
+            "computed": [40, 41, 81, 82, "A", "D", 1],
+            "runtime": [6, 7, "Next"],
+            "nonFinite": [true, true, true, 4294967295],
+        })
+    );
+
+    // Negative: a member without an initializer after a string member is
+    // TypeScript error 1061 and must not silently become 0.
+    let err = vm
+        .eval(r#"enum Bad { S = "s", T } return Bad.T;"#, &mut NoopHost)
+        .expect_err("an initializer-less member after a string member must fail");
+    assert_eq!(err.name, "SyntaxError");
+    assert!(err.message.contains("Enum member must have initializer: Bad.T"), "{err:?}");
+}
+
+#[test]
 fn loop_guard_persists_across_host_tool_suspensions() {
     let libs = BTreeMap::from([(
         "sys".to_owned(),

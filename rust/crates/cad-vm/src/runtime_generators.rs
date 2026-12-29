@@ -180,13 +180,28 @@ impl Runtime {
         }
     }
 
+    /// A throw that leaves the innermost generator body without meeting a
+    /// handler there completes that generator (its suspended frames can never
+    /// run again) and then keeps propagating like any other exception:
+    ///
+    /// - a synchronous generator unwinds into whoever drove it (`next()`,
+    ///   `throw()`, `for...of`, spread, `yield*` in an outer generator), so a
+    ///   caller's `try/catch`, an enclosing async function's promise, or an
+    ///   outer generator's own escape all see the original value;
+    /// - an asynchronous generator rejects the promise of the request it was
+    ///   serving and keeps draining its queue.
+    ///
+    /// Returns `true` only when the throw has been fully dispatched here.
+    /// A promise boundary (an async function or executor frame) above the
+    /// generator owns the exception first, so the escape stays out of it.
     pub(super) fn try_catch_generator_escape(&mut self, value: &VmValue, at: &Location) -> bool {
         let Some(boundary) = self.frames.iter().rposition(|f| f.generator.is_some()) else {
             return false;
         };
-        if self.frames[boundary..]
-            .iter()
-            .any(|f| !f.handlers.is_empty())
+        if self.frames[boundary..].iter().any(|f| !f.handlers.is_empty())
+            || self.frames[boundary + 1..]
+                .iter()
+                .any(|f| f.completion.is_some() || f.executor.is_some())
         {
             return false;
         }
@@ -211,8 +226,9 @@ impl Runtime {
             }
             return true;
         }
-        self.finished = true;
-        self.error = Some(self.error_report(value, at));
+        // Ordinary unwind from the frame that resumed the generator; the
+        // recursion re-enters this escape for an enclosing generator body.
+        self.throw(value.clone(), at);
         true
     }
 

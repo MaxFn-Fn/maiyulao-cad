@@ -7,7 +7,8 @@
 //!   `export type`, overloads, `this: T` parameters, type annotations, generics)
 //! - unwraps expression/target wrappers (`as`, `satisfies`, `!`, `<T>x`, `as const`, `fn<T>`)
 //! - lowers TS parameter properties (`constructor(public x: number, private y = 1)`)
-//! - lowers `enum` / `const enum` (numeric auto-increment + reverse mapping & string enums)
+//! - lowers `enum` / `const enum` (constant folding, auto-increment, member references,
+//!   reverse mapping for numeric/computed members & string enums)
 //! - lowers simple `namespace` blocks and ESM `export` / `export default` declarations.
 
 use swc_common::{DUMMY_SP, Span, Spanned, comments::SingleThreadedComments, sync::Lrc};
@@ -484,90 +485,371 @@ fn lower_stmt_decl(stmt: ast::Stmt) -> Option<ast::Stmt> {
     }
 }
 
-/// Lower `enum Foo { A, B = 5, C, D = "x" }` to an immediately-invoked closure
-/// initializing an object with auto-incrementing numeric members (with reverse
-/// mapping, matching TypeScript) and string members.
+/// A value TypeScript folds at compile time inside an enum body
+/// ("constant enum expression", TS handbook / checker `evaluate`).
+#[derive(Clone, Debug)]
+enum EnumConst {
+    Num(f64),
+    Str(String),
+}
+
+/// What the previous member left behind for an initializer-less successor.
+enum EnumPrev {
+    Const(EnumConst),
+    /// A computed member: its value only exists at runtime under this key.
+    Runtime(String),
+}
+
+/// Lower `enum E { A, B = 1 << 1, C, D = "x", RW = B | C, X = f() }` the way
+/// `tsc` emits it, as an immediately-invoked closure:
+///
+/// ```text
+/// const E = (() => {
+///     const E = {};          // `E.A` / `E["A"]` inside initializers
+///     let A, B, C, RW, X;    // bare member references inside initializers
+///     E[E["A"] = 0] = "A"; A = E["A"];
+///     E[E["B"] = 2] = "B"; B = E["B"];       // folded: 1 << 1
+///     E[E["C"] = 3] = "C"; C = E["C"];       // previous constant + 1
+///     E["D"] = "x";                          // strings are never reverse-mapped
+///     E[E["RW"] = 3] = "RW"; RW = E["RW"];   // folded through earlier members
+///     E["X"] = f(); if (typeof E["X"] !== "string") E[E["X"]] = "X"; X = E["X"];
+///     return E;
+/// })();
+/// ```
+///
+/// Constant initializers (numeric/string literals, templates, parentheses,
+/// unary `+ - ~`, binary `+ - * / % ** << >> >>> & | ^`, and references to
+/// earlier constant members by bare name, `E.A` or `E["A"]`) are folded with
+/// ECMAScript number semantics and inlined. A member without an initializer
+/// takes the previous constant + 1, or `E[prev] + 1` at runtime after a
+/// computed member; after a string member it is a TypeScript error
+/// ("Enum member must have initializer"), raised when the enum is evaluated.
 fn lower_enum_decl(decl: ast::TsEnumDecl) -> ast::Stmt {
     let span = decl.span;
-    let obj_name = "__ts_enum";
-    let mut stmts: Vec<ast::Stmt> = Vec::with_capacity(decl.members.len() + 2);
+    let enum_name = decl.id.sym.to_string();
+    let members: Vec<(String, Span, Option<Box<ast::Expr>>)> = decl
+        .members
+        .into_iter()
+        .map(|member| {
+            let key = match member.id {
+                ast::TsEnumMemberId::Ident(i) => i.sym.to_string(),
+                ast::TsEnumMemberId::Str(s) => s.value.to_string_lossy().into_owned(),
+            };
+            (key, member.span, member.init)
+        })
+        .collect();
+
+    let mut bindings: Vec<String> = Vec::new();
+    for (key, _, _) in &members {
+        if is_bindable_enum_member(key, &enum_name) && !bindings.contains(key) {
+            bindings.push(key.clone());
+        }
+    }
+
+    let mut stmts: Vec<ast::Stmt> = Vec::with_capacity(members.len() * 2 + 3);
     stmts.push(make_const_decl(
-        obj_name,
+        &enum_name,
         ast::Expr::Object(ast::ObjectLit {
             span,
             props: Vec::new(),
         }),
         span,
     ));
+    if !bindings.is_empty() {
+        stmts.push(make_let_decls(&bindings, span));
+    }
 
-    let mut next_num: Option<f64> = Some(0.0);
-    for member in decl.members {
-        let mspan = member.span;
-        let key_str = match member.id {
-            ast::TsEnumMemberId::Ident(i) => i.sym.to_string(),
-            ast::TsEnumMemberId::Str(s) => s.value.to_string_lossy().into_owned(),
-        };
-        let (val_expr, is_numeric) = match member.init {
-            Some(init) => {
-                if let Some(n) = eval_const_number(&init) {
-                    next_num = Some(n + 1.0);
-                    (*init, true)
-                } else {
-                    next_num = None;
-                    (*init, false)
+    let mut known: std::collections::HashMap<String, EnumConst> = std::collections::HashMap::new();
+    let mut prev: Option<EnumPrev> = None;
+    for (key, mspan, init) in members {
+        let member_ref = || enum_member_expr(&enum_name, &key, mspan);
+        let folded = match &init {
+            Some(init) => eval_enum_const(init, &known, &enum_name),
+            None => match &prev {
+                None => Some(EnumConst::Num(0.0)),
+                Some(EnumPrev::Const(EnumConst::Num(n))) => Some(EnumConst::Num(n + 1.0)),
+                Some(EnumPrev::Const(EnumConst::Str(_))) => {
+                    stmts.push(make_throw_syntax_error(
+                        &format!("Enum member must have initializer: {enum_name}.{key}"),
+                        mspan,
+                    ));
+                    break;
                 }
+                Some(EnumPrev::Runtime(_)) => None,
+            },
+        };
+        match folded {
+            Some(EnumConst::Num(n)) => {
+                // E[E["K"] = n] = "K"
+                let forward = make_assign(member_ref(), make_number_expr(n, mspan), mspan);
+                stmts.push(enum_reverse_mapping(&enum_name, forward, &key, mspan));
+                known.insert(key.clone(), EnumConst::Num(n));
+                prev = Some(EnumPrev::Const(EnumConst::Num(n)));
+            }
+            Some(EnumConst::Str(text)) => {
+                // E["K"] = "text"
+                stmts.push(make_expr_stmt(
+                    make_assign(member_ref(), make_str_expr(&text, mspan), mspan),
+                    mspan,
+                ));
+                known.insert(key.clone(), EnumConst::Str(text.clone()));
+                prev = Some(EnumPrev::Const(EnumConst::Str(text)));
             }
             None => {
-                let n = next_num.unwrap_or(0.0);
-                next_num = Some(n + 1.0);
-                (make_number_expr(n, mspan), true)
-            }
-        };
-
-        let key_lit = make_str_expr(&key_str, mspan);
-        let forward_assign = ast::Expr::Assign(ast::AssignExpr {
-            span: mspan,
-            op: ast::AssignOp::Assign,
-            left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr {
-                span: mspan,
-                obj: Box::new(make_ident_expr(obj_name, mspan)),
-                prop: ast::MemberProp::Computed(ast::ComputedPropName {
-                    span: mspan,
-                    expr: Box::new(key_lit.clone()),
-                }),
-            })),
-            right: Box::new(val_expr),
-        });
-
-        let expr = if is_numeric {
-            ast::Expr::Assign(ast::AssignExpr {
-                span: mspan,
-                op: ast::AssignOp::Assign,
-                left: ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(ast::MemberExpr {
-                    span: mspan,
-                    obj: Box::new(make_ident_expr(obj_name, mspan)),
-                    prop: ast::MemberProp::Computed(ast::ComputedPropName {
+                let value = match (init, &prev) {
+                    (Some(init), _) => *init,
+                    // E[prev] + 1 for a successor of a computed member.
+                    (None, Some(EnumPrev::Runtime(prev_key))) => ast::Expr::Bin(ast::BinExpr {
                         span: mspan,
-                        expr: Box::new(forward_assign),
+                        op: ast::BinaryOp::Add,
+                        left: Box::new(enum_member_expr(&enum_name, prev_key, mspan)),
+                        right: Box::new(make_number_expr(1.0, mspan)),
                     }),
-                })),
-                right: Box::new(key_lit),
-            })
-        } else {
-            forward_assign
-        };
-        stmts.push(ast::Stmt::Expr(ast::ExprStmt {
-            span: mspan,
-            expr: Box::new(expr),
-        }));
+                    (None, _) => unreachable!("only a computed predecessor leaves no constant"),
+                };
+                // E["K"] = value;
+                stmts.push(make_expr_stmt(make_assign(member_ref(), value, mspan), mspan));
+                // if (typeof E["K"] !== "string") E[E["K"]] = "K";
+                stmts.push(ast::Stmt::If(ast::IfStmt {
+                    span: mspan,
+                    test: Box::new(ast::Expr::Bin(ast::BinExpr {
+                        span: mspan,
+                        op: ast::BinaryOp::NotEqEq,
+                        left: Box::new(ast::Expr::Unary(ast::UnaryExpr {
+                            span: mspan,
+                            op: ast::UnaryOp::TypeOf,
+                            arg: Box::new(member_ref()),
+                        })),
+                        right: Box::new(make_str_expr("string", mspan)),
+                    })),
+                    cons: Box::new(enum_reverse_mapping(&enum_name, member_ref(), &key, mspan)),
+                    alt: None,
+                }));
+                known.remove(&key);
+                prev = Some(EnumPrev::Runtime(key.clone()));
+            }
+        }
+        if bindings.contains(&key) {
+            // K = E["K"]: later initializers may name this member directly.
+            stmts.push(make_expr_stmt(
+                make_assign(make_ident_expr(&key, mspan), member_ref(), mspan),
+                mspan,
+            ));
+        }
     }
 
     stmts.push(ast::Stmt::Return(ast::ReturnStmt {
         span,
-        arg: Some(Box::new(make_ident_expr(obj_name, span))),
+        arg: Some(Box::new(make_ident_expr(&enum_name, span))),
     }));
     let iife = make_iife(stmts, span);
-    make_const_decl(&decl.id.sym, iife, span)
+    make_const_decl(&enum_name, iife, span)
+}
+
+/// A member name an initializer can refer to as a bare identifier. The enum's
+/// own name stays bound to the enum object; reserved words (legal as enum
+/// member names, never as bindings), names strict code may not rebind, and
+/// the global value properties are left to `E.name` / `E["name"]` access.
+fn is_bindable_enum_member(key: &str, enum_name: &str) -> bool {
+    const NOT_BINDABLE: &[&str] = &[
+        "await", "break", "case", "catch", "class", "const", "continue", "debugger",
+        "default", "delete", "do", "else", "enum", "export", "extends", "false",
+        "finally", "for", "function", "if", "import", "in", "instanceof", "new",
+        "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof",
+        "var", "void", "while", "with", "yield", "let", "static", "implements",
+        "interface", "package", "private", "protected", "public", "eval", "arguments",
+        "undefined", "NaN", "Infinity",
+    ];
+    let mut chars = key.chars();
+    let starts = chars
+        .next()
+        .is_some_and(|c| c == '_' || c == '$' || c.is_alphabetic());
+    starts
+        && chars.all(|c| c == '_' || c == '$' || c.is_alphanumeric())
+        && key != enum_name
+        && !NOT_BINDABLE.contains(&key)
+}
+
+/// Fold a TypeScript constant enum expression with ECMAScript semantics, or
+/// `None` when the initializer must be evaluated at runtime.
+fn eval_enum_const(
+    expr: &ast::Expr,
+    known: &std::collections::HashMap<String, EnumConst>,
+    enum_name: &str,
+) -> Option<EnumConst> {
+    let eval = |e: &ast::Expr| eval_enum_const(e, known, enum_name);
+    match expr {
+        ast::Expr::Lit(ast::Lit::Num(n)) => Some(EnumConst::Num(n.value)),
+        ast::Expr::Lit(ast::Lit::Str(s)) => s.value.as_str().map(|t| EnumConst::Str(t.to_owned())),
+        ast::Expr::Tpl(tpl) => {
+            let mut out = String::new();
+            for (i, quasi) in tpl.quasis.iter().enumerate() {
+                out.push_str(quasi.cooked.as_ref()?.as_str()?);
+                if let Some(part) = tpl.exprs.get(i) {
+                    match eval(&**part)? {
+                        EnumConst::Num(n) => out.push_str(&crate::js_value::number_to_string(n)),
+                        EnumConst::Str(text) => out.push_str(&text),
+                    }
+                }
+            }
+            Some(EnumConst::Str(out))
+        }
+        ast::Expr::Paren(p) => eval(&*p.expr),
+        ast::Expr::TsAs(n) => eval(&*n.expr),
+        ast::Expr::TsSatisfies(n) => eval(&*n.expr),
+        ast::Expr::TsNonNull(n) => eval(&*n.expr),
+        ast::Expr::TsTypeAssertion(n) => eval(&*n.expr),
+        ast::Expr::TsConstAssertion(n) => eval(&*n.expr),
+        ast::Expr::Ident(i) => known.get(&i.sym.to_string()).cloned(),
+        ast::Expr::Member(m) => {
+            let ast::Expr::Ident(obj) = &*m.obj else {
+                return None;
+            };
+            if obj.sym != *enum_name {
+                return None;
+            }
+            let name = match &m.prop {
+                ast::MemberProp::Ident(name) => name.sym.to_string(),
+                ast::MemberProp::Computed(c) => match eval(&*c.expr)? {
+                    EnumConst::Str(text) => text,
+                    EnumConst::Num(_) => return None,
+                },
+                _ => return None,
+            };
+            known.get(&name).cloned()
+        }
+        ast::Expr::Unary(u) => {
+            let EnumConst::Num(n) = eval(&*u.arg)? else {
+                return None;
+            };
+            match u.op {
+                ast::UnaryOp::Plus => Some(EnumConst::Num(n)),
+                ast::UnaryOp::Minus => Some(EnumConst::Num(-n)),
+                ast::UnaryOp::Tilde => Some(EnumConst::Num(!crate::vm_eval::to_int32(n) as f64)),
+                _ => None,
+            }
+        }
+        ast::Expr::Bin(b) => {
+            let left = eval(&*b.left)?;
+            let right = eval(&*b.right)?;
+            let (a, c) = match (left, right) {
+                (EnumConst::Num(a), EnumConst::Num(c)) => (a, c),
+                (left, right) if b.op == ast::BinaryOp::Add => {
+                    let text = |v: EnumConst| match v {
+                        EnumConst::Num(n) => crate::js_value::number_to_string(n),
+                        EnumConst::Str(text) => text,
+                    };
+                    return Some(EnumConst::Str(text(left) + &text(right)));
+                }
+                _ => return None,
+            };
+            let shift = crate::vm_eval::to_uint32(c) & 31;
+            let i32_of = crate::vm_eval::to_int32;
+            Some(EnumConst::Num(match b.op {
+                ast::BinaryOp::Add => a + c,
+                ast::BinaryOp::Sub => a - c,
+                ast::BinaryOp::Mul => a * c,
+                ast::BinaryOp::Div => a / c,
+                ast::BinaryOp::Mod => a % c,
+                ast::BinaryOp::Exp => crate::js_methods::js_pow(a, c),
+                ast::BinaryOp::BitAnd => (i32_of(a) & i32_of(c)) as f64,
+                ast::BinaryOp::BitOr => (i32_of(a) | i32_of(c)) as f64,
+                ast::BinaryOp::BitXor => (i32_of(a) ^ i32_of(c)) as f64,
+                ast::BinaryOp::LShift => i32_of(a).wrapping_shl(shift) as f64,
+                ast::BinaryOp::RShift => (i32_of(a) >> shift) as f64,
+                ast::BinaryOp::ZeroFillRShift => (crate::vm_eval::to_uint32(a) >> shift) as f64,
+                _ => return None,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// `E[value] = "key"`: the reverse (value to name) mapping of a member.
+fn enum_reverse_mapping(enum_name: &str, value: ast::Expr, key: &str, span: Span) -> ast::Stmt {
+    let reverse = ast::Expr::Member(ast::MemberExpr {
+        span,
+        obj: Box::new(make_ident_expr(enum_name, span)),
+        prop: ast::MemberProp::Computed(ast::ComputedPropName {
+            span,
+            expr: Box::new(value),
+        }),
+    });
+    make_expr_stmt(make_assign(reverse, make_str_expr(key, span), span), span)
+}
+
+/// `E["key"]`
+fn enum_member_expr(enum_name: &str, key: &str, span: Span) -> ast::Expr {
+    ast::Expr::Member(ast::MemberExpr {
+        span,
+        obj: Box::new(make_ident_expr(enum_name, span)),
+        prop: ast::MemberProp::Computed(ast::ComputedPropName {
+            span,
+            expr: Box::new(make_str_expr(key, span)),
+        }),
+    })
+}
+
+fn make_assign(target: ast::Expr, value: ast::Expr, span: Span) -> ast::Expr {
+    let left = match target {
+        ast::Expr::Member(m) => ast::SimpleAssignTarget::Member(m),
+        ast::Expr::Ident(i) => ast::SimpleAssignTarget::Ident(ast::BindingIdent {
+            id: i,
+            type_ann: None,
+        }),
+        _ => unreachable!("enum lowering only assigns members and identifiers"),
+    };
+    ast::Expr::Assign(ast::AssignExpr {
+        span,
+        op: ast::AssignOp::Assign,
+        left: ast::AssignTarget::Simple(left),
+        right: Box::new(value),
+    })
+}
+
+fn make_expr_stmt(expr: ast::Expr, span: Span) -> ast::Stmt {
+    ast::Stmt::Expr(ast::ExprStmt {
+        span,
+        expr: Box::new(expr),
+    })
+}
+
+fn make_let_decls(names: &[String], span: Span) -> ast::Stmt {
+    ast::Stmt::Decl(ast::Decl::Var(Box::new(ast::VarDecl {
+        span,
+        ctxt: Default::default(),
+        kind: ast::VarDeclKind::Let,
+        declare: false,
+        decls: names
+            .iter()
+            .map(|name| ast::VarDeclarator {
+                span,
+                name: ast::Pat::Ident(ast::BindingIdent {
+                    id: ast::Ident::new_no_ctxt(name.as_str().into(), span),
+                    type_ann: None,
+                }),
+                init: None,
+                definite: false,
+            })
+            .collect(),
+    })))
+}
+
+/// `throw new SyntaxError(message)`
+fn make_throw_syntax_error(message: &str, span: Span) -> ast::Stmt {
+    ast::Stmt::Throw(ast::ThrowStmt {
+        span,
+        arg: Box::new(ast::Expr::New(ast::NewExpr {
+            span,
+            ctxt: Default::default(),
+            callee: Box::new(make_ident_expr("SyntaxError", span)),
+            args: Some(vec![ast::ExprOrSpread {
+                spread: None,
+                expr: Box::new(make_str_expr(message, span)),
+            }]),
+            type_args: None,
+        })),
+    })
 }
 
 /// Lower simple `namespace Foo { export const x = 1; export function f() {} }`
@@ -917,16 +1199,6 @@ fn find_super_call_stmt_index(stmts: &[ast::Stmt]) -> Option<usize> {
     })
 }
 
-fn eval_const_number(expr: &ast::Expr) -> Option<f64> {
-    match expr {
-        ast::Expr::Lit(ast::Lit::Num(n)) => Some(n.value),
-        ast::Expr::Paren(p) => eval_const_number(&p.expr),
-        ast::Expr::Unary(u) if u.op == ast::UnaryOp::Minus => eval_const_number(&u.arg).map(|n| -n),
-        ast::Expr::Unary(u) if u.op == ast::UnaryOp::Plus => eval_const_number(&u.arg),
-        _ => None,
-    }
-}
-
 fn collect_pat_ident_names(pat: &ast::Pat, out: &mut std::collections::BTreeSet<String>) {
     match pat {
         ast::Pat::Ident(i) => {
@@ -967,22 +1239,36 @@ fn make_str_expr(value: &str, span: Span) -> ast::Expr {
 }
 
 fn make_number_expr(value: f64, span: Span) -> ast::Expr {
-    if value < 0.0 {
-        ast::Expr::Unary(ast::UnaryExpr {
-            span,
-            op: ast::UnaryOp::Minus,
-            arg: Box::new(ast::Expr::Lit(ast::Lit::Num(ast::Number {
-                span,
-                value: -value,
-                raw: None,
-            }))),
-        })
-    } else {
+    let lit = |value: f64| {
         ast::Expr::Lit(ast::Lit::Num(ast::Number {
             span,
             value,
             raw: None,
         }))
+    };
+    if !value.is_finite() {
+        // Literals must stay finite: spell NaN / ±Infinity as 0/0 and ±1/0.
+        let numerator = if value.is_nan() {
+            0.0
+        } else {
+            value.signum()
+        };
+        return ast::Expr::Bin(ast::BinExpr {
+            span,
+            op: ast::BinaryOp::Div,
+            left: Box::new(make_number_expr(numerator, span)),
+            right: Box::new(lit(0.0)),
+        });
+    }
+    if value.is_sign_negative() {
+        // Also keeps -0 distinct from 0.
+        ast::Expr::Unary(ast::UnaryExpr {
+            span,
+            op: ast::UnaryOp::Minus,
+            arg: Box::new(lit(-value)),
+        })
+    } else {
+        lit(value)
     }
 }
 
