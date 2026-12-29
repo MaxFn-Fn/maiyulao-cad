@@ -403,6 +403,33 @@ fn parse_polygon_object(
     Ok(OverlayPolygon { exterior, holes })
 }
 
+/// The style that fills `boundary_loops`. `boundary_style` wins over `pattern.style`: it is
+/// set when the loops are already the resolved fill (a viewport clip), whose holes the
+/// authored style would read as boundaries again. `None` for a legacy object with neither.
+fn hatch_loops_style(
+    hatch_obj: &serde_json::Map<String, Value>,
+    label: &str,
+) -> Result<Option<acadrust::entities::HatchStyleType>, CadError> {
+    use acadrust::entities::HatchStyleType;
+    let parse = |s: &str| {
+        [HatchStyleType::Normal, HatchStyleType::Outer, HatchStyleType::Ignore]
+            .into_iter()
+            .find(|&style| s.eq_ignore_ascii_case(crate::entity_geom::hatch::hatch_style_name(style)))
+    };
+    if let Some(v) = hatch_obj.get("boundary_style").filter(|v| !v.is_null()) {
+        return v.as_str().and_then(parse).map(Some).ok_or_else(|| {
+            CadError::invalid_args(format!(
+                "{label}.hatch.boundary_style must be \"Normal\", \"Outer\" or \"Ignore\", got {v}"
+            ))
+        });
+    }
+    Ok(hatch_obj
+        .get("pattern")
+        .and_then(|p| p.get("style"))
+        .and_then(Value::as_str)
+        .and_then(parse))
+}
+
 fn polygons_from_hatch_obj(
     hatch_obj: &serde_json::Map<String, Value>,
     label: &str,
@@ -413,6 +440,10 @@ fn polygons_from_hatch_obj(
         .ok_or_else(|| {
             CadError::invalid_args(format!("{label}.hatch must contain a 'boundary_loops' array"))
         })?;
+    // Roles describe geometric nesting, independent of which loops actually
+    // bound the fill. Keep role/parent parsing for legacy objects without a style.
+    let style = hatch_loops_style(hatch_obj, label)?;
+    let mut rings = Vec::new();
     let mut holes_by_parent: std::collections::HashMap<u64, Vec<Vec<[f64; 2]>>> =
         std::collections::HashMap::new();
     let mut positive: Vec<(Option<u64>, Vec<[f64; 2]>)> = Vec::new();
@@ -427,6 +458,10 @@ fn polygons_from_hatch_obj(
         if ring.len() < 3 {
             continue;
         }
+        if style.is_some() {
+            rings.push(std::borrow::Cow::Owned(ring));
+            continue;
+        }
         let role = lp.get("role").and_then(Value::as_str).unwrap_or("outer");
         if role == "hole" {
             if let Some(pid) = lp.get("parent_index").and_then(Value::as_u64) {
@@ -436,6 +471,9 @@ fn polygons_from_hatch_obj(
             let idx = lp.get("index").and_then(Value::as_u64);
             positive.push((idx, ring));
         }
+    }
+    if let Some(style) = style {
+        return crate::scene_ir::hatch_fill_polygons(rings, style);
     }
     Ok(positive
         .into_iter()
