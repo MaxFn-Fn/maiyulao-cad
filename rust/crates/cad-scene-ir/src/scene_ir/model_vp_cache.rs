@@ -825,10 +825,14 @@ fn conservative_attrib_bounds(
     if !extend_bb(&mut bb, ix, iy) {
         return ConservativeBounds::Unbounded;
     }
-    if att.alignment_point.x.is_finite()
+    // Group 11 is part of the text whenever the justification stores it (the anchor,
+    // or the end of an Aligned/Fit baseline), including at the block origin. Scene
+    // geometry anchors at any finite XY there, so a non-finite elevation leaves the
+    // text unbounded rather than dropping the point it is drawn at.
+    if crate::geometry_core::attrib_justification(att.horizontal_alignment, att.vertical_alignment)
+        .stores_alignment_point
+        && att.alignment_point.x.is_finite()
         && att.alignment_point.y.is_finite()
-        && att.alignment_point.z.is_finite()
-        && (att.alignment_point.x.abs() > 1e-9 || att.alignment_point.y.abs() > 1e-9)
     {
         let (ax, ay) = ocs.apply_xyz_xy(
             att.alignment_point.x,
@@ -2560,6 +2564,58 @@ mod bounds_3d_tests {
                 subpixel: None,
             },
         ));
+    }
+
+    #[test]
+    fn justified_attrib_bounds_keep_an_origin_group_11_932() {
+        use acadrust::entities::{
+            AttributeEntity, HorizontalAlignment as H, VerticalAlignment as V,
+        };
+        let mut att = AttributeEntity::simple("TAG", "A");
+        att.height = 1.0;
+        att.width_factor = 1.0;
+        // A cached group 10 far from the anchor, e.g. a value edited by an older writer.
+        att.insertion_point = Vector3::new(1e6, -1e6, 0.0);
+        att.alignment_point = Vector3::ZERO;
+        let contains_origin = |att: &AttributeEntity| match conservative_attrib_bounds(
+            att,
+            &Mat4::IDENTITY,
+        ) {
+            ConservativeBounds::Finite([x0, y0, x1, y1]) => {
+                x0 <= 0.0 && y0 <= 0.0 && x1 >= 0.0 && y1 >= 0.0
+            }
+            other => panic!("expected finite bounds, got {other:?}"),
+        };
+        for (h, v) in [
+            (H::Center, V::Baseline),
+            (H::Center, V::Middle),
+            (H::Middle, V::Baseline),
+            (H::Right, V::Top),
+            (H::Left, V::Bottom),
+            (H::Left, V::Middle),
+            (H::Left, V::Top),
+            // Aligned and Fit end their baseline at group 11.
+            (H::Aligned, V::Baseline),
+            (H::Fit, V::Baseline),
+        ] {
+            att.set_alignment(h, v);
+            assert!(contains_origin(&att), "{h:?} {v:?} must keep its group 11");
+        }
+        // Left/Baseline stores no group 11, so the origin is not part of the text.
+        att.set_alignment(H::Left, V::Baseline);
+        assert!(!contains_origin(&att));
+        // A non-finite group 11 is not drawn; scene geometry falls back to group 10.
+        att.set_alignment(H::Right, V::Baseline);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            att.alignment_point = Vector3::new(bad, 0.0, 0.0);
+            assert!(!contains_origin(&att), "{bad}");
+        }
+        // A non-finite elevation under a drawn anchor must never be culled.
+        att.alignment_point = Vector3::new(0.0, 0.0, f64::NAN);
+        assert_eq!(
+            conservative_attrib_bounds(&att, &Mat4::IDENTITY),
+            ConservativeBounds::Unbounded
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use super::{properties::check_text, transforms::validate_placement};
 use crate::expander::{as_insert_mut, resolve_insert_block};
 use acadrust::{
-    entities::{AttributeDefinition, AttributeEntity, HorizontalAlignment, Insert},
+    entities::{AttributeDefinition, AttributeEntity, Insert},
     objects::ObjectType,
     CadDocument, EntityType, Handle, Vector3,
 };
@@ -40,17 +40,19 @@ pub(super) fn fresh_identity(doc: &mut CadDocument, ins: &mut Insert) {
     ins.seqend_handle = ins.has_attributes().then(|| doc.allocate_handle());
 }
 
-/// Share of the baseline advance between group 10 and group 11 (DXF 72).
-/// Center (1) and Middle (4) put group 11 halfway along the text, Right (2)
-/// at its end. Left keeps group 10 as the anchor, and Aligned (3) and Fit (5)
-/// change height or width factor instead, so none of those has a start to
-/// shift when only the value changes.
-fn anchor_fraction(alignment: HorizontalAlignment) -> Option<f64> {
-    match alignment {
-        HorizontalAlignment::Center | HorizontalAlignment::Middle => Some(0.5),
-        HorizontalAlignment::Right => Some(1.),
-        _ => None,
-    }
+/// Share of the baseline advance between group 10 and group 11, from the same
+/// justification rule the preview and scene geometry place the text by. Center
+/// (72 = 1) and Middle (4) put group 11 halfway along the text, Right (2) at its
+/// end. Left anchors at the start of the text whatever group 73 says, and
+/// Aligned (3) and Fit (5) change height or width factor instead, so none of
+/// those has a start to shift when only the value changes.
+fn anchor_fraction(attr: &AttributeEntity) -> Option<f64> {
+    let justification = crate::geometry_core::attrib_justification(
+        attr.horizontal_alignment,
+        attr.vertical_alignment,
+    );
+    (justification.anchor_is_alignment_point && justification.align_x > 0.)
+        .then_some(justification.align_x)
 }
 
 /// Group 11 is the anchor, but a DWG reader may draw from the cached group 10
@@ -58,7 +60,7 @@ fn anchor_fraction(alignment: HorizontalAlignment) -> Option<f64> {
 /// The original offset carries the drawing's own font scale and handedness.
 fn anchored_start(doc: &CadDocument, attr: &AttributeEntity, old: &str, new: &str) -> Vector3 {
     let start = attr.insertion_point;
-    let fraction = match anchor_fraction(attr.horizontal_alignment) {
+    let fraction = match anchor_fraction(attr) {
         Some(fraction) if old != new && !attr.is_multiline && attr.embedded_mtext.is_none() => {
             fraction
         }
@@ -139,7 +141,7 @@ fn template_starts(doc: &CadDocument, ins: &Insert, values: &Values) -> BTreeMap
     let targets: BTreeMap<_, _> = ins
         .attributes
         .iter()
-        .filter(|a| anchor_fraction(a.horizontal_alignment).is_some())
+        .filter(|a| anchor_fraction(a).is_some())
         .filter_map(|a| {
             let tag = a.tag.to_uppercase();
             let new = values.get(&tag)?;
@@ -459,6 +461,54 @@ pub(super) fn updated_in_place(
 mod tests {
     use super::*;
     use crate::writeback::near;
+    use acadrust::entities::{HorizontalAlignment, VerticalAlignment};
+
+    #[test]
+    fn left_attribute_keeps_its_start_for_every_vertical_justification() {
+        let doc = CadDocument::new();
+        let mut a = AttributeEntity::simple("TAG", "AA");
+        a.insertion_point = Vector3::new(0., -3., 0.);
+        a.alignment_point = Vector3::ZERO;
+        // Left anchors at the start of the text, so group 11 at the block origin
+        // only carries the vertical offset and a new value cannot move group 10.
+        for vertical in [
+            VerticalAlignment::Baseline,
+            VerticalAlignment::Bottom,
+            VerticalAlignment::Middle,
+            VerticalAlignment::Top,
+        ] {
+            a.set_alignment(HorizontalAlignment::Left, vertical);
+            assert_eq!(anchor_fraction(&a), None, "{vertical:?}");
+            assert_eq!(anchored_start(&doc, &a, "AA", "AAAAAAAA"), a.insertion_point);
+        }
+    }
+
+    #[test]
+    fn middle_attribute_shifts_by_half_the_advance_whatever_group_73_says() {
+        let doc = CadDocument::new();
+        for vertical in [VerticalAlignment::Baseline, VerticalAlignment::Top] {
+            let mut a = AttributeEntity::simple("TAG", "AA");
+            a.set_alignment(HorizontalAlignment::Middle, vertical);
+            a.insertion_point = Vector3::new(-8., -2., 0.);
+            a.alignment_point = Vector3::ZERO;
+            assert_eq!(anchor_fraction(&a), Some(0.5), "{vertical:?}");
+            replace_value(&doc, &mut a, "AAAA".into(), None);
+            assert!(near(a.insertion_point, Vector3::new(-16., -2., 0.)), "{vertical:?}");
+            assert_eq!(a.alignment_point, Vector3::ZERO);
+        }
+    }
+
+    #[test]
+    fn right_attribute_far_from_the_origin_keeps_full_precision() {
+        let doc = CadDocument::new();
+        let mut a = AttributeEntity::simple("TAG", "AA");
+        a.horizontal_alignment = HorizontalAlignment::Right;
+        a.insertion_point = Vector3::new(1e9 - 16., 1e9, 0.);
+        a.alignment_point = Vector3::new(1e9, 1e9, 0.);
+        replace_value(&doc, &mut a, "A".into(), None);
+        assert!(near(a.insertion_point, Vector3::new(1e9 - 8., 1e9, 0.)));
+        assert_eq!(a.alignment_point, Vector3::new(1e9, 1e9, 0.));
+    }
 
     #[test]
     fn centered_attribute_rotates_along_the_text_baseline_only() {

@@ -775,9 +775,50 @@ pub fn mtext_value_corners_2d(
     Some([(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| (ox + x * cr - y * sr, oy + x * sr + y * cr)))
 }
 
+/// Where a single-line ATTRIB or ATTDEF sits relative to its anchor, from its DXF
+/// justification (group 72 horizontal, group 73 vertical).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttribJustification {
+    /// Share of the text advance before the anchor: 0 for Left, Aligned and Fit,
+    /// 0.5 for Center and Middle, 1 for Right.
+    pub align_x: f64,
+    /// Share of the text height below the anchor: 1 for Top, 0.5 for Middle (both
+    /// 73 = 2 and 72 = 4), 0 for Baseline and Bottom.
+    pub align_y: f64,
+    /// Group 11 holds a point: every justification other than Left/Baseline.
+    pub stores_alignment_point: bool,
+    /// Group 11 is the anchor the text is placed by. Aligned and Fit store group 11
+    /// as the end of the baseline, so their text still starts at group 10.
+    pub anchor_is_alignment_point: bool,
+}
+
+/// The single DXF justification rule shared by preview, scene geometry, viewport
+/// bounds and `cad.edit`. A finite group 11 is the anchor whenever this says so, at
+/// the block origin too: the origin is a real coordinate, not a missing point.
+pub fn attrib_justification(
+    horizontal: acadrust::entities::HorizontalAlignment,
+    vertical: acadrust::entities::VerticalAlignment,
+) -> AttribJustification {
+    use acadrust::entities::{HorizontalAlignment as H, VerticalAlignment as V};
+    let stores_alignment_point = horizontal != H::Left || vertical != V::Baseline;
+    let v_share = match vertical {
+        V::Top => 1.0,
+        V::Middle => 0.5,
+        V::Baseline | V::Bottom => 0.0,
+    };
+    let (align_x, align_y, anchor_is_alignment_point) = match horizontal {
+        H::Left => (0.0, v_share, stores_alignment_point),
+        H::Center => (0.5, v_share, true),
+        H::Right => (1.0, v_share, true),
+        H::Middle => (0.5, 0.5, true),
+        H::Aligned | H::Fit => (0.0, 0.0, false),
+    };
+    AttribJustification { align_x, align_y, stores_alignment_point, anchor_is_alignment_point }
+}
+
 pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
-    let use_align = (att.horizontal_alignment != acadrust::entities::HorizontalAlignment::Left
-        || att.vertical_alignment != acadrust::entities::VerticalAlignment::Baseline)
+    let use_align = attrib_justification(att.horizontal_alignment, att.vertical_alignment)
+        .anchor_is_alignment_point
         && att.alignment_point.x.is_finite()
         && att.alignment_point.y.is_finite();
     let pt = if use_align {
@@ -826,18 +867,17 @@ pub fn attrib_visual_corners_2d_with_font(
         return None;
     }
     let h = att.height.abs().max(1e-12);
-    let w = estimate_cad_text_width(trimmed, h, att.width_factor).max(h * 0.25);
-    let align_x = match att.horizontal_alignment {
-        acadrust::entities::HorizontalAlignment::Center
-        | acadrust::entities::HorizontalAlignment::Middle => 0.5,
-        acadrust::entities::HorizontalAlignment::Right => 1.0,
-        _ => 0.0,
-    };
-    let align_y = match att.vertical_alignment {
-        acadrust::entities::VerticalAlignment::Top => 1.0,
-        acadrust::entities::VerticalAlignment::Middle => 0.5,
-        _ => 0.0,
-    };
+    let justification = attrib_justification(att.horizontal_alignment, att.vertical_alignment);
+    let (align_x, align_y) = (justification.align_x, justification.align_y);
+    // Aligned and Fit fit the text between group 10 and group 11.
+    let fitted = (justification.stores_alignment_point && !justification.anchor_is_alignment_point)
+        .then(|| {
+            (att.alignment_point.x - att.insertion_point.x)
+                .hypot(att.alignment_point.y - att.insertion_point.y)
+        })
+        .filter(|span| span.is_finite() && *span > 0.0);
+    let w = fitted
+        .unwrap_or_else(|| estimate_cad_text_width(trimmed, h, att.width_factor).max(h * 0.25));
     let (ox, oy) = attrib_anchor_xy(att);
     let lx0 = -align_x * w;
     let lx1 = (1.0 - align_x) * w;
@@ -3440,5 +3480,106 @@ mod bbox_dict_contract_tests {
         let b = BBoxDict::from_bounds(-0.0, -0.0, 10.0, 10.0);
         assert_eq!(b.xmin.to_bits(), 0.0_f64.to_bits(), "no signed zero in JSON");
         assert_eq!(b.ymin.to_bits(), 0.0_f64.to_bits(), "no signed zero in JSON");
+    }
+}
+
+#[cfg(test)]
+mod attrib_justification_tests {
+    //! #932: one DXF 72/73 rule decides where preview, scene geometry, viewport bounds and
+    //! `cad.edit` anchor a single-line ATTRIB, and a group 11 at the origin is a real point.
+    use super::*;
+    use acadrust::entities::{AttributeEntity, HorizontalAlignment as H, VerticalAlignment as V};
+    use acadrust::types::Vector3;
+
+    const VERTICAL: [V; 4] = [V::Baseline, V::Bottom, V::Middle, V::Top];
+
+    fn same(a: (f64, f64), b: (f64, f64)) -> bool {
+        let tol = |x: f64| f64::EPSILON * 8.0 * (1.0 + x.abs());
+        (a.0 - b.0).abs() <= tol(b.0) && (a.1 - b.1).abs() <= tol(b.1)
+    }
+
+    #[test]
+    fn every_dxf_justification_has_one_anchor_rule() {
+        for v in VERTICAL {
+            let share = match v {
+                V::Top => 1.0,
+                V::Middle => 0.5,
+                V::Baseline | V::Bottom => 0.0,
+            };
+            let left = attrib_justification(H::Left, v);
+            assert_eq!(left.stores_alignment_point, v != V::Baseline, "{v:?}");
+            assert_eq!(left.anchor_is_alignment_point, v != V::Baseline, "{v:?}");
+            assert_eq!((left.align_x, left.align_y), (0.0, share), "{v:?}");
+            for (h, x) in [(H::Center, 0.5), (H::Right, 1.0)] {
+                let j = attrib_justification(h, v);
+                assert!(j.stores_alignment_point && j.anchor_is_alignment_point, "{h:?} {v:?}");
+                assert_eq!((j.align_x, j.align_y), (x, share), "{h:?} {v:?}");
+            }
+            // DXF 72 = 4 is centred both ways whatever group 73 says.
+            let middle = attrib_justification(H::Middle, v);
+            assert!(middle.anchor_is_alignment_point);
+            assert_eq!((middle.align_x, middle.align_y), (0.5, 0.5), "{v:?}");
+            for h in [H::Aligned, H::Fit] {
+                let j = attrib_justification(h, v);
+                assert!(j.stores_alignment_point && !j.anchor_is_alignment_point, "{h:?} {v:?}");
+                assert_eq!((j.align_x, j.align_y), (0.0, 0.0), "{h:?} {v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scene_anchor_keeps_an_origin_group_11_and_aligned_text_starts_at_group_10() {
+        let mut att = AttributeEntity::simple("TAG", "AAAA");
+        att.height = 2.0;
+        att.insertion_point = Vector3::new(-16.0, -5.0, 0.0);
+        att.alignment_point = Vector3::ZERO;
+        for (h, v, anchor) in [
+            (H::Center, V::Baseline, (0.0, 0.0)),
+            (H::Middle, V::Baseline, (0.0, 0.0)),
+            (H::Right, V::Top, (0.0, 0.0)),
+            (H::Left, V::Bottom, (0.0, 0.0)),
+            (H::Left, V::Middle, (0.0, 0.0)),
+            (H::Left, V::Baseline, (-16.0, -5.0)),
+            (H::Aligned, V::Baseline, (-16.0, -5.0)),
+            (H::Fit, V::Baseline, (-16.0, -5.0)),
+        ] {
+            att.set_alignment(h, v);
+            assert!(same(attrib_anchor_xy(&att), anchor), "{h:?} {v:?}");
+        }
+        // A non-finite group 11 is unusable, so the text falls back to group 10.
+        att.set_alignment(H::Right, V::Baseline);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            att.alignment_point = Vector3::new(0.0, bad, 0.0);
+            assert!(same(attrib_anchor_xy(&att), (-16.0, -5.0)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn visual_corners_follow_the_shared_justification() {
+        let decode = crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_936");
+        let mut att = AttributeEntity::simple("TAG", "AAAA");
+        att.height = 2.0;
+        // Right with a stale group 10 far away: the box still ends at the origin anchor.
+        att.set_alignment(H::Right, V::Baseline);
+        att.insertion_point = Vector3::new(1e9, 1e9, 0.0);
+        att.alignment_point = Vector3::ZERO;
+        let c = attrib_visual_corners_2d(&att, &decode).expect("right corners");
+        assert!(same(c[1], (0.0, 0.0)) && c[0].0 < 0.0, "{c:?}");
+        // DXF 72 = 4 straddles the anchor vertically even with group 73 = Top.
+        att.set_alignment(H::Middle, V::Top);
+        let c = attrib_visual_corners_2d(&att, &decode).expect("middle corners");
+        assert!(same((c[0].1, c[3].1), (-1.0, 1.0)), "{c:?}");
+        // Aligned and Fit run from group 10 to group 11, at any distance from the origin.
+        for h in [H::Aligned, H::Fit] {
+            att.set_alignment(h, V::Baseline);
+            att.insertion_point = Vector3::new(1e9, -1e9, 0.0);
+            att.alignment_point = Vector3::new(1e9 + 40.0, -1e9, 0.0);
+            let c = attrib_visual_corners_2d(&att, &decode).expect("fitted corners");
+            assert!(same(c[0], (1e9, -1e9)) && same(c[1], (1e9 + 40.0, -1e9)), "{h:?} {c:?}");
+            // Coincident points have no span, so the estimated advance still gives a box.
+            att.alignment_point = att.insertion_point;
+            let c = attrib_visual_corners_2d(&att, &decode).expect("degenerate corners");
+            assert!(c[1].0 > c[0].0, "{h:?} {c:?}");
+        }
     }
 }
