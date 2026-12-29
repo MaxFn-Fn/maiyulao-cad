@@ -12,7 +12,6 @@ use cad_kernel::ScaleContext;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::f64::consts::PI;
-use std::path::Path;
 
 #[derive(Clone, Debug)]
 struct RailSeg {
@@ -55,7 +54,6 @@ struct DoubleRail {
 }
 
 struct TargetInfo {
-    handles: Vec<Handle>,
     handle_hexes: Vec<String>,
     bbox: [f64; 4],
     center: [f64; 2],
@@ -288,7 +286,6 @@ fn collect_target_and_lines(
         0.0,
     );
     let target = TargetInfo {
-        handles: found_targets,
         handle_hexes: target_hexes,
         bbox: tbb,
         center: [0.5 * (tbb[0] + tbb[2]), 0.5 * (tbb[1] + tbb[3])],
@@ -594,7 +591,32 @@ fn build_target_ops(
     let mut ops = Vec::new();
     let dx = proj_pt[0] - target.center[0];
     let dy = proj_pt[1] - target.center[1];
+    let dist = dx.hypot(dy);
     if is_move {
+        if delta_deg.abs() > 1e-5 && dist > 1e-5 {
+            // Chasles' theorem in 2D: compose R(center, delta_deg) followed by T(dx, dy)
+            // into a single pure rotation around the unique fixed point P* so each handle
+            // appears exactly once in the atomic `drawing::batch` transaction.
+            let half = (delta_deg * 0.5).to_radians();
+            let tan_half = half.tan();
+            if tan_half.is_finite() && tan_half.abs() > 1e-7 {
+                let mid = [
+                    0.5 * (target.center[0] + proj_pt[0]),
+                    0.5 * (target.center[1] + proj_pt[1]),
+                ];
+                let scale = 0.5 / tan_half;
+                let pivot = [mid[0] - scale * dy, mid[1] + scale * dx];
+                for hex in &target.handle_hexes {
+                    ops.push(json!({
+                        "op": "rotate",
+                        "handle_hex": hex,
+                        "center": pivot,
+                        "angle_deg": delta_deg,
+                    }));
+                }
+                return ops;
+            }
+        }
         if delta_deg.abs() > 1e-5 {
             for hex in &target.handle_hexes {
                 ops.push(json!({
@@ -604,8 +626,7 @@ fn build_target_ops(
                     "angle_deg": delta_deg,
                 }));
             }
-        }
-        if dx.hypot(dy) > 1e-5 {
+        } else if dist > 1e-5 {
             for hex in &target.handle_hexes {
                 ops.push(json!({
                     "op": "move",
@@ -651,7 +672,7 @@ pub(super) fn plan_guided_edit_in_process(path: &str, req: &Value) -> Result<Val
     let close_jambs = req.get("close_jambs").and_then(Value::as_bool).unwrap_or(true);
     let preserve_hand = req.get("preserve_hand").and_then(Value::as_bool).unwrap_or(false);
 
-    let (cached, _) = crate::doc_loader::load_versioned_doc(Path::new(path)).map_err(CadError::from)?;
+    let (cached, _, _) = crate::doc_loader::load_versioned_doc(path, None).map_err(CadError::from)?;
     let (target, lines, sctx) = collect_target_and_lines(&cached.doc, req)?;
     let diag = sctx.characteristic_scale().max(10.0);
     let perp_tol = (diag * 1e-3).max(sctx.collinear_tol()).max(1e-2);

@@ -384,7 +384,7 @@ fn check_blocks_entities_and_span(
     }
     if let Some(span_spec) = checks.get("axis_span").and_then(Value::as_object) {
         count += 1;
-        let bb = scene_bbox(ctx.scene);
+        let bb = scene_bbox(ctx.scene).unwrap_or([0.0, 0.0, 0.0, 0.0]);
         let axis = span_spec.get("axis").and_then(Value::as_str).unwrap_or("x");
         let actual = if axis.eq_ignore_ascii_case("y") {
             (bb[3] - bb[1]).abs()
@@ -429,7 +429,7 @@ pub(super) fn verify_deliverable_in_process(
         .and_then(|o| o.get("no_rotate"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let (cached, version) = crate::doc_loader::load_versioned_doc(Path::new(path)).map_err(CadError::from)?;
+    let (cached, _, version) = crate::doc_loader::load_versioned_doc(path, None).map_err(CadError::from)?;
     let scene = load_scene_snapshot_with_hidden(
         path,
         layout,
@@ -438,7 +438,7 @@ pub(super) fn verify_deliverable_in_process(
         false,
     )
     .map_err(CadError::from)?;
-    let bb = scene_bbox(&scene);
+    let bb = scene_bbox(&scene).unwrap_or([0.0, 0.0, 0.0, 0.0]);
     let med_h = median_text_height(&scene);
     let sctx = ScaleContext::from_span_and_text_h((bb[2] - bb[0]).abs(), (bb[3] - bb[1]).abs(), med_h);
     let empty_layers = HashSet::new();

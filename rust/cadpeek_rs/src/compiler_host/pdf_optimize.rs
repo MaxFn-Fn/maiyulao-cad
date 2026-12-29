@@ -9,8 +9,8 @@ use std::f64::consts::PI;
 use acadrust::{CadDocument, Color, EntityType, Handle, Vector3};
 use cad_kernel::ScaleContext;
 use petgraph::unionfind::UnionFind;
-use rstar::primitives::{GeomWithData, PointDistance, Rectangle};
-use rstar::{RTree, AABB};
+use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::{PointDistance, RTree, AABB};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -151,6 +151,7 @@ fn color_key(c: Color) -> (u8, i16, u32) {
         Color::ByBlock => (1, 0, 0),
         Color::Index(i) => (2, i16::from(i), 0),
         Color::Rgb { r, g, b } => (3, 0, u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)),
+        Color::None => (4, 0, 0),
     }
 }
 
