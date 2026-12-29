@@ -3296,6 +3296,290 @@ pub fn export_frames_unified_rs(
     })
 }
 
+fn normalize_cad_export_format(cad_format: &str) -> Result<(&'static str, bool), crate::CadError> {
+    match cad_format.trim().to_ascii_lowercase().as_str() {
+        "" | "dwg" => Ok(("dwg", true)),
+        "dxf" => Ok(("dxf", false)),
+        other => Err(crate::CadError::invalid_args(format!(
+            "UnsupportedCadFormat: '{other}' (expected 'dwg' or 'dxf')"
+        ))),
+    }
+}
+
+/// Inputs for writing standalone per-frame `.dwg`/`.dxf` artifacts alongside split output.
+pub struct FrameCadExportJob<'a> {
+    pub path_str: &'a str,
+    pub layout_arg: &'a str,
+    pub ucs_deg: f64,
+    pub frames: &'a [FrameInfo],
+    pub export_cad_dir: &'a str,
+    pub cad_format: &'a str,
+}
+
+struct FrameCadInputs<'a> {
+    path_str: &'a str,
+    doc: &'a CadDocument,
+    active_br_h: Handle,
+    is_model: bool,
+    ent_boxes: &'a [(Handle, Option<(f64, f64, f64, f64)>, Option<(f64, f64, f64, f64)>)],
+}
+
+/// Clone `doc` and prune every entity outside the frame's padded bbox, preserving referenced
+/// non-layout block definitions. The caller writes the returned document.
+fn isolated_frame_document(
+    inputs: &FrameCadInputs<'_>,
+    keep_handles: &HashSet<Handle>,
+    doomed_handles: &[Handle],
+    ext_min: (f64, f64),
+    ext_max: (f64, f64),
+) -> CadDocument {
+    let mut sub_doc: CadDocument = inputs.doc.clone();
+    if sub_doc.version < DxfVersion::AC1021 {
+        sub_doc.version = DxfVersion::AC1027;
+    }
+    // Preserve non-layout block definitions referenced by kept inserts while pruning all
+    // top-level entities outside the frame (active layout, other layouts, orphan entities)
+    // and any UnknownEntity that did not fall into this frame.
+    let layout_br_handles: HashSet<Handle> = crate::collect_layouts(&sub_doc)
+        .into_iter()
+        .map(|(_, h)| h)
+        .collect();
+    let mut block_def_br_handles: HashSet<Handle> = HashSet::new();
+    let mut block_def_ent_handles: HashSet<Handle> = HashSet::new();
+    for br in sub_doc.block_records.iter() {
+        if !layout_br_handles.contains(&br.handle)
+            && !br.is_model_space()
+            && !br.is_paper_space()
+        {
+            block_def_br_handles.insert(br.handle);
+            block_def_ent_handles.extend(br.entity_handles.iter().copied());
+        }
+    }
+    let mut doomed_set: HashSet<Handle> = doomed_handles.iter().copied().collect();
+    for e in sub_doc.entities() {
+        let h = e.common().handle;
+        if keep_handles.contains(&h) {
+            continue;
+        }
+        let in_block_def = block_def_ent_handles.contains(&h)
+            || block_def_br_handles.contains(&e.common().owner_handle);
+        if !in_block_def || matches!(e, EntityType::Unknown(_)) {
+            doomed_set.insert(h);
+        }
+    }
+    for &dh in &doomed_set {
+        sub_doc.remove_entity(dh);
+    }
+    crate::writeback::purge_dangling_handles(&mut sub_doc, &doomed_set);
+    for br in sub_doc.block_records.iter_mut() {
+        if br.handle == inputs.active_br_h {
+            br.entity_handles.retain(|h| keep_handles.contains(h));
+        } else if layout_br_handles.contains(&br.handle) {
+            br.entity_handles.retain(|h| !doomed_set.contains(h));
+        }
+    }
+    if ext_min.0.is_finite()
+        && ext_min.1.is_finite()
+        && ext_max.0.is_finite()
+        && ext_max.1.is_finite()
+    {
+        let emin = Vector3::new(ext_min.0, ext_min.1, 0.0);
+        let emax = Vector3::new(ext_max.0, ext_max.1, 0.0);
+        if inputs.is_model {
+            sub_doc.header.model_space_extents_min = emin;
+            sub_doc.header.model_space_extents_max = emax;
+        } else {
+            sub_doc.header.paper_space_extents_min = emin;
+            sub_doc.header.paper_space_extents_max = emax;
+        }
+    }
+    sub_doc
+}
+
+/// Write one standalone native `.dwg`/`.dxf` file for `frame`. Returns `(cad_path, error)`.
+fn write_isolated_frame_cad(
+    inputs: &FrameCadInputs<'_>,
+    frame: &FrameInfo,
+    cad_root: &Path,
+    fmt: &str,
+    is_dwg: bool,
+) -> (Option<String>, Option<String>) {
+    let [x0, y0, x1, y1] = frame.bbox;
+    let pad_x = (x1 - x0).abs() * 0.015;
+    let pad_y = (y1 - y0).abs() * 0.015;
+    let padded = (x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y);
+
+    let name_hint = frame
+        .drawing_no
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| frame.drawing_title.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or("sheet");
+    let sanitized = sanitize_filename_part(name_hint);
+    let stem = format!("frame_{:02}_{}", frame.index, sanitized);
+    let out_file = cad_root.join(format!("{stem}.{fmt}"));
+    let out_file_str = out_file.to_string_lossy().into_owned();
+
+    let mut keep_handles: HashSet<Handle> = HashSet::new();
+    let mut doomed_handles: Vec<Handle> = Vec::new();
+    let mut ext_min = (f64::INFINITY, f64::INFINITY);
+    let mut ext_max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(h, rot_b_opt, raw_b_opt) in inputs.ent_boxes {
+        let intersects = rot_b_opt
+            .map(|b| b.2 >= padded.0 && b.0 <= padded.2 && b.3 >= padded.1 && b.1 <= padded.3)
+            .unwrap_or(false);
+        if intersects {
+            keep_handles.insert(h);
+            if let Some(rb) = raw_b_opt {
+                ext_min.0 = ext_min.0.min(rb.0);
+                ext_min.1 = ext_min.1.min(rb.1);
+                ext_max.0 = ext_max.0.max(rb.2);
+                ext_max.1 = ext_max.1.max(rb.3);
+            }
+        } else {
+            doomed_handles.push(h);
+        }
+    }
+
+    let mut sub_doc = isolated_frame_document(inputs, &keep_handles, &doomed_handles, ext_min, ext_max);
+    if Path::new(inputs.path_str)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        crate::drawing::settings::restore_default_standard_text_style_if_empty(&mut sub_doc);
+    }
+    if is_dwg {
+        crate::writeback::sanitize_doc_for_dwg_write(&mut sub_doc);
+    }
+    let write_res = crate::writeback::publish_document_checked(
+        &out_file,
+        is_dwg,
+        crate::writeback::PublishMode::Replace,
+        Some(crate::writeback::SourceGuard {
+            path: Path::new(inputs.path_str),
+            version: None,
+        }),
+        &sub_doc,
+        |_reread| Ok(()),
+    );
+    match write_res {
+        Ok(_) => (Some(out_file_str), None),
+        Err(e) => (None, Some(e)),
+    }
+}
+
+/// Export standalone `.dwg`/`.dxf` files for each frame into `job.export_cad_dir`, attaching
+/// `cad_path` to the matching `items` (creating CAD-only items when there are none).
+/// Returns the normalized format (`"dwg"` / `"dxf"`).
+fn write_frame_cad_files(
+    job: &FrameCadExportJob<'_>,
+    items: &mut Vec<SplitFrameExportItem>,
+) -> Result<&'static str, crate::CadError> {
+    let (fmt, is_dwg) = normalize_cad_export_format(job.cad_format)?;
+    let export_cad_dir = job.export_cad_dir;
+    let cad_root = Path::new(export_cad_dir);
+    fs::create_dir_all(cad_root).map_err(|e| {
+        crate::CadError::runtime(format!(
+            "Failed creating CAD export dir {export_cad_dir}: {e}"
+        ))
+    })?;
+
+    let (doc_arc, _probe, _hit) =
+        load_cached_doc(Path::new(job.path_str)).map_err(crate::CadError::from)?;
+    let layer_states = build_layer_states(&doc_arc);
+    let blk_bboxes = compute_block_bboxes(&doc_arc, &layer_states);
+    let (raw_layout, active_br_h, layout_ents, _) =
+        resolve_active_layout(&doc_arc, job.layout_arg, &layer_states)
+            .map_err(crate::CadError::from)?;
+    let is_model = raw_layout.eq_ignore_ascii_case("Model");
+    let do_rot = job.ucs_deg.abs() > 1.0;
+    let rad = -job.ucs_deg.to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+
+    // Precompute rotated and raw bboxes for all entities in active layout once.
+    let mut ent_boxes: Vec<(Handle, Option<(f64, f64, f64, f64)>, Option<(f64, f64, f64, f64)>)> =
+        Vec::with_capacity(layout_ents.len());
+    for &e in &layout_ents {
+        let h = e.common().handle;
+        let rot_b = crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, cos_a, sin_a, do_rot);
+        let raw_b = if do_rot {
+            crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, 1.0, 0.0, false)
+        } else {
+            rot_b
+        };
+        ent_boxes.push((h, rot_b, raw_b));
+    }
+    let inputs = FrameCadInputs {
+        path_str: job.path_str,
+        doc: &doc_arc,
+        active_br_h,
+        is_model,
+        ent_boxes: &ent_boxes,
+    };
+
+    let mut cad_items: Vec<SplitFrameExportItem> = Vec::with_capacity(job.frames.len());
+    for (idx, frame) in job.frames.iter().enumerate() {
+        let (cad_path, err_opt) = write_isolated_frame_cad(&inputs, frame, cad_root, fmt, is_dwg);
+        if let Some(existing) = items.get_mut(idx) {
+            existing.cad_path = cad_path;
+            if let Some(e) = err_opt {
+                existing.error = match existing.error.take() {
+                    Some(prev) => Some(format!("{prev}; {e}")),
+                    None => Some(e),
+                };
+            }
+        } else {
+            let [x0, y0, x1, y1] = frame.bbox;
+            let pad_x = (x1 - x0).abs() * 0.015;
+            let pad_y = (y1 - y0).abs() * 0.015;
+            cad_items.push(SplitFrameExportItem {
+                index: frame.index,
+                bbox: frame.bbox,
+                padded_bbox: round_bbox_array((x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y)),
+                drawing_no: frame.drawing_no.clone(),
+                drawing_title: frame.drawing_title.clone(),
+                text_count: frame.text_count,
+                table_count: frame.table_count,
+                jpg_path: None,
+                png_path: None,
+                pdf_path: None,
+                cad_path,
+                error: err_opt,
+                frame: frame.clone(),
+            });
+        }
+    }
+    if items.is_empty() && !cad_items.is_empty() {
+        *items = cad_items;
+    }
+    Ok(fmt)
+}
+
+/// Attach standalone per-frame `.dwg`/`.dxf` exports to a standard split-frames outcome
+/// (`render --split-frames --export-cad-dir`). The split manifest in `out_dir` owns the output
+/// plan; CAD files are additional artifacts for the same frame set (#918).
+pub fn export_split_frames_cad(
+    job: &FrameCadExportJob<'_>,
+    items: &mut Vec<SplitFrameExportItem>,
+) -> Result<&'static str, crate::CadError> {
+    let fmt = write_frame_cad_files(job, items)?;
+    // Never silently succeed (exit 0) when CAD export failed for all frames (or produced zero CAD files).
+    let cad_ok_cnt = items.iter().filter(|it| it.cad_path.is_some()).count();
+    let cad_err_msgs: Vec<String> = items
+        .iter()
+        .filter_map(|it| it.error.as_ref().map(|e| format!("frame {}: {e}", it.index)))
+        .collect();
+    if !items.is_empty() && cad_ok_cnt == 0 && !cad_err_msgs.is_empty() {
+        return Err(crate::CadError::runtime(format!(
+            "Failed to export any {fmt} frame to '{}': {}",
+            job.export_cad_dir,
+            cad_err_msgs.join("; ")
+        )));
+    }
+    Ok(fmt)
+}
+
 /// Export each detected sheet frame as an independent native binary `.dwg` or `.dxf` file
 /// by cloning the document (preserving all layers, linetypes, styles, and block definitions),
 /// pruning layout entities outside the frame bbox, updating extents, and writing via `DwgWriter` / `DxfWriter`.
@@ -3332,203 +3616,20 @@ pub fn export_frames_unified_with_cad_rs(
     let Some(cad_dir_str) = export_cad_dir.filter(|s| !s.trim().is_empty()) else {
         return Ok(outcome);
     };
-
-    let fmt = match cad_format.to_ascii_lowercase().as_str() {
-        "" | "dwg" => "dwg",
-        "dxf" => "dxf",
-        other => {
-            return Err(format!(
-                "UnsupportedCadFormat: '{other}' (expected 'dwg' or 'dxf')"
-            ))
-        }
+    let frames = outcome.frames.clone();
+    let job = FrameCadExportJob {
+        path_str,
+        layout_arg,
+        ucs_deg: outcome.ucs_deg,
+        frames: &frames,
+        export_cad_dir: cad_dir_str,
+        cad_format,
     };
-    let is_dwg = fmt == "dwg";
-    let cad_root = Path::new(cad_dir_str);
-    fs::create_dir_all(cad_root)
-        .map_err(|e| format!("Failed creating CAD export dir {cad_dir_str}: {e}"))?;
-
-    let (doc_arc, _probe, _hit) = load_cached_doc(Path::new(path_str))?;
-    let layer_states = build_layer_states(&doc_arc);
-    let blk_bboxes = compute_block_bboxes(&doc_arc, &layer_states);
-    let (raw_layout, active_br_h, layout_ents, _) =
-        resolve_active_layout(&doc_arc, layout_arg, &layer_states)?;
-    let is_model = raw_layout.eq_ignore_ascii_case("Model");
-    let do_rot = outcome.ucs_deg.abs() > 1.0;
-    let rad = -outcome.ucs_deg.to_radians();
-    let (cos_a, sin_a) = (rad.cos(), rad.sin());
-
-    // Precompute rotated and raw bboxes for all entities in active layout once
-    let mut ent_boxes: Vec<(Handle, Option<(f64, f64, f64, f64)>, Option<(f64, f64, f64, f64)>)> =
-        Vec::with_capacity(layout_ents.len());
-    for &e in &layout_ents {
-        let h = e.common().handle;
-        let rot_b = crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, cos_a, sin_a, do_rot);
-        let raw_b = if do_rot {
-            crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, 1.0, 0.0, false)
-        } else {
-            rot_b
-        };
-        ent_boxes.push((h, rot_b, raw_b));
-    }
-
-    let mut cad_items: Vec<SplitFrameExportItem> = Vec::with_capacity(outcome.frames.len());
-    for (idx, frame) in outcome.frames.iter().enumerate() {
-        let [x0, y0, x1, y1] = frame.bbox;
-        let pad_x = (x1 - x0).abs() * 0.015;
-        let pad_y = (y1 - y0).abs() * 0.015;
-        let padded = (x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y);
-
-        let name_hint = frame
-            .drawing_no
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| frame.drawing_title.as_deref().filter(|s| !s.trim().is_empty()))
-            .unwrap_or("sheet");
-        let sanitized = sanitize_filename_part(name_hint);
-        let stem = format!("frame_{:02}_{}", frame.index, sanitized);
-        let out_file = cad_root.join(format!("{stem}.{fmt}"));
-        let out_file_str = out_file.to_string_lossy().into_owned();
-
-        let mut keep_handles: HashSet<Handle> = HashSet::new();
-        let mut doomed_handles: Vec<Handle> = Vec::new();
-        let mut ext_min = (f64::INFINITY, f64::INFINITY);
-        let mut ext_max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-
-        for &(h, rot_b_opt, raw_b_opt) in &ent_boxes {
-            let intersects = rot_b_opt
-                .map(|b| b.2 >= padded.0 && b.0 <= padded.2 && b.3 >= padded.1 && b.1 <= padded.3)
-                .unwrap_or(false);
-            if intersects {
-                keep_handles.insert(h);
-                if let Some(rb) = raw_b_opt {
-                    ext_min.0 = ext_min.0.min(rb.0);
-                    ext_min.1 = ext_min.1.min(rb.1);
-                    ext_max.0 = ext_max.0.max(rb.2);
-                    ext_max.1 = ext_max.1.max(rb.3);
-                }
-            } else {
-                doomed_handles.push(h);
-            }
-        }
-
-        let mut sub_doc: CadDocument = (*doc_arc).clone();
-        if sub_doc.version < DxfVersion::AC1021 {
-            sub_doc.version = DxfVersion::AC1027;
-        }
-        // Preserve non-layout block definitions referenced by kept inserts while pruning all
-        // top-level entities outside the frame (active layout, other layouts, orphan entities)
-        // and any UnknownEntity that did not fall into this frame.
-        let layout_br_handles: HashSet<Handle> = crate::collect_layouts(&sub_doc)
-            .into_iter()
-            .map(|(_, h)| h)
-            .collect();
-        let mut block_def_br_handles: HashSet<Handle> = HashSet::new();
-        let mut block_def_ent_handles: HashSet<Handle> = HashSet::new();
-        for br in sub_doc.block_records.iter() {
-            if !layout_br_handles.contains(&br.handle)
-                && !br.is_model_space()
-                && !br.is_paper_space()
-            {
-                block_def_br_handles.insert(br.handle);
-                block_def_ent_handles.extend(br.entity_handles.iter().copied());
-            }
-        }
-        let mut doomed_set: HashSet<Handle> = doomed_handles.iter().copied().collect();
-        for e in sub_doc.entities() {
-            let h = e.common().handle;
-            if keep_handles.contains(&h) {
-                continue;
-            }
-            let in_block_def = block_def_ent_handles.contains(&h)
-                || block_def_br_handles.contains(&e.common().owner_handle);
-            if !in_block_def || matches!(e, EntityType::Unknown(_)) {
-                doomed_set.insert(h);
-            }
-        }
-        for &dh in &doomed_set {
-            sub_doc.remove_entity(dh);
-        }
-        crate::writeback::purge_dangling_handles(&mut sub_doc, &doomed_set);
-        for br in sub_doc.block_records.iter_mut() {
-            if br.handle == active_br_h {
-                br.entity_handles.retain(|h| keep_handles.contains(h));
-            } else if layout_br_handles.contains(&br.handle) {
-                br.entity_handles.retain(|h| !doomed_set.contains(h));
-            }
-        }
-        if ext_min.0.is_finite() && ext_min.1.is_finite() && ext_max.0.is_finite() && ext_max.1.is_finite() {
-            let emin = Vector3::new(ext_min.0, ext_min.1, 0.0);
-            let emax = Vector3::new(ext_max.0, ext_max.1, 0.0);
-            if is_model {
-                sub_doc.header.model_space_extents_min = emin;
-                sub_doc.header.model_space_extents_max = emax;
-            } else {
-                sub_doc.header.paper_space_extents_min = emin;
-                sub_doc.header.paper_space_extents_max = emax;
-            }
-        }
-
-        if Path::new(path_str)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-        {
-            crate::drawing::settings::restore_default_standard_text_style_if_empty(&mut sub_doc);
-        }
-        if is_dwg {
-            crate::writeback::sanitize_doc_for_dwg_write(&mut sub_doc);
-        }
-        let write_res = crate::writeback::publish_document_checked(
-            &out_file,
-            is_dwg,
-            crate::writeback::PublishMode::Replace,
-            Some(crate::writeback::SourceGuard {
-                path: Path::new(path_str),
-                version: None,
-            }),
-            &sub_doc,
-            |_reread| Ok(()),
-        );
-
-        let (cad_path, err_opt) = match write_res {
-            Ok(_) => (Some(out_file_str), None),
-            Err(e) => (None, Some(e)),
-        };
-
-        if let Some(existing) = outcome.items.get_mut(idx) {
-            existing.cad_path = cad_path;
-            if let Some(e) = err_opt {
-                existing.error = match existing.error.take() {
-                    Some(prev) => Some(format!("{prev}; {e}")),
-                    None => Some(e),
-                };
-            }
-        } else {
-            cad_items.push(SplitFrameExportItem {
-                index: frame.index,
-                bbox: frame.bbox,
-                padded_bbox: round_bbox_array(padded),
-                drawing_no: frame.drawing_no.clone(),
-                drawing_title: frame.drawing_title.clone(),
-                text_count: frame.text_count,
-                table_count: frame.table_count,
-                jpg_path: None,
-                png_path: None,
-                pdf_path: None,
-                cad_path,
-                error: err_opt,
-                frame: frame.clone(),
-            });
-        }
-    }
-
-    if outcome.items.is_empty() && !cad_items.is_empty() {
-        outcome.items = cad_items;
-    }
+    let fmt = write_frame_cad_files(&job, &mut outcome.items).map_err(|e| e.to_string())?;
     if outcome.out_dir.is_none() {
         outcome.out_dir = Some(cad_dir_str.to_string());
     }
-    let frames_json = cad_root.join("frames.json");
+    let frames_json = Path::new(cad_dir_str).join("frames.json");
     let json_text = serde_json::to_string_pretty(&outcome)
         .map_err(|e| format!("Failed serializing frames.json: {e}"))?;
     fs::write(&frames_json, json_text)

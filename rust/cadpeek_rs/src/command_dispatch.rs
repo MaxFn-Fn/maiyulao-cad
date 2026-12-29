@@ -23,8 +23,9 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::batch_frames::{
-    inspect_directory_rs, split_frames_export_rs, split_frames_export_with_opts,
-    BatchCatalogOutcome, FramesOutput, SplitFramesExportOpts, SplitFramesOutcome,
+    export_split_frames_cad, inspect_directory_rs, split_frames_export_rs,
+    split_frames_export_with_opts, BatchCatalogOutcome, FramesOutput, SplitFramesExportOpts,
+    SplitFramesOutcome,
 };
 use crate::dimensions_scale::StatsOutput;
 use crate::plugin_host::{
@@ -2040,18 +2041,29 @@ impl<'a> RenderRequest<'a> {
             }
             return Ok(RenderRoute::Tiles);
         }
-        if self.export_cad_dir.is_some() {
-            refuse_region(has_region, "export_cad_dir")?;
-            error_classify::validate_cad_format_typed(self.cad_format)?;
-            return Ok(RenderRoute::ExportCad);
-        }
         if self.split_frames {
+            // `--split-frames` owns the output plan (directory, raster/PDF format, manifest);
+            // `--export-cad-dir` is an additional artifact of that plan, never a separate
+            // `ExportCad` route that could bypass split-frames validation (#918).
             let format = validate_split_frames_out_and_format(
                 self.out,
                 self.format,
                 has_region,
             )?;
+            if self.export_cad_dir.is_some() {
+                let cad_fmt = if self.cad_format.trim().is_empty() {
+                    "dwg"
+                } else {
+                    self.cad_format
+                };
+                error_classify::validate_cad_format_typed(cad_fmt)?;
+            }
             return Ok(RenderRoute::SplitFrames { format });
+        }
+        if self.export_cad_dir.is_some() {
+            refuse_region(has_region, "export_cad_dir")?;
+            error_classify::validate_cad_format_typed(self.cad_format)?;
+            return Ok(RenderRoute::ExportCad);
         }
         let ext = Path::new(self.out)
             .extension()
@@ -2088,6 +2100,9 @@ pub struct RasterRenderRequest<'a> {
     pub split_frames: bool,
     pub split_frames_pdf: bool,
     pub split_frames_png: bool,
+    /// Optional directory for standalone per-frame `.dwg`/`.dxf` files alongside split output.
+    pub export_cad_dir: Option<&'a str>,
+    pub cad_format: &'a str,
     pub shx_dir: Option<&'a str>,
     pub labels_json: Option<&'a str>,
     pub allow_labels_overwrite: bool,
@@ -2114,6 +2129,19 @@ impl<'a> RasterRenderRequest<'a> {
             ));
         }
         error_classify::validate_theme_typed(self.theme)?;
+        if self.export_cad_dir.is_some() {
+            if !self.split_frames {
+                return Err(CadError::invalid_args(
+                    "export_cad_dir requires split_frames on the raster render path",
+                ));
+            }
+            let cad_fmt = if self.cad_format.trim().is_empty() {
+                "dwg"
+            } else {
+                self.cad_format
+            };
+            error_classify::validate_cad_format_typed(cad_fmt)?;
+        }
         let has_region = self.bbox.is_some() || self.norm.is_some();
         if self.split_frames && self.split_frames_pdf {
             validate_split_frame_pdf_crop(has_region)?;
@@ -2129,7 +2157,7 @@ impl<'a> RasterRenderRequest<'a> {
 pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRenderOutput, CadError> {
     req.validate()?;
     if req.split_frames {
-        let res = split_frames_export_with_opts(&SplitFramesExportOpts {
+        let mut res = split_frames_export_with_opts(&SplitFramesExportOpts {
             path_str: req.file,
             out_dir: req.out,
             layout_arg: req.layout,
@@ -2145,6 +2173,29 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
             shx_dir: req.shx_dir,
             require_default_combined_pdf: true,
         })?;
+        if let Some(cad_dir) = req.export_cad_dir.filter(|s| !s.trim().is_empty()) {
+            let frames: Vec<crate::batch_frames::FrameInfo> =
+                res.items.iter().map(|it| it.frame.clone()).collect();
+            let job = crate::batch_frames::FrameCadExportJob {
+                path_str: req.file,
+                layout_arg: req.layout,
+                ucs_deg: res.ucs_deg,
+                frames: &frames,
+                export_cad_dir: cad_dir,
+                cad_format: req.cad_format,
+            };
+            export_split_frames_cad(&job, &mut res.items)?;
+            // Keep the manifest in sync with the extra CAD artifacts.
+            let manifest = serde_json::to_string_pretty(&res).map_err(|e| {
+                CadError::runtime(format!("Failed serializing split-frames manifest: {e}"))
+            })?;
+            std::fs::write(&res.frames_json_path, manifest).map_err(|e| {
+                CadError::runtime(format!(
+                    "Failed updating split-frames manifest '{}': {e}",
+                    res.frames_json_path
+                ))
+            })?;
+        }
         return Ok(RasterRenderOutput::SplitFrames(res));
     }
     let resolved_bbox = resolve_bbox_or_norm_coords(
@@ -3549,6 +3600,25 @@ mod tests {
         assert!(cad.validate_and_route().is_err());
         cad.cad_format = "dxf";
         assert_eq!(cad.validate_and_route().unwrap(), RenderRoute::ExportCad);
+
+        // #918: --split-frames owns the validation/out plan; --export-cad-dir is an extra artifact.
+        cad.out = "./split_out";
+        cad.split_frames = true;
+        cad.format = Some("png");
+        cad.cad_format = "dwg";
+        assert_eq!(
+            cad.validate_and_route().unwrap(),
+            RenderRoute::SplitFrames {
+                format: SplitFramesFormat::Png
+            }
+        );
+        cad.format = Some("bogus");
+        let err = cad.validate_and_route().unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+        assert!(err.to_string().starts_with("InvalidFormat:"), "{err}");
+        cad.format = Some("png");
+        cad.cad_format = "step";
+        assert!(cad.validate_and_route().is_err());
 
         // Non-finite bbox / out-of-range norm rejected before I/O
         let mut bad_bb = sample_render_req();

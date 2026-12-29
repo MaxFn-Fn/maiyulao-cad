@@ -3891,6 +3891,12 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                                     format: command_dispatch::SplitFramesFormat::Png
                                 }
                             ),
+                            export_cad_dir: if req.split_frames {
+                                req.export_cad_dir
+                            } else {
+                                None
+                            },
+                            cad_format: req.cad_format,
                             shx_dir: req.shx_dir,
                             labels_json: if req.split_frames { None } else { req.labels_json },
                             allow_labels_overwrite: false,
@@ -3966,6 +3972,8 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                     split_frames: args.split_frames,
                     split_frames_pdf: false,
                     split_frames_png: false,
+                    export_cad_dir: None,
+                    cad_format: "dwg",
                     shx_dir: args.shx_dir.as_deref(),
                     labels_json: args.labels_json.as_deref(),
                     allow_labels_overwrite: false,
