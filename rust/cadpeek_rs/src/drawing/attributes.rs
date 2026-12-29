@@ -64,8 +64,11 @@ fn centered_start(doc: &CadDocument, attr: &AttributeEntity, old: &str, new: &st
         return start;
     }
     let (sin, cos) = attr.rotation.sin_cos();
-    let delta = attr.alignment_point - start;
-    let offset = delta.x * cos + delta.y * sin;
+    // Stations of both points along the baseline. Their absolute size bounds the
+    // round-off of world coordinates, which their difference alone cannot show.
+    let station = |p: Vector3| p.x * cos + p.y * sin;
+    let (from, to) = (station(start), station(attr.alignment_point));
+    let offset = to - from;
     let decode = crate::decode_ctx::DocDecodeCtx::from_code_page(&doc.header.code_page);
     let font = style.map_or("", |s| s.font_file.as_str());
     let advance = |value: &str| {
@@ -76,9 +79,10 @@ fn centered_start(doc: &CadDocument, attr: &AttributeEntity, old: &str, new: &st
     // may name a font that is unavailable or substituted on the writing host.
     let before = advance(old);
     let after = advance(new);
-    // A purely vertical displacement may project to round-off at a rotated baseline.
-    let vertical_only = crate::writeback::close(delta.x * cos, -delta.y * sin);
-    let half_width = if before > 0. && !vertical_only {
+    // A start level with the anchor, or displaced only across the baseline, has
+    // no width to scale even when far from the origin and rotated.
+    let coincident = crate::writeback::close(from, to);
+    let half_width = if before > 0. && !coincident {
         offset * (after / before)
     } else {
         // Empty defaults and coincident points have no usable width to scale.
@@ -486,6 +490,50 @@ mod tests {
         ] {
             a.horizontal_alignment = alignment;
             assert_eq!(centered_start(&doc, &a, &a.value, "X"), a.insertion_point);
+        }
+    }
+
+    /// A rotated label far from the origin, with its start `local` from group 11
+    /// in text coordinates (along, across the baseline).
+    fn rotated_far(origin: Vector3, local: (f64, f64)) -> AttributeEntity {
+        let rotation = std::f64::consts::FRAC_PI_6;
+        let (sin, cos) = rotation.sin_cos();
+        let mut a = AttributeEntity::simple("TAG", "AA");
+        a.horizontal_alignment = HorizontalAlignment::Center;
+        a.height = 10.;
+        a.rotation = rotation;
+        a.alignment_point = origin;
+        a.insertion_point = Vector3::new(
+            origin.x + local.0 * cos - local.1 * sin,
+            origin.y + local.0 * sin + local.1 * cos,
+            origin.z,
+        );
+        a
+    }
+
+    #[test]
+    fn centered_attribute_far_from_origin_treats_round_off_as_no_width() {
+        // Some writers store group 10 level with group 11. Far from the origin the
+        // two stations differ by round-off, which must not become a text width.
+        let doc = CadDocument::new();
+        let far = Vector3::new(12_345_678.9, 98_765_432.1, 0.);
+        let local = centered_start(&doc, &rotated_far(Vector3::ZERO, (0., -5.)), "AA", "AAAA");
+        let a = rotated_far(far, (0., -5.));
+        let moved = centered_start(&doc, &a, "AA", "AAAA");
+        assert!(!near(moved, a.insertion_point), "{moved:?}");
+        let translated = Vector3::new(local.x + far.x, local.y + far.y, local.z + far.z);
+        assert!(near(moved, translated), "{moved:?} != {translated:?}");
+    }
+
+    #[test]
+    fn centered_attribute_far_from_origin_still_scales_a_small_real_width() {
+        let doc = CadDocument::new();
+        let far = Vector3::new(12_345_678.9, 98_765_432.1, 0.);
+        for along in [-8., -1e-3] {
+            let a = rotated_far(far, (along, -5.));
+            let moved = centered_start(&doc, &a, "AA", "A");
+            let expected = rotated_far(far, (0.5 * along, -5.)).insertion_point;
+            assert!(near(moved, expected), "{along}: {moved:?} != {expected:?}");
         }
     }
 }
