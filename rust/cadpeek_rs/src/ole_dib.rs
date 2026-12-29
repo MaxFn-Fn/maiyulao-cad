@@ -147,7 +147,8 @@ pub(super) fn emf(data: &[u8]) -> Option<&[u8]> {
                     }
                 }
             }
-            30 if len == 24 && xy32(record, 8)? == origin && xy32(record, 16)? == end => {} // full clip
+            // EMR_INTERSECTCLIPRECT covering exactly the frame (exclusive right/bottom).
+            30 if len == 24 && xy32(record, 8)? == origin && xy32(record, 16)? == end => {}
             76 if len >= 100 && dword(record, 40)? == 0x00aa_0029 => {} // DST no-op
             81 if image.is_none() => {
                 // EMR_STRETCHDIBITS
@@ -189,7 +190,7 @@ pub(super) mod tests {
         put(&mut b, 0, 40);
         put(&mut b, 4, 1);
         put(&mut b, 8, 1);
-        put(&mut b, 12, 1 | (bits as u32) << 16);
+        put(&mut b, 12, 1 | ((bits as u32) << 16));
         b[40] = 31;
         b
     }
@@ -373,5 +374,91 @@ pub(super) mod tests {
         put(&mut huge, 4, 65535);
         put(&mut huge, 8, 65535);
         assert!(full_dib(&huge, (65535, 65535)).is_none());
+    }
+
+    // A 32 bpp DIB whose pixel storage exactly matches `w` x 1, so only the
+    // header field under test can make `full_dib` reject it.
+    fn wide_dib(w: u32) -> Vec<u8> {
+        let mut b = dib(32);
+        b.resize(INFO_SIZE + w as usize * 4, 0);
+        put(&mut b, 4, w);
+        b
+    }
+
+    #[test]
+    fn dib_dimension_and_header_limits() {
+        // Widest accepted row: 65535 px, 32 bpp, still under the raster file cap.
+        let max = wide_dib(65535);
+        assert_eq!(full_dib(&max, (65535, 1)), Some(max.as_slice()));
+        assert!(full_dib(&wide_dib(65536), (65536, 1)).is_none());
+        assert!(full_dib(&wide_dib(0), (0, 1)).is_none());
+        // Source extent must equal the DIB size.
+        assert!(full_dib(&dib(32), (2, 1)).is_none());
+        for (pos, n) in [
+            (8, 0),                         // zero height
+            (12, 2 | (32 << 16)),           // two planes
+            (12, 1 | (8 << 16)),            // palettized 8 bpp
+            (12, 1 | (1 << 16)),            // monochrome
+            (0, 108),                       // BITMAPV4HEADER
+        ] {
+            let mut b = dib(32);
+            put(&mut b, pos, n);
+            assert!(full_dib(&b, (1, 1)).is_none());
+        }
+        // Exact non-zero biSizeImage is accepted.
+        let mut sized = dib(32);
+        put(&mut sized, 20, 4);
+        assert_eq!(full_dib(&sized, (1, 1)), Some(sized.as_slice()));
+    }
+
+    #[test]
+    fn emf_state_records_and_full_clip_are_neutral() {
+        // EMR_SAVEDC, a frame-sized EMR_INTERSECTCLIPRECT, then EMR_RESTOREDC.
+        let mut prefix = [0u8; 32];
+        put(&mut prefix, 0, 33);
+        put(&mut prefix, 4, 8);
+        put(&mut prefix, 8, 30);
+        put(&mut prefix, 12, 24);
+        put(&mut prefix, 24, 2); // exclusive right
+        put(&mut prefix, 28, 1); // exclusive bottom
+        let mut restore = [0u8; 12];
+        put(&mut restore, 0, 34);
+        put(&mut restore, 4, 12);
+        put(&mut restore, 8, u32::MAX); // iRelative = -1
+        let mut e = make_emf();
+        e.splice(212..212, restore);
+        e.splice(88..88, prefix);
+        let total = e.len() as u32;
+        put(&mut e, 48, total);
+        assert_eq!(emf(&e), Some(dib(16).as_slice()));
+        // A clip narrower than the frame would crop the bitmap.
+        put(&mut e, 88 + 24, 1);
+        assert!(emf(&e).is_none());
+    }
+
+    #[test]
+    fn wmf_map_mode_and_window_origin() {
+        for (mode, accepted) in [(8, true), (7, false)] {
+            let mut w = make_wmf(1);
+            let mut record = [0u8; 8];
+            put(&mut record, 0, 4);
+            put(&mut record, 4, 0x0103 | (mode << 16)); // META_SETMAPMODE
+            w.splice(28..28, record);
+            let words = w.len() as u32 / 2;
+            put(&mut w, 6, words);
+            assert_eq!(wmf(&w).is_some(), accepted, "map mode {mode}");
+        }
+        // META_SETWINDOWORG (x=3, y=4): the blit must start at that origin.
+        let mut w = make_wmf(1);
+        let mut record = [0u8; 10];
+        put(&mut record, 0, 5);
+        put(&mut record, 4, 0x020b);
+        put(&mut record, 6, 0x0003_0004);
+        w.splice(28..28, record);
+        let words = w.len() as u32 / 2;
+        put(&mut w, 6, words);
+        assert!(wmf(&w).is_none());
+        put(&mut w, 38 + 22, 0x0003_0004);
+        assert_eq!(wmf(&w), Some(dib(24).as_slice()));
     }
 }
