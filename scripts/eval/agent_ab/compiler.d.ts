@@ -664,6 +664,11 @@ declare namespace cad {
   function offsetPolygon(points: Pt[], delta: number, opts?: OffsetPolygonOpts): OffsetPolygonResult;
   /** Native i_overlay 9.4 2D polygon Boolean operation (union, difference, intersection, xor). */
   function booleanPolygons(op: BooleanOp, subject: PolygonInput, clip: PolygonInput): BooleanPolygonsResult;
+  /** Trace pixels darker than threshold (0..255) over white. Pixel edges, lower-left origin,
+   * one drawing unit per pixel. Use d.hatch(cad.traceImage("mask.png", { threshold: 128 })). */
+  function traceImage(path: string, opts: { threshold: number }): BooleanPolygonsResult & {
+    width: number; height: number; selected_pixels: number;
+  };
   /** Single-contour exact path builder (line, bulge, arc, quad/cubic Bezier). */
   function path(startPt: PtLike): Path;
   /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */

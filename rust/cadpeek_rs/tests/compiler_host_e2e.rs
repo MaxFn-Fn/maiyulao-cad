@@ -94,6 +94,48 @@ fn drawing_validation_retains_source_for_late_failures() {
     }
 }
 
+#[test]
+fn trace_image_preserves_pixels_holes_and_islands() {
+    let ws = temp_ws();
+    let mask = image::RgbaImage::from_fn(5, 4, |x, y| {
+        let dark = (x < 3 && y < 3 && (x, y) != (1, 1)) || (x, y) == (4, 3);
+        image::Rgba([0, 0, 0, if dark { 255 } else { 0 }])
+    });
+    mask.save(ws.path().join("mask.png")).unwrap();
+    let out = eval_cad_script(r#"
+        const mask = cad.traceImage("mask.png", {threshold:128});
+        const d = new cad.Drawing();
+        d.hatch(mask);
+        d.save("mask.dwg");
+        const doc = cad.open("mask.dwg");
+        const fills = doc.entities({type:"HATCH"});
+        const read = cad.booleanPolygons("union", fills, []);
+        return [mask, fills.length, read.area, cad.traceImage("mask.png", {threshold:0}).area];
+    "#, &opts_in(ws.path())).unwrap();
+    let mask = &out["result"][0];
+    assert_eq!(mask["selected_pixels"], 9, "{out}");
+    assert_eq!(mask["area"].as_f64(), Some(9.0));
+    let polys = mask["polygons"].as_array().unwrap();
+    assert_eq!(polys.len(), 2);
+    assert_eq!(polys.iter().map(|p| p["holes"].as_array().unwrap().len()).sum::<usize>(), 1);
+    assert_eq!(out["result"][1], 2);
+    assert_eq!(out["result"][2].as_f64(), Some(9.0));
+    assert_eq!(out["result"][3].as_f64(), Some(0.0));
+}
+
+#[test]
+fn trace_image_rejects_outside_paths_and_bad_thresholds() {
+    let ws = temp_ws();
+    for (args, hint) in [
+        ("'../mask.png', {threshold:128}", "SecurityError"),
+        ("'mask.png', {threshold:256}", "threshold"),
+        ("'mask.png', {threshold:0.5}", "threshold"),
+    ] {
+        let err = eval_cad_script(&format!("return cad.traceImage({args});"), &opts_in(ws.path())).unwrap_err();
+        assert!(err["message"].as_str().unwrap().contains(hint), "{err}");
+    }
+}
+
 /// Entities read from a drawing can be added to another one without renaming their fields (#243).
 #[test]
 fn e2e_read_fields_can_be_drawn_again() {

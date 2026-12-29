@@ -18,6 +18,7 @@ mod room_measure;
 mod segment_relations;
 mod sketch_dm;
 mod sketch_solver;
+mod trace_image;
 
 use crate::command_dispatch::{canonical_query_group, QueryFlagSpec};
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
@@ -86,6 +87,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "loadIR",
     "offsetPolygon",
     "booleanPolygons",
+    "traceImage",
     "path",
     "layoutLabels",
     "match",
@@ -116,6 +118,7 @@ const NATIVE_METHODS: &[&str] = &[
     "irLoad",
     "offsetPolygon",
     "booleanPolygons",
+    "traceImage",
     "cubicToBulges",
     "layoutLabels",
     "match",
@@ -638,9 +641,8 @@ impl CadCompilerHost {
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "sourceLine" => Ok(HostReturn::Json(json!(self.user_line))),
-            "checkHatch" | "checkLineweight" => {
-                Self::check_drawing_argument(method, args).map_err(String::from)
-            }
+            "checkHatch" | "checkLineweight" => Self::check_drawing_argument(method, args).map_err(String::from),
+            "traceImage" => self.trace_image(args).map_err(String::from),
             _ => Err(format!(
                 "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
             )),

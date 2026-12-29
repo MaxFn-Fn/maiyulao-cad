@@ -3269,6 +3269,7 @@ return {
   loadIR: function (json) { return new ConstructionIR(__native.irLoad(json)); },
   offsetPolygon: offsetPolygon,
   booleanPolygons: booleanPolygons,
+  traceImage: function (path, opts) { return __native.traceImage(path, opts); },
   path: function (startPt) { return new Path(startPt); },
   layoutLabels: layoutLabels,
   match: match,
