@@ -1884,19 +1884,25 @@ class Drawing {
     for (const k of ["version", "dwg_version", "include_entities", "include_changes"]) {
       if (o[k] !== undefined) saveOpts[k] = o[k];
     }
+    const useStage = Boolean(o.verify);
+    const writePath = useStage ? __verifyStagePath(outPath) : outPath;
     if (this._collector) {
-      const res = __native.compileDrawing(this.toSpec(), outPath, saveOpts);
-      if (o.verify) res.verification = verifyDeliverable(outPath, o.verify, { strict: true });
+      if (useStage) __native.checkSavePath(outPath);
+      const res = __native.compileDrawing(this.toSpec(), writePath, saveOpts);
+      if (useStage) {
+        res.verification = verifyDeliverable(writePath, o.verify, { strict: true, publish_to: outPath });
+        res.out_path = outPath;
+      }
       return res;
     }
     // Without a session, check the path before one is opened. Opening a session can release saved
     // drawings to make room, and a wrong or occupied path must not cost them.
-    if (!this._session) __native.checkSavePath(outPath);
+    if (!this._session || useStage) __native.checkSavePath(outPath);
     const sess = this._ensureSession();
     // Check the path before anything moves. A draft then needs no session, and toSpec() still works.
     let accepted = false;
     try {
-      sess.beginSave(outPath);
+      sess.beginSave(writePath);
       accepted = true;
     } finally {
       if (!accepted && this._state === "draft") {
@@ -1911,14 +1917,17 @@ class Drawing {
       this._operationLines = [];
       this._moved();
     }
-    const receipt = sess.save(outPath, saveOpts);
+    const receipt = sess.save(writePath, saveOpts);
     this._state = "saved";
     this._changed = false;
     const self = this;
     __savedDrawings = __savedDrawings.filter(function (d) { return d !== self; });
     __savedDrawings.push(this);
     __makeRoom(this);
-    if (o.verify) receipt.verification = verifyDeliverable(outPath, o.verify, { strict: true });
+    if (useStage) {
+      receipt.verification = verifyDeliverable(writePath, o.verify, { strict: true, publish_to: outPath });
+      receipt.out_path = outPath;
+    }
     return receipt;
   }
 
@@ -2468,9 +2477,13 @@ class EditTransaction {
     if (__isFiniteNum(o.max_geometry_budget)) tx.max_geometry_budget = o.max_geometry_budget;
     if (o.include_entities === true) tx.include_entities = true;
     if (o.include_changes === true) tx.include_changes = true;
-    const receipt = __native.commitEdit(this._path, tx, outPath, this._protect);
-    if (o.verify && o.dry_run !== true) {
-      receipt.verification = verifyDeliverable(outPath, o.verify, { strict: true });
+    const useStage = Boolean(o.verify) && o.dry_run !== true;
+    if (useStage) __native.checkSavePath(outPath);
+    const writePath = useStage ? __verifyStagePath(outPath) : outPath;
+    const receipt = __native.commitEdit(this._path, tx, writePath, this._protect);
+    if (useStage) {
+      receipt.verification = verifyDeliverable(writePath, o.verify, { strict: true, publish_to: outPath });
+      receipt.out_path = outPath;
     }
     return receipt;
   }
@@ -2542,6 +2555,12 @@ class DrawingDoc {
   note(out, notes, opts) { return this._h.note(out, notes, opts || {}); }
   close() { return this._h.close(); }
   dispose() { return this._h.close(); }
+}
+
+function __verifyStagePath(outPath) {
+  const m = String(outPath).match(/\.(dwg|dxf)$/i);
+  const ext = m ? m[0] : ".dxf";
+  return String(outPath) + ".__verify_stage__" + ext;
 }
 
 function verifyDeliverable(path, checks, opts) {

@@ -18,6 +18,7 @@ struct ExistingInsertSummary {
     insert_count: usize,
     layer: String,
     sample_bbox: [f64; 4],
+    crop_bbox: [f64; 4],
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tag_counts: BTreeMap<String, usize>,
 }
@@ -29,13 +30,40 @@ fn is_anonymous_system_block(name: &str) -> bool {
         && matches!(bytes[1].to_ascii_uppercase(), b'D' | b'U' | b'X' | b'A' | b'T')
 }
 
+fn padded_insert_crop(sample_bbox: [f64; 4], min_span: f64) -> [f64; 4] {
+    let w = (sample_bbox[2] - sample_bbox[0]).abs();
+    let h = (sample_bbox[3] - sample_bbox[1]).abs();
+    let span = w.max(h);
+    if span < min_span {
+        let cx = 0.5 * (sample_bbox[0] + sample_bbox[2]);
+        let cy = 0.5 * (sample_bbox[1] + sample_bbox[3]);
+        let half = 0.5 * min_span;
+        return [cx - half, cy - half, cx + half, cy + half];
+    }
+    let pad = span * 0.25;
+    [
+        sample_bbox[0] - pad,
+        sample_bbox[1] - pad,
+        sample_bbox[2] + pad,
+        sample_bbox[3] + pad,
+    ]
+}
+
 fn summarize_existing_inserts(doc: &CadDocument, include_anonymous: bool) -> Vec<ExistingInsertSummary> {
     let ms = doc.header.model_space_block_handle;
+    let mut sbb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     let mut grouped: BTreeMap<String, ExistingInsertSummary> = BTreeMap::new();
     for e in doc.entities() {
         let c = e.common();
         if c.owner_handle != ms || c.invisible {
             continue;
+        }
+        let ebb_opt = super::guided_edit::entity_2d_bbox(doc, e);
+        if let Some(ebb) = ebb_opt {
+            sbb[0] = sbb[0].min(ebb[0]);
+            sbb[1] = sbb[1].min(ebb[1]);
+            sbb[2] = sbb[2].max(ebb[2]);
+            sbb[3] = sbb[3].max(ebb[3]);
         }
         let Some(ins) = crate::expander::as_insert(e) else {
             continue;
@@ -46,7 +74,7 @@ fn summarize_existing_inserts(doc: &CadDocument, include_anonymous: bool) -> Vec
         let canonical = crate::expander::resolve_insert_block(doc, ins)
             .map(|br| br.name.clone())
             .unwrap_or_else(|| ins.block_name.clone());
-        let ebb = super::guided_edit::entity_2d_bbox(doc, e).unwrap_or([
+        let ebb = ebb_opt.unwrap_or([
             ins.insert_point.x,
             ins.insert_point.y,
             ins.insert_point.x,
@@ -57,6 +85,7 @@ fn summarize_existing_inserts(doc: &CadDocument, include_anonymous: bool) -> Vec
             insert_count: 0,
             layer: c.layer.clone(),
             sample_bbox: ebb,
+            crop_bbox: ebb,
             tag_counts: BTreeMap::new(),
         });
         entry.insert_count += 1;
@@ -67,7 +96,16 @@ fn summarize_existing_inserts(doc: &CadDocument, include_anonymous: bool) -> Vec
             }
         }
     }
+    let sheet_diag = if sbb[0].is_finite() && sbb[2].is_finite() {
+        (sbb[2] - sbb[0]).hypot(sbb[3] - sbb[1]).max(10.0)
+    } else {
+        1000.0
+    };
+    let min_span = (sheet_diag * 0.006).max(1.0);
     let mut out: Vec<ExistingInsertSummary> = grouped.into_values().collect();
+    for entry in &mut out {
+        entry.crop_bbox = padded_insert_crop(entry.sample_bbox, min_span);
+    }
     out.sort_by(|a, b| {
         b.insert_count
             .cmp(&a.insert_count)
@@ -175,28 +213,47 @@ pub(super) fn detect_sub_views_in_process(
 fn push_cluster_contact_items(
     rep: &crate::cad_recover::blockify::BlockifyReport,
     existing_inserts: &[ExistingInsertSummary],
-) -> Vec<Value> {
-    let mut items = Vec::new();
-    for blk in &rep.recovered_blocks {
-        if items.len() >= MAX_CONTACT_ITEMS {
-            break;
-        }
-        items.push(json!({
-            "id": blk.name,
-            "label": format!("{} x{}", blk.name, blk.insert_count),
-            "bbox": blk.crop_bbox,
-        }));
-    }
-    for ex in existing_inserts {
-        if items.len() >= MAX_CONTACT_ITEMS {
-            break;
-        }
-        items.push(json!({
-            "id": ex.block_name,
-            "label": format!("{} x{}", ex.block_name, ex.insert_count),
-            "bbox": ex.sample_bbox,
-        }));
-    }
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let exploded_items: Vec<Value> = rep
+        .recovered_blocks
+        .iter()
+        .take(MAX_CONTACT_ITEMS)
+        .map(|blk| {
+            json!({
+                "id": blk.name,
+                "label": format!("{} x{}", blk.name, blk.insert_count),
+                "bbox": blk.crop_bbox,
+            })
+        })
+        .collect();
+    let existing_items: Vec<Value> = existing_inserts
+        .iter()
+        .take(MAX_CONTACT_ITEMS)
+        .map(|ex| {
+            json!({
+                "id": ex.block_name,
+                "label": format!("{} x{}", ex.block_name, ex.insert_count),
+                "bbox": ex.crop_bbox,
+            })
+        })
+        .collect();
+
+    let half = MAX_CONTACT_ITEMS / 2;
+    let take_exp = if existing_items.is_empty() {
+        exploded_items.len().min(MAX_CONTACT_ITEMS)
+    } else if exploded_items.len() < half {
+        exploded_items.len()
+    } else {
+        half.max(MAX_CONTACT_ITEMS.saturating_sub(existing_items.len()))
+            .min(exploded_items.len())
+    };
+    let take_ex = existing_items
+        .len()
+        .min(MAX_CONTACT_ITEMS.saturating_sub(take_exp));
+
+    let mut items = Vec::with_capacity(MAX_CONTACT_ITEMS);
+    items.extend(exploded_items.iter().take(take_exp).cloned());
+    items.extend(existing_items.iter().take(take_ex).cloned());
     for (idx, sym) in rep.singleton_symbols.iter().enumerate() {
         if items.len() >= MAX_CONTACT_ITEMS {
             break;
@@ -208,7 +265,7 @@ fn push_cluster_contact_items(
             "bbox": sym.crop_bbox,
         }));
     }
-    items
+    (items, exploded_items, existing_items)
 }
 
 pub(super) fn cluster_symbols_in_process(
@@ -244,7 +301,8 @@ pub(super) fn cluster_symbols_in_process(
         None
     };
 
-    let contact_sheet_items = push_cluster_contact_items(&rep, &existing_inserts);
+    let (contact_sheet_items, exploded_cluster_items, existing_insert_items) =
+        push_cluster_contact_items(&rep, &existing_inserts);
 
     Ok(json!({
         "ok": true,
@@ -258,5 +316,7 @@ pub(super) fn cluster_symbols_in_process(
         "existing_inserts": existing_inserts,
         "singleton_symbols": rep.singleton_symbols,
         "contact_sheet_items": contact_sheet_items,
+        "exploded_cluster_items": exploded_cluster_items,
+        "existing_insert_items": existing_insert_items,
     }))
 }

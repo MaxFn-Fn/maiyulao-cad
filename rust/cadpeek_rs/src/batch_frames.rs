@@ -2212,6 +2212,7 @@ pub fn detect_frames_from_loaded(
     // table or is structurally a standalone schedule grid). Never reject a legitimate border/frame
     // merely because external survey markers lie outside it.
     let mut single_table_frame_rejected = false;
+    let mut rejected_table_bbox: Option<[f64; 4]> = None;
     if frames.len() == 1 && !frames_truncated && smart_area > 0.0 {
         let f = &frames[0];
         let [fx0, fy0, fx1, fy1] = f.bbox;
@@ -2290,16 +2291,27 @@ pub fn detect_frames_from_loaded(
             if coincides_with_table || is_structural_table_grid {
                 frames.clear();
                 single_table_frame_rejected = true;
+                rejected_table_bbox = Some([fx0, fy0, fx1, fy1]);
             }
         }
     }
 
     let mut sub_views_geom_capped = false;
+    let mut orphan_sub_views: Vec<SubViewRegion> = Vec::new();
+    let mut orphan_sv_truncated = false;
+    let mut orphan_sv_total = 0usize;
     if frames.is_empty() && !single_table_frame_rejected {
         if let Some((fb, geom_capped)) = build_smart_bbox_fallback_frame(inspect) {
             sub_views_geom_capped |= geom_capped;
             frames.push(fb);
         }
+    } else if frames.is_empty() && single_table_frame_rejected {
+        let (svs, trunc, total, capped) =
+            extract_orphan_sub_views(inspect, rejected_table_bbox);
+        orphan_sub_views = svs;
+        orphan_sv_truncated = trunc;
+        orphan_sv_total = total;
+        sub_views_geom_capped |= capped;
     } else if !frames.is_empty() {
         sort_frames_reading_order(&mut frames, |f| f.bbox);
         for (i, f) in frames.iter_mut().enumerate() {
@@ -2379,14 +2391,23 @@ pub fn detect_frames_from_loaded(
                 sv.bbox = crate::rot_bbox_aabb(sv.bbox, icos, isin);
             }
         }
+        for sv in &mut orphan_sub_views {
+            sv.bbox = crate::rot_bbox_aabb(sv.bbox, icos, isin);
+        }
     }
 
-    let sub_views: Vec<SubViewRegion> = frames
-        .iter()
-        .flat_map(|f| f.sub_views.iter().cloned())
-        .collect();
-    let sub_views_truncated = frames.iter().any(|f| f.sub_views_truncated);
-    let total_sub_views_detected: usize = frames.iter().map(|f| f.total_sub_views_detected).sum();
+    let (sub_views, sub_views_truncated, total_sub_views_detected) = if frames.is_empty() {
+        (orphan_sub_views, orphan_sv_truncated, orphan_sv_total)
+    } else {
+        (
+            frames
+                .iter()
+                .flat_map(|f| f.sub_views.iter().cloned())
+                .collect::<Vec<SubViewRegion>>(),
+            frames.iter().any(|f| f.sub_views_truncated),
+            frames.iter().map(|f| f.total_sub_views_detected).sum(),
+        )
+    };
     let total_frames_detected = if frames_truncated {
         total_frames_detected_raw
     } else {
@@ -2427,6 +2448,43 @@ pub fn detect_frames_from_loaded(
         sub_views,
         degradation,
     })
+}
+
+fn extract_orphan_sub_views(
+    inspect: &InspectOutput,
+    rejected_table_bbox: Option<[f64; 4]>,
+) -> (Vec<SubViewRegion>, bool, usize, bool) {
+    let Some(sb) = inspect.bbox.as_ref() else {
+        return (Vec::new(), false, 0, false);
+    };
+    let dim_refs: Vec<&DimItem> = inspect.dims.iter().collect();
+    let mut excl: Vec<[f64; 4]> = Vec::new();
+    if let Some(ref t) = inspect.title_block {
+        excl.push(t.bbox);
+    }
+    for gt in &inspect.grid_tables {
+        excl.push(gt.bbox);
+    }
+    for nt in &inspect.native_tables {
+        excl.push(nt.bbox);
+    }
+    if let Some(rb) = rejected_table_bbox {
+        excl.push(rb);
+    }
+    let sv_res = extract_sub_views_in_frame(
+        0,
+        [sb.xmin, sb.ymin, sb.xmax, sb.ymax],
+        &inspect.entity_rows,
+        &inspect.texts,
+        &dim_refs,
+        &excl,
+    );
+    (
+        sv_res.sub_views,
+        sv_res.truncated,
+        sv_res.total_detected,
+        sv_res.geom_budget_capped,
+    )
 }
 
 fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo, bool)> {

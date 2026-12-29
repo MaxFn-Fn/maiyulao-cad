@@ -380,20 +380,24 @@ fn pdf_optimize_rectifies_micro_skew_merges_collinear_and_preserves_30deg_walls(
         const src = new cad.Drawing({ units: "mm" });
         src.layer("WALL");
         src.layer("SYM");
-        // 1) 0.08 deg micro-skewed horizontal wall: dy = 8000 * tan(0.08 deg) ~= 11.17 mm
-        const skewDy = 8000 * Math.tan((0.08 * Math.PI) / 180);
+        // 1) 0.06 deg micro-skewed horizontal wall (within default 0.08 deg tolerance -> snaps!)
+        const skewDy = 8000 * Math.tan((0.06 * Math.PI) / 180);
         src.line([0, 0], [8000, skewDy], { layer: "WALL" });
 
-        // 2) 3-piece collinear horizontal wall
+        // 2) Intentional 0.18 deg gentle drainage slope (> 0.08 deg -> MUST be preserved!)
+        const slopeDy = 8000 * Math.tan((0.18 * Math.PI) / 180);
+        src.line([0, 1200], [8000, 1200 + slopeDy], { layer: "WALL" });
+
+        // 3) 3-piece collinear horizontal wall with a 0.5mm micro-gap near an angled 30deg wall AABB
         src.line([0, 2500], [2500, 2500], { layer: "WALL" });
-        src.line([2500, 2500], [5200, 2500], { layer: "WALL" });
+        src.line([2500.5, 2500], [5200, 2500], { layer: "WALL" });
         src.line([5200, 2500], [8000, 2500], { layer: "WALL" });
 
-        // 3) Intentional 30 deg angled wall (must NOT be snapped ortho!)
+        // 4) Intentional 30 deg angled wall whose AABB spans near y=2500 (must NOT block gap merge!)
         const angDy = 3000 * Math.tan((30 * Math.PI) / 180);
-        src.line([0, 4500], [3000, 4500 + angDy], { layer: "WALL" });
+        src.line([1000, 2500.2], [4000, 2500.2 + angDy], { layer: "WALL" });
 
-        // 4) Repeated symbol pair so recover mode emits ai_handoff.contact_sheets.blocks
+        // 5) Repeated symbol pair so recover mode emits ai_handoff.contact_sheets.blocks
         for (const cx of [5500, 7200]) {
             src.circle(cx, 5000, 350, { layer: "SYM" });
             src.line([cx - 350, 5000], [cx - 210, 5000], { layer: "SYM" });
@@ -407,7 +411,10 @@ fn pdf_optimize_rectifies_micro_skew_merges_collinear_and_preserves_30deg_walls(
             optimize: true,
         });
         const wallLines = cad.query("opt_out.dwg", { type: "LINE", layer: "WALL" });
-        return { imp, wallLines: wallLines.entities };
+        const doc = cad.open("opt_out.dwg");
+        const emptyRaw = doc.rawEntities({ bbox: [99999, 99999, 100000, 100000] });
+        doc.close();
+        return { imp, wallLines: wallLines.entities, emptyRawCount: emptyRaw.length };
         "#,
     );
 
@@ -423,15 +430,20 @@ fn pdf_optimize_rectifies_micro_skew_merges_collinear_and_preserves_30deg_walls(
         opt["collinear_merged"].as_u64().unwrap_or(0) >= 1,
         "expected >= 1 collinear merge: opt={opt}"
     );
+    assert_eq!(
+        r["emptyRawCount"], 0,
+        "doc.rawEntities({{ bbox }}) failed to filter out empty region: {r}"
+    );
 
     let wall_lines = r["wallLines"].as_array().expect("wallLines");
     assert_eq!(
         wall_lines.len(),
-        3,
-        "expected 3 wall lines (1 snapped + 1 merged + 1 30deg): {wall_lines:?}"
+        4,
+        "expected 4 wall lines (1 snapped + 1 preserved 0.18deg slope + 1 merged + 1 30deg): {wall_lines:?}"
     );
 
     let mut found_flat_zero = false;
+    let mut found_slope_018 = false;
     let mut found_merged_2500 = false;
     let mut found_30deg = false;
     for l in wall_lines {
@@ -444,6 +456,9 @@ fn pdf_optimize_rectifies_micro_skew_merges_collinear_and_preserves_30deg_walls(
         if len > 7000.0 && deg < 0.001 && y0 < 1000.0 {
             found_flat_zero = dy < 1e-6;
         }
+        if len > 7000.0 && (deg - 0.18).abs() < 0.04 {
+            found_slope_018 = true;
+        }
         if len > 7000.0 && deg < 0.001 && y0 > 1000.0 {
             found_merged_2500 = dy < 1e-6;
         }
@@ -451,8 +466,9 @@ fn pdf_optimize_rectifies_micro_skew_merges_collinear_and_preserves_30deg_walls(
             found_30deg = true;
         }
     }
-    assert!(found_flat_zero, "0.08 deg wall not rectified to dy=0: {wall_lines:?}");
-    assert!(found_merged_2500, "3-piece collinear wall not merged: {wall_lines:?}");
+    assert!(found_flat_zero, "0.06 deg wall not rectified to dy=0: {wall_lines:?}");
+    assert!(found_slope_018, "0.18 deg drainage slope was flattened by default OPTIMIZE: {wall_lines:?}");
+    assert!(found_merged_2500, "3-piece collinear wall with 0.5mm gap not merged near 30deg AABB: {wall_lines:?}");
     assert!(found_30deg, "30 deg wall was distorted or missing: {wall_lines:?}");
     assert!(
         imp["ai_handoff"]["contact_sheets"]["blocks"]["item_count"]
@@ -773,5 +789,246 @@ fn room_graph_unequal_rooms_share_one_wall_and_door_cuts_it() {
         assert_eq!(c["mid"][1].as_f64(), Some(mid_y), "{name}: door not centered on the shared stretch: {r}");
         assert!(c["windowOff"].as_f64().is_some_and(|d| d < 1e-9), "{name}: window not centered on B's south side: {r}");
         assert!(td.path().join(format!("{name}.dxf")).is_file());
+    }
+}
+
+#[test]
+fn p0_audit_falsification_regressions() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // 1) SoM Viewport projection accuracy + out-of-viewport culling + default max_px <= 1000
+    let som_out = eval_ok(
+        td.path(),
+        r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.layer("WALL");
+        d.rect(0, 0, 1000, 1000, { layer: "WALL" });
+        d.rect(100, 100, 100, 100, { layer: "WALL" });
+        d.save("som_vp.dxf");
+        const r = cad.render("som_vp.dxf", "som_vp.png", {
+            marks: [
+                { id: "IN", bbox: [100, 100, 200, 200] },
+                { id: "OUT", bbox: [5000, 5000, 5100, 5100] },
+            ],
+        });
+        return r;
+        "#,
+    );
+    let som = &som_out["result"];
+    assert!(som["width"].as_u64().unwrap_or(9999) <= 1000, "default max_px > 1000: {som}");
+    let pm = som;
+    let sa = [pm["scene_anchor"][0].as_f64().unwrap(), pm["scene_anchor"][1].as_f64().unwrap()];
+    let pa = [pm["pixel_anchor"][0].as_f64().unwrap(), pm["pixel_anchor"][1].as_f64().unwrap()];
+    let bx = pm["pixel_basis"][0][0].as_f64().unwrap();
+    let by = pm["pixel_basis"][1][1].as_f64().unwrap();
+    let exp_x0 = pa[0] + bx * (100.0 - sa[0]);
+    let exp_y0 = pa[1] + by * (200.0 - sa[1]);
+    let marks = som["marks_drawn"].as_array().expect("marks_drawn");
+    let m_in = marks.iter().find(|m| m["id"] == "IN").expect("IN mark");
+    let m_out = marks.iter().find(|m| m["id"] == "OUT").expect("OUT mark");
+    let px0 = m_in["pixel_box"][0].as_f64().unwrap();
+    let py0 = m_in["pixel_box"][1].as_f64().unwrap();
+    assert!(
+        (px0 - exp_x0).abs() <= 2.0 && (py0 - exp_y0).abs() <= 2.0,
+        "SoM pixel box drifted from Viewport: got ({px0},{py0}), expected ({exp_x0},{exp_y0}), som={som}"
+    );
+    assert_eq!(m_out["clipped_out"], true, "out-of-viewport mark was not culled: {m_out}");
+    assert!(m_out.get("badge_box").is_none(), "ghost badge drawn for out-of-viewport mark: {m_out}");
+
+    // 2) verifyDeliverable: 2mm open gap + text-on-line + non-numeric TBD override + atomic save/commit
+    let ver_out = eval_ok(
+        td.path(),
+        r#"
+        const gap = new cad.Drawing({ units: "mm" });
+        gap.layer("WALL");
+        gap.line([0, 0], [1000, 0], { layer: "WALL" });
+        gap.line([1000, 0], [1000, 1000], { layer: "WALL" });
+        gap.line([1000, 1000], [0, 1000], { layer: "WALL" });
+        gap.line([0, 1000], [0, 2], { layer: "WALL" }); // 2mm corner leak
+        gap.text([200, -30], "WALL-TAG", { height: 120, layer: "WALL" }); // crosses line at y=0
+        gap.linearDim([0, 0], [1000, 0], { offset: -300, text: "TBD", layer: "WALL" });
+        gap.linearDim([0, 1000], [1000, 1000], { offset: 300, text: "<>mm", layer: "WALL" });
+        gap.save("ver_bad.dxf");
+
+        const rep = cad.verifyDeliverable("ver_bad.dxf", {
+            no_dim_overrides: true,
+            no_text_overlaps: true,
+            closed_loops: { layer: "WALL", zero_open_gaps: true },
+        });
+
+        let saveErr = "";
+        try {
+            gap.save("never_written.dxf", {
+                verify: { no_dim_overrides: true, no_text_overlaps: true },
+            });
+        } catch (e) {
+            saveErr = e.code || String(e);
+        }
+
+        const doc = cad.open("ver_bad.dxf");
+        const tx = doc.beginEdit();
+        tx.text([500, 500], "EXTRA", { height: 100, layer: "WALL" });
+        let commitErr = "";
+        try {
+            tx.commit("never_committed.dxf", { verify: { no_dim_overrides: true } });
+        } catch (e) {
+            commitErr = e.code || String(e);
+        }
+        doc.close();
+        return { rep, saveErr, commitErr };
+        "#,
+    );
+    let vr = &ver_out["result"];
+    let rep = &vr["rep"];
+    assert_eq!(rep["passed"], false, "rep={rep}");
+    let codes: Vec<&str> = rep["failures"]
+        .as_array()
+        .expect("failures")
+        .iter()
+        .filter_map(|f| f["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"OPEN_GAPS_DETECTED"), "2mm gap missed: {rep}");
+    assert!(codes.contains(&"TEXT_OVERLAP_DETECTED"), "text-on-line missed: {rep}");
+    assert!(codes.contains(&"FAKE_DIMENSION_OVERRIDE"), "TBD override missed: {rep}");
+    let fake_dim_count = rep["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "FAKE_DIMENSION_OVERRIDE")
+        .count();
+    assert_eq!(fake_dim_count, 1, "legitimate <>mm template should pass: {rep}");
+    assert_eq!(vr["saveErr"], "COACH_DELIVERABLE_VERIFICATION_FAILED");
+    assert_eq!(vr["commitErr"], "COACH_DELIVERABLE_VERIFICATION_FAILED");
+    assert!(!td.path().join("never_written.dxf").exists(), "failed save wrote file to disk");
+    assert!(!td.path().join("never_committed.dxf").exists(), "failed commit wrote file to disk");
+    for ent in fs::read_dir(td.path()).expect("read_dir").flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        assert!(!name.contains("__verify_stage__"), "stale staging file left behind: {name}");
+    }
+
+    // 3) moveGuided: DOOR_900 INSERT moves onto vertical & 45-deg slanted walls centered on opening
+    let gm_out = eval_ok(
+        td.path(),
+        r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.layer("WALL");
+        d.layer("DOOR");
+        d.block("DOOR_900", function (b) {
+            b.line([-450, 100], [-450, 1000], { layer: "DOOR" });
+            b.arc([-450, 100], 900, 0, 90, { layer: "DOOR" });
+        });
+        // Horizontal double wall with opening x=[1500, 2400], center=(1950, 0)
+        d.line([0, -100], [1500, -100], { layer: "WALL" });
+        d.line([0, 100], [1500, 100], { layer: "WALL" });
+        d.line([2400, -100], [4000, -100], { layer: "WALL" });
+        d.line([2400, 100], [4000, 100], { layer: "WALL" });
+        d.line([1500, -100], [1500, 100], { layer: "WALL" });
+        d.line([2400, -100], [2400, 100], { layer: "WALL" });
+        // Vertical double wall at x=[5000, 5200]
+        d.line([5000, 0], [5000, 4000], { layer: "WALL" });
+        d.line([5200, 0], [5200, 4000], { layer: "WALL" });
+        // 45-deg slanted double wall around centerline (8000, 1000) -> (11000, 4000), half-thick 100
+        const n = 100 / Math.SQRT2;
+        d.line([8000 - n, 1000 + n], [11000 - n, 4000 + n], { layer: "WALL" });
+        d.line([8000 + n, 1000 - n], [11000 + n, 4000 - n], { layer: "WALL" });
+        d.insert("DOOR_900", [1950, 0], { layer: "DOOR" });
+        d.save("gm_ins.dxf");
+
+        const doc = cad.open("gm_ins.dxf");
+        const doorH = doc.rawEntities({ layer: "DOOR" })[0].handle;
+        const tx = doc.beginEdit();
+        tx.moveGuided([doorH], [5100, 2000], { close_jambs: true });
+        tx.commit("gm_ins_moved.dxf");
+        const tx45 = doc.beginEdit();
+        tx45.moveGuided([doorH], [9500, 2500], { close_jambs: true });
+        tx45.commit("gm_ins_moved45.dxf");
+        doc.close();
+
+        const movedDoc = cad.open("gm_ins_moved.dxf");
+        const ins = movedDoc.inserts({ block: "DOOR_900" })[0];
+        movedDoc.close();
+        const moved45Doc = cad.open("gm_ins_moved45.dxf");
+        const ins45 = moved45Doc.inserts({ block: "DOOR_900" })[0];
+        moved45Doc.close();
+        return { ins, ins45 };
+        "#,
+    );
+    let ins = &gm_out["result"]["ins"];
+    let ix = ins["x"].as_f64().unwrap_or(-1.0);
+    let iy = ins["y"].as_f64().unwrap_or(-1.0);
+    assert!(
+        (ix - 5100.0).abs() < 2.0 && (iy - 2000.0).abs() < 2.0,
+        "DOOR_900 INSERT drifted off vertical opening center (5100,2000): {ins}"
+    );
+    let ins45 = &gm_out["result"]["ins45"];
+    let i45x = ins45["x"].as_f64().unwrap_or(-1.0);
+    let i45y = ins45["y"].as_f64().unwrap_or(-1.0);
+    let rot45 = ins45["rotation_deg"]
+        .as_f64()
+        .or_else(|| ins45["rotation"].as_f64())
+        .unwrap_or(0.0);
+    assert!(
+        (i45x - 9500.0).abs() < 2.0 && (i45y - 2500.0).abs() < 2.0,
+        "DOOR_900 INSERT drifted off 45-deg opening center (9500,2500): {ins45}"
+    );
+    assert!(
+        (rot45.rem_euclid(180.0) - 45.0).abs() < 0.5,
+        "DOOR_900 INSERT rotation off 45 deg: {ins45}"
+    );
+
+    // 4) Real canteen.dwg: frameless sub-views survive schedule table + Contact Sheet <= 80KB & fast
+    let canteen_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs/canteen.dwg");
+    if canteen_src.is_file() {
+        fs::copy(&canteen_src, td.path().join("canteen.dwg")).expect("copy canteen.dwg");
+        let t0 = std::time::Instant::now();
+        let c_out = eval_ok(
+            td.path(),
+            r#"
+            const sv = cad.detectSubViews("canteen.dwg");
+            const cl = cad.clusterSymbols("canteen.dwg");
+            const hasExisting = cl.contact_sheet_items.some(function (it) {
+                return !String(it.id).startsWith("PDF_BLK_");
+            });
+            const hasExploded = cl.contact_sheet_items.some(function (it) {
+                return String(it.id).startsWith("PDF_BLK_");
+            });
+            const sheet = cad.renderContactSheet("canteen.dwg", cl.contact_sheet_items.slice(0, 16), "canteen_sheet.png", {
+                cols: 4,
+                tile_px: 200,
+                max_kb: 80,
+            });
+            // Also verify degenerate zero-area block 4424 renders quickly without timing out
+            const b4424 = cl.existing_insert_items.filter(function (it) { return it.id === "4424"; });
+            let s4424 = null;
+            if (b4424.length > 0) {
+                s4424 = cad.renderContactSheet("canteen.dwg", b4424, "b4424.png", { cols: 1, tile_px: 200, max_kb: 80 });
+            }
+            return { sv, hasExisting, hasExploded, sheet, s4424 };
+            "#,
+        );
+        let elapsed = t0.elapsed();
+        let cr = &c_out["result"];
+        assert_eq!(cr["sv"]["frame_count"], 0, "expected frameless canteen.dwg");
+        assert!(
+            cr["sv"]["sub_view_count"].as_u64().unwrap_or(0) >= 4,
+            "canteen.dwg sub-views were killed by table reject: {}",
+            cr["sv"]
+        );
+        assert_eq!(cr["hasExisting"], true, "existing_inserts starved in contact_sheet_items");
+        assert_eq!(cr["hasExploded"], true, "PDF_BLK_* missing in contact_sheet_items");
+        let skb = cr["sheet"]["size_kb"].as_f64().unwrap_or(999.0);
+        assert!(skb <= 80.5, "canteen_sheet.png exceeded max_kb 80: {skb} KB");
+        if let Some(s4424) = cr.get("s4424").filter(|v| !v.is_null()) {
+            assert_eq!(s4424["ok"], true, "zero-area block 4424 failed: {s4424}");
+        }
+        assert!(
+            elapsed.as_secs() < 240,
+            "canteen detectSubViews+clusterSymbols+17-tile renderContactSheet hung in debug profile: {elapsed:?}"
+        );
+        eprintln!(
+            "[canteen.dwg debug profile] sub_views={}, sheet_kb={skb}, total_elapsed={elapsed:?}",
+            cr["sv"]["sub_view_count"]
+        );
     }
 }

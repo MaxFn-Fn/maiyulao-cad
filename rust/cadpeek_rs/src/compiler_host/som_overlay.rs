@@ -4,7 +4,8 @@
 use super::doc_handle::{parse_bbox_opt, parse_string_list};
 use crate::CadError;
 use crate::render::{
-    check_scene_outputs, encode_pixmap, render_scene_pixmap, RenderBackend, RenderMemOpts,
+    check_scene_outputs, encode_pixmap, render_scene_pixmap, PixelProjector, RenderBackend,
+    RenderMemOpts, Viewport,
 };
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -251,7 +252,7 @@ fn parse_marks(marks_val: &Value) -> Result<Vec<MarkItem>, CadError> {
             .get("id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 24)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 24)
             .ok_or_else(|| CadError::invalid_args(format!("marks[{idx}].id must be 1..=24 chars")))?;
         let bbox = parse_bbox_array(obj.get("bbox"), &format!("marks[{idx}]"))?;
         out.push(MarkItem {
@@ -264,13 +265,13 @@ fn parse_marks(marks_val: &Value) -> Result<Vec<MarkItem>, CadError> {
 }
 
 fn place_non_overlapping_badge(
-    anchor_x: i32,
-    anchor_y: i32,
-    bw: i32,
-    bh: i32,
+    box_rect: [i32; 4],
+    badge_wh: [i32; 2],
     canvas: [i32; 2],
-    placed: &[[i32; 4]],
+    placed_badges: &[[i32; 4]],
+    other_boxes: &[[i32; 4]],
 ) -> [i32; 4] {
+    let [bw, bh] = badge_wh;
     let [cw, ch] = canvas;
     let clamp_rect = |x: i32, y: i32| -> [i32; 4] {
         let x0 = x.clamp(2, (cw - bw - 2).max(2));
@@ -279,59 +280,109 @@ fn place_non_overlapping_badge(
     };
     let step_y = bh + 3;
     let step_x = bw + 4;
+    let [bx0, by0, bx1, by1] = box_rect;
     let mut candidates = vec![
-        clamp_rect(anchor_x, anchor_y - bh - 2),
-        clamp_rect(anchor_x, anchor_y + 2),
+        clamp_rect(bx0, by0 - bh - 2),
+        clamp_rect(bx0, by1 + 2),
+        clamp_rect(bx1 - bw, by0 - bh - 2),
+        clamp_rect(bx1 - bw, by1 + 2),
+        clamp_rect(bx1 + 2, by0),
+        clamp_rect(bx0 - bw - 2, by0),
     ];
     for ring in 1..=20 {
-        candidates.push(clamp_rect(anchor_x, anchor_y - bh - 2 - ring * step_y));
-        candidates.push(clamp_rect(anchor_x, anchor_y + 2 + ring * step_y));
-        candidates.push(clamp_rect(anchor_x + ring * step_x, anchor_y - bh - 2));
+        candidates.push(clamp_rect(bx0, by0 - bh - 2 - ring * step_y));
+        candidates.push(clamp_rect(bx0, by1 + 2 + ring * step_y));
+        candidates.push(clamp_rect(bx0 + ring * step_x, by0 - bh - 2));
+        candidates.push(clamp_rect(bx0 + ring * step_x, by1 + 2));
     }
     for cand in &candidates {
-        if placed.iter().all(|p| !rects_overlap(*p, *cand)) {
+        if placed_badges.iter().all(|p| !rects_overlap(*p, *cand))
+            && other_boxes.iter().all(|p| !rects_overlap(*p, *cand))
+        {
+            return *cand;
+        }
+    }
+    for cand in &candidates {
+        if placed_badges.iter().all(|p| !rects_overlap(*p, *cand)) {
             return *cand;
         }
     }
     candidates[0]
 }
 
+fn project_world_bbox_px(vp: &Viewport, bbox: [f64; 4]) -> [f64; 4] {
+    let corners = [
+        vp.to_px_f64(bbox[0], bbox[1]),
+        vp.to_px_f64(bbox[2], bbox[1]),
+        vp.to_px_f64(bbox[2], bbox[3]),
+        vp.to_px_f64(bbox[0], bbox[3]),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (px, py) in corners {
+        if px.is_finite() && py.is_finite() {
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
 fn draw_marks_on_pixmap(
     pixmap: &mut Pixmap,
-    out_bb: [f64; 4],
+    vp: &Viewport,
     marks: &[MarkItem],
 ) -> Vec<Value> {
     let w = pixmap.width() as i32;
     let h = pixmap.height() as i32;
-    let span_x = (out_bb[2] - out_bb[0]).abs().max(1e-9);
-    let span_y = (out_bb[3] - out_bb[1]).abs().max(1e-9);
     let scale = 2i32;
+
+    let mut projected: Vec<Option<[i32; 4]>> = Vec::with_capacity(marks.len());
+    for m in marks {
+        let [px0, py0, px1, py1] = project_world_bbox_px(vp, m.bbox);
+        if !px0.is_finite()
+            || !py0.is_finite()
+            || px1 < 0.0
+            || px0 >= f64::from(w)
+            || py1 < 0.0
+            || py0 >= f64::from(h)
+        {
+            projected.push(None);
+            continue;
+        }
+        let x0 = (px0.round() as i32).clamp(1, (w - 4).max(1));
+        let y0 = (py0.round() as i32).clamp(1, (h - 4).max(1));
+        let x1 = (px1.round() as i32).max(x0 + 4).clamp(2, (w - 1).max(2));
+        let y1 = (py1.round() as i32).max(y0 + 4).clamp(2, (h - 1).max(2));
+        projected.push(Some([x0, y0, x1, y1]));
+    }
+    let all_boxes: Vec<[i32; 4]> = projected.iter().filter_map(|b| *b).collect();
+
     let mut placed_badges: Vec<[i32; 4]> = Vec::with_capacity(marks.len());
     let mut drawn = Vec::with_capacity(marks.len());
-
-    for m in marks {
-        let px0 = (((m.bbox[0] - out_bb[0]) / span_x) * (w as f64)).round() as i32;
-        let px1 = (((m.bbox[2] - out_bb[0]) / span_x) * (w as f64)).round() as i32;
-        let py0 = (((out_bb[3] - m.bbox[3]) / span_y) * (h as f64)).round() as i32;
-        let py1 = (((out_bb[3] - m.bbox[1]) / span_y) * (h as f64)).round() as i32;
-        let box_rect = [
-            px0.min(px1).clamp(1, (w - 4).max(1)),
-            py0.min(py1).clamp(1, (h - 4).max(1)),
-            px0.max(px1).max(px0.min(px1) + 4).clamp(2, (w - 1).max(2)),
-            py0.max(py1).max(py0.min(py1) + 4).clamp(2, (h - 1).max(2)),
-        ];
+    for (m, opt_box) in marks.iter().zip(projected.iter()) {
+        let Some(box_rect) = *opt_box else {
+            drawn.push(json!({
+                "id": m.id,
+                "world_bbox": m.bbox,
+                "clipped_out": true,
+            }));
+            continue;
+        };
         stroke_rect_rgba(pixmap, box_rect, 2, [m.color[0], m.color[1], m.color[2], 255]);
-
         let tag = format!("[#{}]", m.id);
         let text_w = (tag.chars().count() as i32) * 6 * scale;
         let text_h = 7 * scale;
         let badge = place_non_overlapping_badge(
-            box_rect[0],
-            box_rect[1],
-            text_w + 8,
-            text_h + 6,
+            box_rect,
+            [text_w + 8, text_h + 6],
             [w, h],
             &placed_badges,
+            &all_boxes,
         );
         placed_badges.push(badge);
         fill_rect_rgba(pixmap, badge, [m.color[0], m.color[1], m.color[2], 255]);
@@ -343,9 +394,82 @@ fn draw_marks_on_pixmap(
             "pixel_box": box_rect,
             "badge_box": badge,
             "color": m.color,
+            "clipped_out": false,
         }));
     }
     drawn
+}
+
+fn encode_pixmap_bounded(
+    pixmap: &Pixmap,
+    out_path: &Path,
+    max_kb: usize,
+) -> Result<(f64, u32, u32), CadError> {
+    let is_png = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    let (mut size_kb, mut out_w, mut out_h) =
+        encode_pixmap(pixmap, out_path, max_kb).map_err(CadError::from)?;
+    if !is_png || max_kb == 0 || size_kb <= max_kb as f64 {
+        return Ok((size_kb, out_w, out_h));
+    }
+    let mut cur_w = pixmap.width();
+    let mut cur_h = pixmap.height();
+    let mut cur_data = pixmap.data().to_vec();
+    for _ in 0..4 {
+        if size_kb <= max_kb as f64 || cur_w < 96 || cur_h < 96 {
+            break;
+        }
+        let ratio = ((max_kb as f64 / size_kb.max(1.0)).sqrt() * 0.90).clamp(0.45, 0.85);
+        let nw = ((cur_w as f64 * ratio).round() as u32).max(64);
+        let nh = ((cur_h as f64 * ratio).round() as u32).max(64);
+        let Some(img) = image::RgbaImage::from_raw(cur_w, cur_h, cur_data.clone()) else {
+            break;
+        };
+        let resized = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+        let raw = resized.into_raw();
+        let Some(size) = tiny_skia::IntSize::from_wh(nw, nh) else {
+            break;
+        };
+        let Some(pm) = Pixmap::from_vec(raw.clone(), size) else {
+            break;
+        };
+        let (kb, fw, fh) = encode_pixmap(&pm, out_path, max_kb).map_err(CadError::from)?;
+        size_kb = kb;
+        out_w = fw;
+        out_h = fh;
+        cur_w = nw;
+        cur_h = nh;
+        cur_data = raw;
+    }
+    Ok((size_kb, out_w, out_h))
+}
+
+fn rescale_mark_rects(marks_drawn: &mut [Value], sx: f64, sy: f64) {
+    let scale_rect = |v: &mut Value| {
+        if let Some(arr) = v.as_array_mut() {
+            if arr.len() == 4 {
+                let coords: Vec<f64> = arr.iter().map(|n| n.as_f64().unwrap_or(0.0)).collect();
+                *v = json!([
+                    (coords[0] * sx).round() as i32,
+                    (coords[1] * sy).round() as i32,
+                    (coords[2] * sx).round() as i32,
+                    (coords[3] * sy).round() as i32,
+                ]);
+            }
+        }
+    };
+    for m in marks_drawn {
+        if let Some(obj) = m.as_object_mut() {
+            if let Some(pb) = obj.get_mut("pixel_box") {
+                scale_rect(pb);
+            }
+            if let Some(bb) = obj.get_mut("badge_box") {
+                scale_rect(bb);
+            }
+        }
+    }
 }
 
 /// Render a raster image with crisp Set-of-Mark (`[#id]`) boxes and collision-free badges.
@@ -380,7 +504,7 @@ pub(super) fn render_with_marks(
     )?;
     let layers = parse_string_list(get("layer").or_else(|| get("layers")));
     let layers = (!layers.is_empty()).then_some(layers.as_slice());
-    let max_px = get("max_px").and_then(Value::as_u64).map_or(1200, |n| n as u32);
+    let max_px = get("max_px").and_then(Value::as_u64).map_or(1000, |n| n as u32);
     let max_kb = get("max_kb").and_then(Value::as_u64).map_or(100, |n| n as usize);
 
     check_scene_outputs(Path::new(path), out_path, None, false)?;
@@ -400,9 +524,18 @@ pub(super) fn render_with_marks(
         renderer: RenderBackend::Auto,
     })?;
 
-    let marks_drawn = draw_marks_on_pixmap(&mut rendered.pixmap, rendered.out_bb, &marks);
+    let orig_w = rendered.pixmap.width();
+    let orig_h = rendered.pixmap.height();
+    let mut marks_drawn = draw_marks_on_pixmap(&mut rendered.pixmap, &rendered.vp, &marks);
     let (size_kb, final_w, final_h) =
-        encode_pixmap(&rendered.pixmap, Path::new(out_path), max_kb).map_err(CadError::from)?;
+        encode_pixmap_bounded(&rendered.pixmap, Path::new(out_path), max_kb)?;
+    if final_w != orig_w || final_h != orig_h {
+        rescale_mark_rects(
+            &mut marks_drawn,
+            f64::from(final_w) / f64::from(orig_w.max(1)),
+            f64::from(final_h) / f64::from(orig_h.max(1)),
+        );
+    }
     let outcome = rendered.into_outcome(out_path.to_owned(), final_w, final_h, size_kb);
     let mut val = serde_json::to_value(outcome).map_err(|e| CadError::runtime(e.to_string()))?;
     if let Some(obj) = val.as_object_mut() {
@@ -437,7 +570,7 @@ fn parse_contact_items(items_val: &Value) -> Result<Vec<ContactItem>, CadError> 
             .get("id")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 24)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 24)
             .ok_or_else(|| CadError::invalid_args(format!("items[{idx}].id must be 1..=24 chars")))?;
         let bbox = parse_bbox_array(obj.get("bbox"), &format!("items[{idx}]"))?;
         let pad_ratio = obj
@@ -520,6 +653,18 @@ pub(super) fn render_contact_sheet(
         .ok_or_else(|| CadError::invalid_args("contact sheet dimensions exceed memory limits"))?;
     master.fill(tiny_skia::Color::WHITE);
 
+    let min_world_span = crate::scene_ir::load_scene_snapshot_with_hidden(
+        path,
+        layout,
+        !flag("no_rotate"),
+        None,
+        false,
+    )
+    .ok()
+    .and_then(|s| super::geometry_audit::scene_bbox(&s))
+    .map(|bb| ((bb[2] - bb[0]).hypot(bb[3] - bb[1]) * 0.004).max(1.0))
+    .unwrap_or(1.0);
+
     let mut meta_items = Vec::with_capacity(items.len());
     crate::with_request_layout_snapshot(path, layout, || {
         for (idx, item) in items.iter().enumerate() {
@@ -527,12 +672,25 @@ pub(super) fn render_contact_sheet(
             let col = (idx as u32) % cols;
             let x0 = col * tile_px;
             let y0 = row * cell_h;
+            let (mut cx0, mut cy0, mut cx1, mut cy1) = item.crop_bbox;
+            let cw = (cx1 - cx0).abs();
+            let ch = (cy1 - cy0).abs();
+            if cw.max(ch) < min_world_span {
+                let mx = 0.5 * (cx0 + cx1);
+                let my = 0.5 * (cy0 + cy1);
+                let half = 0.5 * min_world_span;
+                cx0 = mx - half;
+                cx1 = mx + half;
+                cy0 = my - half;
+                cy1 = my + half;
+            }
+            let safe_crop = (cx0, cy0, cx1, cy1);
             let rendered = render_scene_pixmap(&RenderMemOpts {
                 path,
                 layout,
                 auto_rotate: !flag("no_rotate"),
                 theme,
-                bbox_override: Some(item.crop_bbox),
+                bbox_override: Some(safe_crop),
                 max_px: tile_px,
                 font_path: None,
                 ctb_path: None,
@@ -546,10 +704,15 @@ pub(super) fn render_contact_sheet(
 
             let hdr = [x0 as i32, y0 as i32, (x0 + tile_px) as i32, (y0 + HEADER_H) as i32];
             fill_rect_rgba(&mut master, hdr, [item.color[0], item.color[1], item.color[2], 255]);
-            let title = if item.label.is_empty() {
+            let rest = item
+                .label
+                .strip_prefix(item.id.as_str())
+                .unwrap_or(&item.label)
+                .trim();
+            let title = if rest.is_empty() {
                 format!("[#{}]", item.id)
             } else {
-                format!("[#{}] {}", item.id, item.label)
+                format!("[#{}] {}", item.id, rest)
             };
             let max_chars = ((tile_px.saturating_sub(10)) / 12) as usize;
             let clipped: String = title.chars().take(max_chars.max(4)).collect();
@@ -570,7 +733,7 @@ pub(super) fn render_contact_sheet(
                 "id": item.id,
                 "label": item.label,
                 "world_bbox": item.bbox,
-                "crop_bbox": [item.crop_bbox.0, item.crop_bbox.1, item.crop_bbox.2, item.crop_bbox.3],
+                "crop_bbox": [safe_crop.0, safe_crop.1, safe_crop.2, safe_crop.3],
                 "row": row,
                 "col": col,
                 "tile_pixel_rect": [x0, y0, x0 + tile_px, y0 + cell_h],
@@ -580,7 +743,7 @@ pub(super) fn render_contact_sheet(
     })?;
 
     let (size_kb, final_w, final_h) =
-        encode_pixmap(&master, Path::new(out_path), max_kb).map_err(CadError::from)?;
+        encode_pixmap_bounded(&master, Path::new(out_path), max_kb)?;
     Ok(json!({
         "ok": true,
         "out_path": out_path,

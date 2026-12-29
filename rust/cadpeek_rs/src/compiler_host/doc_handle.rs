@@ -749,6 +749,39 @@ impl OpenDocHandle {
             .as_ref().map_err(Clone::clone)
     }
 
+    fn entity_intersects_bbox(
+        doc: &acadrust::CadDocument,
+        e: &acadrust::EntityType,
+        bf: [f64; 4],
+    ) -> bool {
+        let ebb = super::guided_edit::entity_2d_bbox(doc, e).or_else(|| match e {
+            acadrust::EntityType::Text(t) => Some([
+                t.insertion_point.x,
+                t.insertion_point.y,
+                t.insertion_point.x,
+                t.insertion_point.y,
+            ]),
+            acadrust::EntityType::MText(m) => Some([
+                m.insertion_point.x,
+                m.insertion_point.y,
+                m.insertion_point.x,
+                m.insertion_point.y,
+            ]),
+            acadrust::EntityType::Point(p) => {
+                Some([p.location.x, p.location.y, p.location.x, p.location.y])
+            }
+            acadrust::EntityType::Dimension(d) => {
+                let dp = d.base().definition_point;
+                Some([dp.x, dp.y, dp.x, dp.y])
+            }
+            _ => None,
+        });
+        let Some([ex0, ey0, ex1, ey1]) = ebb else {
+            return false;
+        };
+        !(ex1 < bf[0] || ex0 > bf[2] || ey1 < bf[1] || ey0 > bf[3])
+    }
+
     fn method_raw_entities(
         &self,
         opts: Option<&serde_json::Map<String, Value>>,
@@ -778,6 +811,7 @@ impl OpenDocHandle {
             .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
             .and_then(Value::as_str)
             .map(str::to_ascii_lowercase);
+        let bbox_filter = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
         let PageCursor { mut offset, limit } = page_cursor(opts);
 
         let mut rows = Vec::new();
@@ -811,6 +845,11 @@ impl OpenDocHandle {
                     continue;
                 };
                 if !ins.block_name.to_ascii_lowercase().contains(pat.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(bf) = bbox_filter {
+                if !Self::entity_intersects_bbox(&self.cached.doc, e, bf) {
                     continue;
                 }
             }

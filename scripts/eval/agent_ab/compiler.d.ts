@@ -259,7 +259,7 @@ declare namespace cad {
     entities(opts?: DocPageOptions & { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; include_occluded?: boolean; expand_blocks?: boolean; include_points?: boolean }): EntityInfo[];
     lineage(opts: { id: string } | { handle: string }): (EntityLineage & { children: string[] }) | null;
     /** Top-level entities in drawing order, counting each INSERT once. */
-    rawEntities(opts?: DocPageOptions & { lineage?: boolean; type?: string | string[]; layer?: string | string[]; block?: string; include_hidden?: boolean }): RawEntityInfo[];
+    rawEntities(opts?: DocPageOptions & { lineage?: boolean; type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; include_hidden?: boolean }): RawEntityInfo[];
     /** Same anchor order as entities({ type: "ANY_TEXT" }). */
     texts(opts?: DocPageOptions & { layer?: string | string[]; regex?: string; bbox?: number[] | string; include_hidden?: boolean; include_occluded?: boolean }): Array<{ handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; text: string; x: number; y: number; height: number; rotation: number; bbox: number[] }>;
     dimensions(opts?: { layer?: string | string[]; include_hidden?: boolean }): DimInfo[];
@@ -397,7 +397,7 @@ declare namespace cad {
      * stop: a 9th open drawing without any `save()` (a drawing opens at 2048 objects), and more than 500000 objects in
      * drawings with a failed save or with new changes. Use `close()` for drawings that you do not need.
      */
-    save(outPath: string, opts?: { version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; include_entities?: boolean; include_changes?: boolean }): Result;
+    save(outPath: string, opts?: { version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; include_entities?: boolean; include_changes?: boolean; verify?: DeliverableChecks }): Result;
     /** Ends this drawing and frees its memory. Later calls throw `COACH_DRAWING_CLOSED`. */
     close(): Result;
     dispose(): Result;
@@ -474,7 +474,7 @@ declare namespace cad {
     undo(): this;
     redo(): this;
     /** Commits the edit. Non-strict fallback is enabled by default (`allow_lossy: true`); pass `strict: true` or `allow_lossy: false` to enforce lossless refusal. */
-    commit(outPath: string, opts?: { allow_lossy?: boolean; strict?: boolean; strict_lossless?: boolean; dry_run?: boolean; max_operations?: number; max_entities?: number; max_geometry_budget?: number; include_entities?: boolean; include_changes?: boolean }): Result;
+    commit(outPath: string, opts?: { allow_lossy?: boolean; strict?: boolean; strict_lossless?: boolean; dry_run?: boolean; max_operations?: number; max_entities?: number; max_geometry_budget?: number; include_entities?: boolean; include_changes?: boolean; verify?: DeliverableChecks }): Result;
   }
 
   interface HistoryEntry {
@@ -841,7 +841,7 @@ declare namespace cad {
   interface DeliverableChecks {
     no_dim_overrides?: boolean;
     expected_dims?: Array<{ value: number; tol?: number; layer?: string; label?: string }>;
-    no_text_overlaps?: boolean | { layer?: string; max_overlaps?: number };
+    no_text_overlaps?: boolean | { layer?: string; max_overlaps?: number; check_lines?: boolean };
     closed_loops?: { min_count?: number; max_count?: number; expected_total_area?: number; area_tol_ratio?: number; layer?: string; zero_open_gaps?: boolean; gap_tol?: number };
     expected_blocks?: Array<{ name: string; count?: number; min_count?: number }>;
     expected_entities?: { min_total?: number; required_layers?: string[] };

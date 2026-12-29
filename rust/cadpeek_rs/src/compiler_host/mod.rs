@@ -715,7 +715,12 @@ impl CadCompilerHost {
         let raw_in = req_arg_str(args, 0, "verifyDeliverable(path, checks, opts?)").map_err(crate::CadError::from)?;
         let checks = args.get(1).ok_or_else(|| crate::CadError::invalid_args("verifyDeliverable requires checks object"))?;
         let pi = self.resolve_str(raw_in).map_err(crate::CadError::from)?;
-        verify_deliverable::verify_deliverable_in_process(&pi, checks, args.get(2).and_then(Value::as_object))
+        let opts = args.get(2).and_then(Value::as_object);
+        let publish_to = match opts.and_then(|o| o.get("publish_to")).and_then(Value::as_str) {
+            Some(p) => Some(self.resolve_str(p).map_err(crate::CadError::from)?),
+            None => None,
+        };
+        verify_deliverable::verify_deliverable_in_process(&pi, checks, opts, publish_to.as_deref())
             .map(HostReturn::Json)
     }
 

@@ -160,7 +160,7 @@ fn add_line_op(p0: [f64; 2], p1: [f64; 2], layer: &str, aci: Option<u8>) -> Valu
 }
 
 fn delete_handle_op(hex: &str) -> Value {
-    json!({ "op": "delete", "handle_hex": hex })
+    json!({ "op": "delete", "handle_hex": hex, "etype": "LINE" })
 }
 
 pub(super) fn entity_2d_bbox(doc: &CadDocument, e: &EntityType) -> Option<[f64; 4]> {
@@ -599,7 +599,7 @@ fn find_dest_single_rail(
 }
 
 fn coach_err(code: &str, msg: &str) -> CadError {
-    CadError::invalid_args(
+    CadError::runtime(
         json!({ "code": code, "name": "CoachError", "message": msg }).to_string(),
     )
 }

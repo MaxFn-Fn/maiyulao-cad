@@ -44,6 +44,41 @@ fn layer_matches(entity_layer: &str, filter: Option<&str>) -> bool {
     entity_layer.eq_ignore_ascii_case(f)
 }
 
+/// Exact 2D Liang–Barsky segment vs closed AABB intersection test.
+pub(super) fn segment_intersects_aabb(p0: [f64; 2], p1: [f64; 2], rect: [f64; 4]) -> bool {
+    let [xmin, ymin, xmax, ymax] = rect;
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [
+        (-dx, p0[0] - xmin),
+        (dx, xmax - p0[0]),
+        (-dy, p0[1] - ymin),
+        (dy, ymax - p0[1]),
+    ] {
+        if p.abs() <= 1e-12 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                t0 = t0.max(r);
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                t1 = t1.min(r);
+            }
+        }
+    }
+    t0 <= t1
+}
+
 fn check_dim_overrides(ctx: &VerifyCtx<'_>, checks: &Map<String, Value>, failures: &mut Vec<Value>) -> usize {
     let enabled = checks
         .get("no_dim_overrides")
@@ -56,7 +91,8 @@ fn check_dim_overrides(ctx: &VerifyCtx<'_>, checks: &Map<String, Value>, failure
     for d in ctx.dims {
         let is_over = d.get("is_overridden").and_then(Value::as_bool).unwrap_or(false);
         let delta = d.get("mismatch_delta").and_then(Value::as_f64).unwrap_or(0.0);
-        if is_over && delta > tol {
+        let non_numeric = is_over && d.get("numeric_text").is_none_or(Value::is_null);
+        if is_over && (delta > tol || non_numeric) {
             failures.push(json!({
                 "code": "FAKE_DIMENSION_OVERRIDE",
                 "handle": d.get("handle").cloned().unwrap_or(Value::Null),
@@ -64,6 +100,7 @@ fn check_dim_overrides(ctx: &VerifyCtx<'_>, checks: &Map<String, Value>, failure
                 "display_text": d.get("display_text").cloned().unwrap_or(Value::Null),
                 "actual_measurement": d.get("actual_measurement").cloned().unwrap_or(Value::Null),
                 "mismatch_delta": delta,
+                "non_numeric_override": non_numeric,
                 "bbox": d.get("bbox").cloned().unwrap_or(Value::Null),
             }));
         }
@@ -105,7 +142,8 @@ fn check_expected_dims(ctx: &VerifyCtx<'_>, checks: &Map<String, Value>, failure
             let actual = d.get("actual_measurement").and_then(Value::as_f64).unwrap_or(f64::NAN);
             let is_over = d.get("is_overridden").and_then(Value::as_bool).unwrap_or(false);
             let mismatch = d.get("mismatch_delta").and_then(Value::as_f64).unwrap_or(0.0);
-            actual.is_finite() && (actual - target).abs() <= tol && !(is_over && mismatch > tol)
+            let non_numeric = is_over && d.get("numeric_text").is_none_or(Value::is_null);
+            actual.is_finite() && (actual - target).abs() <= tol && !(is_over && (mismatch > tol || non_numeric))
         });
         if !matched {
             failures.push(json!({
@@ -120,28 +158,129 @@ fn check_expected_dims(ctx: &VerifyCtx<'_>, checks: &Map<String, Value>, failure
     list.len()
 }
 
+struct TextBox<'a> {
+    handle: &'a str,
+    text: &'a str,
+    bbox: [f64; 4],
+    height: f64,
+}
+
+fn count_text_line_overlaps(
+    ctx: &VerifyCtx<'_>,
+    items: &[TextBox<'_>],
+    layer_filter: Option<&str>,
+    samples: &mut Vec<Value>,
+) -> usize {
+    struct GeomSeg<'a> {
+        handle: &'a str,
+        etype: &'a str,
+        p0: [f64; 2],
+        p1: [f64; 2],
+    }
+    let mut segs: Vec<GeomSeg<'_>> = Vec::new();
+    for e in &ctx.scene.entities {
+        if ctx.scene.is_layer_hidden(&e.layer)
+            || e.occluded_by_wipeout
+            || !layer_matches(&e.layer, layer_filter)
+            || !matches!(
+                e.etype.as_str(),
+                "LINE" | "LWPOLYLINE" | "POLYLINE" | "ARC" | "CIRCLE" | "ELLIPSE" | "SPLINE"
+            )
+            || e.points.len() < 2
+        {
+            continue;
+        }
+        for pair in e.points.windows(2) {
+            segs.push(GeomSeg {
+                handle: &e.handle_hex,
+                etype: &e.etype,
+                p0: pair[0],
+                p1: pair[1],
+            });
+        }
+        if e.closed && e.points.len() >= 3 {
+            if let (Some(&first), Some(&last)) = (e.points.first(), e.points.last()) {
+                if (first[0] - last[0]).hypot(first[1] - last[1]) > ctx.sctx.geom_eps() {
+                    segs.push(GeomSeg {
+                        handle: &e.handle_hex,
+                        etype: &e.etype,
+                        p0: last,
+                        p1: first,
+                    });
+                }
+            }
+        }
+    }
+    if segs.is_empty() {
+        return 0;
+    }
+    let nodes: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = segs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            GeomWithData::new(
+                Rectangle::from_corners(
+                    [s.p0[0].min(s.p1[0]), s.p0[1].min(s.p1[1])],
+                    [s.p0[0].max(s.p1[0]), s.p0[1].max(s.p1[1])],
+                ),
+                i,
+            )
+        })
+        .collect();
+    let tree = RTree::bulk_load(nodes);
+    let mut seen_pairs: HashSet<(&str, &str)> = HashSet::new();
+    let mut count = 0usize;
+    for t in items {
+        let inset = (0.04 * t.height).min(0.25 * (t.bbox[3] - t.bbox[1]));
+        let box_rect = [
+            t.bbox[0] + inset,
+            t.bbox[1] + inset,
+            t.bbox[2] - inset,
+            t.bbox[3] - inset,
+        ];
+        if box_rect[2] <= box_rect[0] || box_rect[3] <= box_rect[1] {
+            continue;
+        }
+        let env = AABB::from_corners([box_rect[0], box_rect[1]], [box_rect[2], box_rect[3]]);
+        for hit in tree.locate_in_envelope_intersecting(env) {
+            let s = &segs[hit.data];
+            if segment_intersects_aabb(s.p0, s.p1, box_rect)
+                && seen_pairs.insert((t.handle, s.handle))
+            {
+                count += 1;
+                if samples.len() < 16 {
+                    samples.push(json!({
+                        "kind": "text_vs_geometry",
+                        "text_handle": t.handle,
+                        "text": t.text,
+                        "geom_handle": s.handle,
+                        "geom_type": s.etype,
+                        "text_bbox": t.bbox,
+                    }));
+                }
+            }
+        }
+    }
+    count
+}
+
 fn check_text_overlaps(
     ctx: &VerifyCtx<'_>,
     checks: &Map<String, Value>,
     failures: &mut Vec<Value>,
 ) -> (usize, usize) {
-    let (enabled, layer_filter, max_overlaps) = match checks.get("no_text_overlaps") {
-        Some(Value::Bool(true)) => (true, None, 0usize),
+    let (enabled, layer_filter, max_overlaps, check_lines) = match checks.get("no_text_overlaps") {
+        Some(Value::Bool(true)) => (true, None, 0usize, true),
         Some(Value::Object(o)) => (
             true,
             o.get("layer").and_then(Value::as_str),
             o.get("max_overlaps").and_then(Value::as_u64).unwrap_or(0) as usize,
+            o.get("check_lines").and_then(Value::as_bool).unwrap_or(true),
         ),
         _ => return (0, 0),
     };
     if !enabled {
         return (0, 0);
-    }
-    struct TextBox<'a> {
-        handle: &'a str,
-        text: &'a str,
-        bbox: [f64; 4],
-        height: f64,
     }
     let items: Vec<TextBox<'_>> = ctx
         .scene
@@ -174,7 +313,7 @@ fn check_text_overlaps(
         })
         .collect();
     let tree = RTree::bulk_load(tree_nodes);
-    let mut overlap_count = 0usize;
+    let mut text_text_overlaps = 0usize;
     let mut samples = Vec::new();
     for (i, a) in items.iter().enumerate() {
         let env = AABB::from_corners([a.bbox[0], a.bbox[1]], [a.bbox[2], a.bbox[3]]);
@@ -190,9 +329,10 @@ fn check_text_overlaps(
             let ox1 = a.bbox[2].min(b.bbox[2]) - inset;
             let oy1 = a.bbox[3].min(b.bbox[3]) - inset;
             if ox1 > ox0 && oy1 > oy0 {
-                overlap_count += 1;
+                text_text_overlaps += 1;
                 if samples.len() < 16 {
                     samples.push(json!({
+                        "kind": "text_vs_text",
                         "handle_a": a.handle,
                         "text_a": a.text,
                         "handle_b": b.handle,
@@ -203,15 +343,23 @@ fn check_text_overlaps(
             }
         }
     }
-    if overlap_count > max_overlaps {
+    let text_line_overlaps = if check_lines {
+        count_text_line_overlaps(ctx, &items, layer_filter, &mut samples)
+    } else {
+        0
+    };
+    let total = text_text_overlaps + text_line_overlaps;
+    if total > max_overlaps {
         failures.push(json!({
             "code": "TEXT_OVERLAP_DETECTED",
-            "overlap_count": overlap_count,
+            "overlap_count": total,
+            "text_overlap_count": text_text_overlaps,
+            "text_line_overlap_count": text_line_overlaps,
             "max_overlaps": max_overlaps,
             "samples": samples,
         }));
     }
-    (1, overlap_count)
+    (1, total)
 }
 
 /// Endpoints of open boundary curves that close against nothing within `tol`.
@@ -354,7 +502,7 @@ fn check_closed_loops(
     }
     let zero_open_gaps = spec.get("zero_open_gaps").and_then(Value::as_bool) == Some(true);
     if zero_open_gaps {
-        let tol = gap_tol.unwrap_or_else(|| ctx.sctx.snap_tol());
+        let tol = gap_tol.unwrap_or_else(|| ctx.sctx.coincident_tol());
         let (open_count, samples) = open_curve_endpoints(ctx.scene, layer, tol);
         if open_count > 0 {
             failures.push(json!({
@@ -545,11 +693,27 @@ fn check_blocks_entities_and_span(
     count
 }
 
+fn publish_staged_file(stage_path: &str, final_path: &str, passed: bool) -> Result<(), CadError> {
+    if !passed {
+        let _ = std::fs::remove_file(stage_path);
+        return Ok(());
+    }
+    if std::fs::rename(stage_path, final_path).is_err() {
+        std::fs::copy(stage_path, final_path).map_err(|e| {
+            let _ = std::fs::remove_file(stage_path);
+            CadError::runtime(format!("failed to publish verified deliverable '{final_path}': {e}"))
+        })?;
+        let _ = std::fs::remove_file(stage_path);
+    }
+    Ok(())
+}
+
 /// Evaluate deterministic deliverable assertions for `path` (`cad.verifyDeliverable`).
 pub(super) fn verify_deliverable_in_process(
     path: &str,
     checks_val: &Value,
     opts: Option<&Map<String, Value>>,
+    publish_to: Option<&str>,
 ) -> Result<Value, CadError> {
     let checks = checks_val
         .as_object()
@@ -607,6 +771,9 @@ pub(super) fn verify_deliverable_in_process(
         .filter(|e| !scene.is_layer_hidden(&e.layer))
         .count();
     let passed = failures.is_empty();
+    if let Some(final_path) = publish_to {
+        publish_staged_file(path, final_path, passed)?;
+    }
     let hint = if passed {
         "All deterministic checks passed; render a <=95KB preview via cad.render(...) before presenting to the user."
     } else {

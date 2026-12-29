@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::CadError;
 
-const DEFAULT_ANGLE_TOL_DEG: f64 = 0.20;
+const DEFAULT_ANGLE_TOL_DEG: f64 = 0.08;
 const MAX_ANGLE_TOL_DEG: f64 = 0.45;
 const MIN_ANGLE_TOL_DEG: f64 = 0.01;
 
@@ -396,7 +396,10 @@ fn has_transverse_crossing(
         if group_set.contains(&hit.data) {
             continue;
         }
-        if angle_diff_pi(all_lines[hit.data].theta(), dir_theta) > 15.0_f64.to_radians() {
+        let seg = &all_lines[hit.data];
+        if angle_diff_pi(seg.theta(), dir_theta) > 15.0_f64.to_radians()
+            && super::verify_deliverable::segment_intersects_aabb(seg.p0, seg.p1, gap_box)
+        {
             return true;
         }
     }
