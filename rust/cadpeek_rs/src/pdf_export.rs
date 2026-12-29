@@ -90,6 +90,8 @@ pub struct PdfPageInfo {
     #[serde(skip)]
     pub(crate) vp_mm_per_pt: Option<f64>,
     #[serde(skip)]
+    wide_dash_fallbacks: crate::rich_ir::normalize::WideDashFallbacks,
+    #[serde(skip)]
     ambiguous_frame_scale: bool,
     #[serde(skip)]
     detail_measures: Vec<frame_scale::ViewMeasure>,
@@ -1186,6 +1188,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             let pen = self.geometric_pen(rgb_col, *constant_width_world, alpha_f);
             self.emit_polyline(pts, *closed, pen);
         } else {
+            let lineweight = stroke(*width_mul);
             let w = if *constant_width_world > 1e-6 {
                 let world = (*constant_width_world * self.vp.scale) as f32;
                 if pen.is_some() {
@@ -1195,7 +1198,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     world.clamp(base_lw, max_pt)
                 }
             } else {
-                stroke(*width_mul)
+                lineweight
             };
             let arc = pdf.arcs.binary_search_by_key(&index, |entry| entry.0).ok()
                 .and_then(|i| self.vp.circular_path(pdf.arcs[i].1));
@@ -1203,11 +1206,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 || cad_kernel::geom2d::polyline_perimeter(pts, *closed) * self.vp.scale,
                 |(_, length)| *length,
             );
+            // A dashed pen uses butt caps, so a polyline width never closes a
+            // gap. Judge gaps by the lineweight, as PNG and SVG do (#1046).
             let dash = self.resolve_dash(
                 style,
                 *force_solid,
                 *explicit_dash_px,
-                w,
+                lineweight,
                 length,
             );
             if let Some((path, _)) = arc {
@@ -1967,6 +1972,7 @@ fn render_prepared_into_pdf_doc(
         width_pt: vp.width_pt,
         height_pt: vp.height_pt,
         model_mm_per_paper_mm,
+        wide_dash_fallbacks: ir.wide_dash_fallbacks,
         ambiguous_frame_scale: matches!(frame_scale, frame_scale::FrameScale::Ambiguous | frame_scale::FrameScale::Mixed(_)),
         detail_measures: match frame_scale {
             frame_scale::FrameScale::Mixed(views) => views,
@@ -2018,6 +2024,14 @@ fn compute_page_vp_mm_per_pt(doc: &CadDocument, raw_layout: &str, pt_per_unit: f
     let mm_per_unit = crate::scene_ir::resolve_drawing_units(doc).to_mm?;
     let mm_per_pt = mm_per_unit / pt_per_unit;
     (mm_per_pt.is_finite() && mm_per_pt > 0.0).then_some(mm_per_pt)
+}
+
+fn append_wide_dash_fallbacks(pages: &[PdfPageInfo], reasons: &mut Vec<String>) {
+    let mut flags = crate::rich_ir::normalize::WideDashFallbacks::default();
+    for page in pages {
+        flags.merge(page.wide_dash_fallbacks);
+    }
+    flags.append_reasons(reasons);
 }
 
 fn attach_page_outlines(pdf_doc: &mut Document, pages: &[PdfPageInfo]) {
@@ -2090,6 +2104,7 @@ fn finish_pdf(
         path_str, out_path_str, doc, probe, xref_status, doc_hit, font_source, mut degraded_reasons,
     } = source;
     let path = Path::new(path_str);
+    append_wide_dash_fallbacks(&pages, &mut degraded_reasons);
     attach_page_outlines(&mut pdf_doc, &pages);
     push_linetype_limits(&pages, &mut degraded_reasons);
     if pages.iter().any(|p| p.invalid_lineage) {
@@ -2477,6 +2492,7 @@ fn finalize_pdf_outcome(
         _pdf_budget,
     } = built;
     let path = Path::new(path_str);
+    append_wide_dash_fallbacks(&pages, &mut degraded_reasons);
     attach_page_outlines(&mut pdf_doc, &pages);
     push_linetype_limits(&pages, &mut degraded_reasons);
     if pages.iter().any(|p| p.invalid_lineage) {
@@ -2821,6 +2837,7 @@ fn finalize_diff_redline_pdf(
         info,
         pdf_layers,
     } = built;
+    info.wide_dash_fallbacks.append_reasons(&mut degraded_reasons);
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,
