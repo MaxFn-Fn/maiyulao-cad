@@ -2086,6 +2086,7 @@ fn load_pdf_ctb(ctb_path: Option<&str>, degraded_reasons: &mut Vec<String>) -> O
 struct PdfSource<'a> {
     path_str: &'a str,
     out_path_str: &'a str,
+    shx_dir: Option<&'a str>,
     doc: &'a CadDocument,
     probe: &'a crate::ProbeInfo,
     xref_status: &'a [crate::fidelity_ext::XrefStatusItem],
@@ -2101,7 +2102,7 @@ fn finish_pdf(
     pdf_layers: &Layers,
 ) -> Result<PdfExportOutcome, String> {
     let PdfSource {
-        path_str, out_path_str, doc, probe, xref_status, doc_hit, font_source, mut degraded_reasons,
+        path_str, out_path_str, shx_dir, doc, probe, xref_status, doc_hit, font_source, mut degraded_reasons,
     } = source;
     let path = Path::new(path_str);
     append_wide_dash_fallbacks(&pages, &mut degraded_reasons);
@@ -2118,7 +2119,7 @@ fn finish_pdf(
         doc,
         probe,
         xref_status,
-        None,
+        shx_dir,
         Some(path),
         cycle_total,
         depth_total,
@@ -2475,7 +2476,7 @@ fn build_pdf_document_with_scale(
 
 fn finalize_pdf_outcome(
     built: BuiltPdfDocument,
-    path_str: &str,
+    opts: &PdfExportMemOpts<'_>,
     out_path_opt: Option<&str>,
 ) -> Result<(PdfExportOutcome, Option<Vec<u8>>), crate::CadError> {
     let BuiltPdfDocument {
@@ -2491,6 +2492,7 @@ fn finalize_pdf_outcome(
         pdf_layers,
         _pdf_budget,
     } = built;
+    let path_str = opts.path;
     let path = Path::new(path_str);
     append_wide_dash_fallbacks(&pages, &mut degraded_reasons);
     attach_page_outlines(&mut pdf_doc, &pages);
@@ -2506,7 +2508,7 @@ fn finalize_pdf_outcome(
         &doc,
         &probe,
         &xref_status,
-        None,
+        opts.shx_dir,
         Some(path),
         cycle_total,
         depth_total,
@@ -2580,7 +2582,7 @@ pub fn export_pdf_to_vec(
     opts: &PdfExportMemOpts<'_>,
 ) -> Result<(PdfExportOutcome, Vec<u8>), crate::CadError> {
     let built = build_pdf_document(opts, false)?;
-    let (outcome, bytes) = finalize_pdf_outcome(built, opts.path, None)?;
+    let (outcome, bytes) = finalize_pdf_outcome(built, opts, None)?;
     let bytes = bytes.ok_or_else(|| crate::CadError::runtime("PDF bytes missing"))?;
     Ok((outcome, bytes))
 }
@@ -2596,7 +2598,7 @@ pub(crate) fn export_pdf_with_scale_bbox(
 ) -> Result<PdfExportOutcome, crate::CadError> {
     let mem_opts = PdfExportMemOpts::from(pdf_opts);
     let built = build_pdf_document_with_scale(&mem_opts, pdf_opts.lines_merge, scale_bbox_opt)?;
-    let (outcome, _) = finalize_pdf_outcome(built, pdf_opts.path, Some(pdf_opts.out_path))?;
+    let (outcome, _) = finalize_pdf_outcome(built, &mem_opts, Some(pdf_opts.out_path))?;
     Ok(outcome)
 }
 
@@ -2623,6 +2625,7 @@ pub(crate) struct PdfFrameCropsOpts<'a> {
     pub frames: &'a [PdfFrameCrop],
     pub font_path: Option<&'a str>,
     pub ctb_path: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
 }
 
 /// Export multiple frame bounding boxes from one layout into a multi-page vector PDF.
@@ -2654,6 +2657,7 @@ pub fn export_pdf_frames(
         frames: &crops,
         font_path,
         ctb_path,
+        shx_dir: None,
     })
     .map_err(String::from)
 }
@@ -2727,7 +2731,7 @@ pub(crate) fn export_pdf_frame_crops(
                 revcloud_boxes: &[],
                 layer_filter: None,
                 plot: None,
-                shx_dir: None,
+                shx_dir: opts.shx_dir,
                 lines_merge: false,
                 sheet_targets: &sheet_targets,
                 current_page_idx: page_idx,
@@ -2740,7 +2744,7 @@ pub(crate) fn export_pdf_frame_crops(
 
     finish_pdf(PdfSource {
         path_str: opts.path_str, out_path_str: opts.out_path_str, doc: &doc, probe: &probe,
-        xref_status: &xref_status, doc_hit, font_source, degraded_reasons,
+        shx_dir: opts.shx_dir, xref_status: &xref_status, doc_hit, font_source, degraded_reasons,
     }, pdf_doc, pages, &pdf_layers)
     .map_err(|e| crate::CadError::from_message(&e))
 }
