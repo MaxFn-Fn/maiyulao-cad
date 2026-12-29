@@ -825,10 +825,15 @@ fn conservative_attrib_bounds(
     if !extend_bb(&mut bb, ix, iy) {
         return ConservativeBounds::Unbounded;
     }
-    if att.alignment_point.x.is_finite()
+    // Group 11 is where Center, Right and Middle draw and where Aligned and Fit
+    // end, including at the block origin. The cached group 10 can lag behind the
+    // value (#932), so a superset keeps both points whenever group 11 is stored.
+    if crate::geometry_core::attrib_alignment_point_is_meaningful(
+        att.horizontal_alignment,
+        att.vertical_alignment,
+    ) && att.alignment_point.x.is_finite()
         && att.alignment_point.y.is_finite()
         && att.alignment_point.z.is_finite()
-        && (att.alignment_point.x.abs() > 1e-9 || att.alignment_point.y.abs() > 1e-9)
     {
         let (ax, ay) = ocs.apply_xyz_xy(
             att.alignment_point.x,
@@ -2560,6 +2565,50 @@ mod bounds_3d_tests {
                 subpixel: None,
             },
         ));
+    }
+
+    #[test]
+    fn attribute_anchored_at_the_origin_stays_inside_its_bounds_932() {
+        use acadrust::entities::{
+            AttributeEntity, HorizontalAlignment as H, VerticalAlignment as V,
+        };
+        // A one-glyph value drawn at group 11 = origin, while the cached start
+        // still sits where a much longer default began.
+        let attrib = |h: H, v: V| {
+            let mut att = AttributeEntity::simple("TAG", "A");
+            att.height = 10.0;
+            att.horizontal_alignment = h;
+            att.vertical_alignment = v;
+            att.insertion_point = Vector3::new(-200.0, -5.0, 0.0);
+            att.alignment_point = Vector3::ZERO;
+            att
+        };
+        let contains_origin = |att: &AttributeEntity| {
+            match conservative_attrib_bounds(att, &Mat4::IDENTITY) {
+                ConservativeBounds::Finite([x0, y0, x1, y1]) => {
+                    x0 <= -10.0 && y0 <= -10.0 && x1 >= 10.0 && y1 >= 10.0
+                }
+                other => panic!("expected finite bounds, got {other:?}"),
+            }
+        };
+        for (h, v) in [
+            (H::Center, V::Baseline),
+            (H::Right, V::Baseline),
+            (H::Middle, V::Baseline),
+            (H::Left, V::Top),
+            (H::Center, V::Middle),
+            // Aligned and Fit end at group 11, so the span reaches it too.
+            (H::Aligned, V::Baseline),
+            (H::Fit, V::Baseline),
+        ] {
+            assert!(contains_origin(&attrib(h, v)), "{h:?} {v:?}");
+        }
+        // Left on the baseline stores no group 11: its zero is not a point.
+        assert!(!contains_origin(&attrib(H::Left, V::Baseline)));
+        // A non-finite group 11 is ignored rather than poisoning the bounds.
+        let mut bad = attrib(H::Center, V::Baseline);
+        bad.alignment_point.x = f64::NAN;
+        assert!(!contains_origin(&bad));
     }
 
     #[test]

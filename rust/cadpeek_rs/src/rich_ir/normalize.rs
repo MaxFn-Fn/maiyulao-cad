@@ -3659,27 +3659,18 @@ impl<'a> RichBuildCtx<'a> {
             label.height,
             0.88,
         );
-        let v_align = match label.vertical_alignment {
-            AttVAlign::Top => 1.0f32,
-            AttVAlign::Middle => 0.5f32,
-            _ => 0.0f32,
-        };
-        let (align_x, align_y, use_ap) = match label.horizontal_alignment {
-            AttHAlign::Center => (0.5f32, v_align, true),
-            AttHAlign::Middle => (0.5f32, 0.5f32, true),
-            AttHAlign::Right => (1.0f32, v_align, true),
-            _ => (
-                0.0f32,
-                v_align,
-                matches!(label.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
-            ),
-        };
-        // Group 11 is the anchor whenever the justification uses it (DXF 72 = 1,
-        // 2, 4, or 73 = Top/Middle), even when it sits at the block origin, the
-        // same rule as `attrib_anchor_xy` in scene geometry. Treating an origin
-        // anchor as missing and falling back to the cached group 10 there would
-        // apply the justification offset twice.
-        let ap_ok = use_ap
+        // Scene geometry, viewport culling and `cad.edit` share this rule. Group 11
+        // anchors Center, Right and Middle, and Left at Top or Middle, even when
+        // it sits at the block origin. Treating an origin anchor as missing and
+        // falling back to the cached group 10 there applies the justification
+        // offset twice (#932). Aligned and Fit start at group 10.
+        let justification = crate::geometry_core::attrib_justification(
+            label.horizontal_alignment,
+            label.vertical_alignment,
+        );
+        let align_x = justification.align_x as f32;
+        let align_y = justification.align_y as f32;
+        let ap_ok = justification.anchored_at_alignment_point
             && label.alignment_point.x.is_finite()
             && label.alignment_point.y.is_finite();
         let pt = if ap_ok {
@@ -7780,7 +7771,8 @@ mod tests {
         let transform = Mat4::translation(100., 200., 0.);
         // Group 11 at the block origin is a real anchor for Center, Middle and
         // Right, and for Left with a Top or Middle vertical justification. Left
-        // with a baseline has no group 11 and still draws from group 10.
+        // with a baseline has no group 11 and still draws from group 10, as do
+        // Aligned and Fit, whose group 11 is the end of the text.
         let cases = [
             (AttHAlign::Center, AttVAlign::Middle, [100., 200.], (0.5, 0.5)),
             (AttHAlign::Middle, AttVAlign::Baseline, [100., 200.], (0.5, 0.5)),
@@ -7789,6 +7781,12 @@ mod tests {
             (AttHAlign::Left, AttVAlign::Top, [100., 200.], (0., 1.)),
             (AttHAlign::Left, AttVAlign::Middle, [100., 200.], (0., 0.5)),
             (AttHAlign::Left, AttVAlign::Baseline, [84., 195.], (0., 0.)),
+            // Left at Bottom keeps the baseline start; the box carries no descent.
+            (AttHAlign::Left, AttVAlign::Bottom, [84., 195.], (0., 0.)),
+            // Aligned and Fit run from group 10 to group 11 and ignore group 73.
+            (AttHAlign::Aligned, AttVAlign::Baseline, [84., 195.], (0., 0.)),
+            (AttHAlign::Aligned, AttVAlign::Top, [84., 195.], (0., 0.)),
+            (AttHAlign::Fit, AttVAlign::Middle, [84., 195.], (0., 0.)),
         ];
         for (h, v, anchor, align) in cases {
             let mut ctx = test_context(&doc);

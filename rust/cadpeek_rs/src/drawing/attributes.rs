@@ -3,10 +3,13 @@
 use super::{properties::check_text, transforms::validate_placement};
 use crate::expander::{as_insert_mut, resolve_insert_block};
 use acadrust::{
-    entities::{AttributeDefinition, AttributeEntity, HorizontalAlignment, Insert},
+    entities::{
+        AttributeDefinition, AttributeEntity, HorizontalAlignment, Insert, VerticalAlignment,
+    },
     objects::ObjectType,
     CadDocument, EntityType, Handle, Vector3,
 };
+use crate::geometry_core::{attrib_justification, AttribJustification};
 use std::collections::{BTreeMap, HashSet};
 
 pub(super) type Values = BTreeMap<String, String>;
@@ -40,30 +43,34 @@ pub(super) fn fresh_identity(doc: &mut CadDocument, ins: &mut Insert) {
     ins.seqend_handle = ins.has_attributes().then(|| doc.allocate_handle());
 }
 
-/// Share of the baseline advance between group 10 and group 11 (DXF 72).
-/// Center (1) and Middle (4) put group 11 halfway along the text, Right (2)
-/// at its end. Left keeps group 10 as the anchor, and Aligned (3) and Fit (5)
-/// change height or width factor instead, so none of those has a start to
-/// shift when only the value changes.
-fn anchor_fraction(alignment: HorizontalAlignment) -> Option<f64> {
-    match alignment {
-        HorizontalAlignment::Center | HorizontalAlignment::Middle => Some(0.5),
-        HorizontalAlignment::Right => Some(1.),
-        _ => None,
-    }
+/// The justification of an attribute whose start depends on its value: the
+/// preview's own rule (`attrib_justification`), limited to group 11 anchors
+/// with part of the advance before them. Center (72 = 1) and Middle (4) put
+/// group 11 halfway along the text, Right (2) at its end. Left keeps its start
+/// at any height, and Aligned (3) and Fit (5) change height or width factor
+/// instead, so none of those has a start to shift when only the value changes.
+fn anchor_fraction(
+    horizontal: HorizontalAlignment,
+    vertical: VerticalAlignment,
+) -> Option<AttribJustification> {
+    let justification = attrib_justification(horizontal, vertical);
+    (justification.anchored_at_alignment_point && justification.align_x > 0.)
+        .then_some(justification)
 }
 
 /// Group 11 is the anchor, but a DWG reader may draw from the cached group 10
-/// until the first edit. Replace only the component along the text baseline.
-/// The original offset carries the drawing's own font scale and handedness.
+/// until the first edit. Replace the component along the text baseline, and
+/// keep the one across it: the original offset carries the drawing's own font
+/// scale and handedness. A start that coincides with group 11 carries neither,
+/// so both come from the text box, with the same shares the preview uses.
 fn anchored_start(doc: &CadDocument, attr: &AttributeEntity, old: &str, new: &str) -> Vector3 {
     let start = attr.insertion_point;
-    let fraction = match anchor_fraction(attr.horizontal_alignment) {
-        Some(fraction) if old != new && !attr.is_multiline && attr.embedded_mtext.is_none() => {
-            fraction
-        }
+    let justification = match anchor_fraction(attr.horizontal_alignment, attr.vertical_alignment)
+    {
+        Some(j) if old != new && !attr.is_multiline && attr.embedded_mtext.is_none() => j,
         _ => return start,
     };
+    let fraction = justification.align_x;
     let style = doc.text_styles.get(&attr.text_style);
     if style.is_some_and(|s| s.is_vertical) {
         return start;
@@ -71,6 +78,8 @@ fn anchored_start(doc: &CadDocument, attr: &AttributeEntity, old: &str, new: &st
     let (sin, cos) = attr.rotation.sin_cos();
     let delta = attr.alignment_point - start;
     let offset = delta.x * cos + delta.y * sin;
+    // Group 11 above group 10, across the baseline.
+    let rise = delta.y * cos - delta.x * sin;
     let decode = crate::decode_ctx::DocDecodeCtx::from_code_page(&doc.header.code_page);
     let font = style.map_or("", |s| s.font_file.as_str());
     let advance = |value: &str| {
@@ -83,8 +92,12 @@ fn anchored_start(doc: &CadDocument, attr: &AttributeEntity, old: &str, new: &st
     let after = advance(new);
     // A purely vertical displacement may project to round-off at a rotated baseline.
     let vertical_only = crate::writeback::close(delta.x * cos, -delta.y * sin);
-    let anchor_offset = if before > 0. && !vertical_only {
-        offset * (after / before)
+    // Writers such as ezdxf store the anchor in both groups. That start has
+    // neither the advance nor the height of the box before group 11.
+    let coincident = crate::writeback::close(start.x, attr.alignment_point.x)
+        && crate::writeback::close(start.y, attr.alignment_point.y);
+    let (anchor_offset, anchor_rise) = if before > 0. && !vertical_only {
+        (offset * (after / before), rise)
     } else {
         // Empty defaults and coincident points have no usable width to scale.
         let (wf, height) = crate::text_decode::resolve_wf_h(
@@ -93,16 +106,29 @@ fn anchored_start(doc: &CadDocument, attr: &AttributeEntity, old: &str, new: &st
             attr.height,
             1.,
         );
+        // Text generation flags: 2 mirrors the advance, 4 the height.
         let direction = if attr.text_generation_flags & 2 != 0 {
             -1.
         } else {
             1.
         };
-        direction * fraction * height * wf * after
+        let upward = if attr.text_generation_flags & 4 != 0 {
+            -1.
+        } else {
+            1.
+        };
+        let anchor_rise = if coincident {
+            upward * justification.align_y * height
+        } else {
+            // A drawing's own vertical offset carries its font's real metrics.
+            rise
+        };
+        (direction * fraction * height * wf * after, anchor_rise)
     };
     let shift = offset - anchor_offset;
-    let x = start.x + shift * cos;
-    let y = start.y + shift * sin;
+    let lift = rise - anchor_rise;
+    let x = start.x + shift * cos - lift * sin;
+    let y = start.y + shift * sin + lift * cos;
     if x.is_finite() && y.is_finite() {
         Vector3::new(x, y, start.z)
     } else {
@@ -139,7 +165,7 @@ fn template_starts(doc: &CadDocument, ins: &Insert, values: &Values) -> BTreeMap
     let targets: BTreeMap<_, _> = ins
         .attributes
         .iter()
-        .filter(|a| anchor_fraction(a.horizontal_alignment).is_some())
+        .filter(|a| anchor_fraction(a.horizontal_alignment, a.vertical_alignment).is_some())
         .filter_map(|a| {
             let tag = a.tag.to_uppercase();
             let new = values.get(&tag)?;
@@ -522,6 +548,59 @@ mod tests {
         a.insertion_point = Vector3::new(0., -2., 0.);
         replace_value(&doc, &mut a, "标签".into(), None);
         assert_eq!(a.insertion_point, Vector3::new(12., -2., 0.));
+    }
+
+    #[test]
+    fn coincident_points_take_the_box_height_before_group_11_932() {
+        let doc = CadDocument::new();
+        let anchor = Vector3::new(10., 20., 0.);
+        // Middle (72 = 4) centres the box both ways, whatever group 73 says.
+        // Two CJK glyphs advance two text heights: 4 units before group 11.
+        let cases = [
+            (HorizontalAlignment::Middle, VerticalAlignment::Baseline, 0, [6., 18.]),
+            (HorizontalAlignment::Center, VerticalAlignment::Baseline, 0, [6., 20.]),
+            (HorizontalAlignment::Center, VerticalAlignment::Top, 0, [6., 16.]),
+            (HorizontalAlignment::Right, VerticalAlignment::Middle, 0, [2., 18.]),
+            // Upside down (flag 4) hangs the box below group 11.
+            (HorizontalAlignment::Center, VerticalAlignment::Top, 4, [6., 24.]),
+            // Backwards (flag 2) puts the advance after group 11.
+            (HorizontalAlignment::Right, VerticalAlignment::Baseline, 2, [18., 20.]),
+        ];
+        for (h, v, flags, [x, y]) in cases {
+            for old in ["AA", ""] {
+                let mut a = AttributeEntity::simple("TAG", old);
+                a.set_alignment(h, v);
+                a.height = 4.;
+                a.text_generation_flags = flags;
+                a.insertion_point = anchor;
+                a.alignment_point = anchor;
+                replace_value(&doc, &mut a, "标签".into(), None);
+                assert_eq!(a.insertion_point, Vector3::new(x, y, 0.), "{h:?} {v:?} {old:?}");
+                assert_eq!(a.alignment_point, anchor);
+            }
+        }
+        // Left keeps its start at every height, even with both groups stored.
+        for v in [VerticalAlignment::Middle, VerticalAlignment::Top] {
+            let mut a = AttributeEntity::simple("TAG", "AA");
+            a.set_alignment(HorizontalAlignment::Left, v);
+            a.insertion_point = anchor;
+            a.alignment_point = anchor;
+            assert_eq!(anchored_start(&doc, &a, "AA", "标签"), anchor, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn rotated_coincident_points_rise_across_the_baseline_932() {
+        let doc = CadDocument::new();
+        let mut a = AttributeEntity::simple("TAG", "");
+        a.set_alignment(HorizontalAlignment::Middle, VerticalAlignment::Baseline);
+        a.height = 4.;
+        a.rotation = std::f64::consts::FRAC_PI_2;
+        a.insertion_point = Vector3::new(10., 20., 0.);
+        a.alignment_point = a.insertion_point;
+        replace_value(&doc, &mut a, "标签".into(), None);
+        // The baseline runs along +Y and the text's up along -X.
+        assert!(near(a.insertion_point, Vector3::new(12., 16., 0.)), "{:?}", a.insertion_point);
     }
 
     #[test]

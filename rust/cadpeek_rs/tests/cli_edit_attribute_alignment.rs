@@ -184,6 +184,38 @@ fn mirrored_rotated_insert_scales_the_local_start_once() {
 }
 
 #[test]
+fn start_stored_at_the_anchor_takes_the_box_before_it_932() {
+    let dir = hermetic_tempdir();
+    let src = dir.path().join("coincident.dwg");
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    let mut block = BlockRecord::new("MID");
+    block.handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+    // Writers such as ezdxf store a justified ATTDEF with group 10 = group 11.
+    let mut def = AttributeDefinition::simple("TAG").with_height(10.);
+    def.common.owner_handle = owner;
+    def.default_value = "AA".into();
+    def.horizontal_alignment = HorizontalAlignment::Middle;
+    def.insertion_point = Vector3::ZERO;
+    def.alignment_point = Vector3::ZERO;
+    doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    // Four CJK glyphs advance four text heights. Middle (72 = 4) centres the
+    // box on group 11 both ways, so the start sits 20 units back and 5 down.
+    let ops = json!([{
+        "op":"add", "type":"insert", "block":"MID", "at":[100, 0],
+        "attributes":{"TAG":"标签标签"}
+    }]);
+    let added = edit(&src, &dir.path().join("placed.dwg"), ops);
+    let ins = added.entities().find_map(cad_kernel::as_insert).unwrap();
+    let attr = ins.attributes.iter().find(|a| a.tag == "TAG").unwrap();
+    assert_eq!(attr.horizontal_alignment, HorizontalAlignment::Middle);
+    assert_eq!(attr.alignment_point, Vector3::new(100., 0., 0.));
+    assert_eq!(attr.insertion_point, Vector3::new(80., -5., 0.));
+}
+
+#[test]
 fn changing_glyphs_can_change_the_start_without_changing_the_length() {
     let dir = hermetic_tempdir();
     let src = dir.path().join("template.dwg");
