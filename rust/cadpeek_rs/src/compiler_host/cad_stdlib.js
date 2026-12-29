@@ -2465,6 +2465,10 @@ class DrawingDoc {
   measure(opts) { return this._h.measure(opts || {}); }
   audit(opts) { return this._h.audit(opts || {}); }
   render(out, opts) { return this._h.render(out, opts || {}); }
+  renderContactSheet(items, out, opts) {
+    const o = Object.assign({ layout: this.layout }, opts || {});
+    return __native.renderContactSheet(this.path, items, out, o);
+  }
   saveAs(out, opts) { return this._h.saveAs(out, opts || {}); }
   note(out, notes, opts) { return this._h.note(out, notes, opts || {}); }
   close() { return this._h.close(); }
@@ -3246,6 +3250,7 @@ return {
   audit: function (path, opts) { return __native.audit(path, opts || {}); },
   diff: function (a, b, opts) { return __native.diff(a, b, opts || {}); },
   render: function (path, out, opts) { return __native.render(path, out, opts || {}); },
+  renderContactSheet: function (path, items, out, opts) { return __native.renderContactSheet(path, items, out, opts || {}); },
   create: function (spec, out, opts) { return __native.compileDrawing(spec, out, opts || {}); },
   importPdf: function (pdfPath, outPath, opts) { return __native.importPdf(pdfPath, outPath, opts || {}); },
   edit: function (path, tx, out, opts) { return __native.commitEdit(path, tx, out, opts || null); },

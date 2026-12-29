@@ -66,6 +66,11 @@ pub(super) fn call_render_in_process(
     let grid = flag("grid");
     let max_px = get("max_px").and_then(Value::as_u64).map(|n| n as u32);
 
+    if let Some(marks_val) = get("marks") {
+        return super::som_overlay::render_with_marks(path, out_path, opts, marks_val)
+            .map_err(String::from);
+    }
+
     if let Some(args) = opts.filter(|_| get("source").is_some()) {
         let action = Action::Render {
             out: out_path,

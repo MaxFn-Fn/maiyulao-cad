@@ -3510,7 +3510,7 @@ pub fn resolve_raster_out_path(out: &str, format: Option<&str>) -> Result<String
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn encode_pixmap(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<(f64, u32, u32), String> {
+pub(crate) fn encode_pixmap(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<(f64, u32, u32), String> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
@@ -4016,7 +4016,7 @@ fn composite_3d_layer(
 /// Fail fast before any rendering or image write: an output path that must be refused aborts
 /// the whole command up front, otherwise the caller loses the pre-existing image at `out` even
 /// though the command reports an error.
-fn check_scene_outputs(
+pub(crate) fn check_scene_outputs(
     source: &Path,
     out: &str,
     labels_path: Option<&str>,
@@ -4039,13 +4039,13 @@ fn check_scene_outputs(
     Ok(())
 }
 
-struct RenderedSceneResult {
-    pixmap: Pixmap,
-    vp: Viewport,
+pub(crate) struct RenderedSceneResult {
+    pub(crate) pixmap: Pixmap,
+    pub(crate) vp: Viewport,
     ir: RichSceneIR,
     font: Option<Arc<Font>>,
     shx_reg: Arc<crate::shx_font::ShxFontRegistry>,
-    out_bb: [f64; 4],
+    pub(crate) out_bb: [f64; 4],
     doc_cache_hit: bool,
     visible_entities: usize,
     drawn_primitives: usize,
@@ -4062,7 +4062,7 @@ struct RenderedSceneResult {
 }
 
 impl RenderedSceneResult {
-    fn into_outcome(self, out_path: String, width: u32, height: u32, size_kb: f64) -> RenderOutcome {
+    pub(crate) fn into_outcome(self, out_path: String, width: u32, height: u32, size_kb: f64) -> RenderOutcome {
         RenderOutcome {
             ok: true,
             out_path,
@@ -4308,7 +4308,7 @@ fn execute_raster_emit(pixmap: Pixmap, input: &RasterEmitInput<'_>) -> RasterEmi
     }
 }
 
-fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, crate::CadError> {
+pub(crate) fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, crate::CadError> {
     validate_bbox_override(opts.bbox_override)?;
     let path = Path::new(opts.path);
     let (doc, probe, doc_hit) = load_cached_doc(path)?;

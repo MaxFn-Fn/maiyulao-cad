@@ -286,6 +286,7 @@ declare namespace cad {
     audit(opts?: Opts): Result;
     /** source accepts a lineage ID or source_ref to highlight one entity in a PNG. */
     render(out: string, opts?: Opts): Result;
+    renderContactSheet(items: ContactSheetItemSpec[], out: string, opts?: ContactSheetOpts): ContactSheetResult;
     /** A PDF that decoded to nothing throws EMPTY_DRAWING unless allowEmptyPage is true. */
     saveAs(out: string, opts?: { allowPartialHybrid?: boolean; allowEmptyPage?: boolean; reencode?: true }): Result;
     note(out: string, notes: object[], opts?: Opts): Result;
@@ -636,8 +637,44 @@ declare namespace cad {
   /** Health findings live under `health.finding_count` / `health.findings` and `dim_anomalies_total` (not top-level `finding_count`). */
   function audit(fileOrProjectDir: string, opts?: Opts): Result;
   function diff(a: string, b: string, opts?: Opts): Result;
-  /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb, grid. `source` (a lineage ID or source_ref) draws that item alone into a PNG. */
-  function render(path: string, out: string, opts?: Opts): Result;
+  interface RenderMarkSpec {
+    id: string;
+    bbox: BBox4;
+    color?: [number, number, number];
+  }
+  interface ContactSheetItemSpec {
+    id: string;
+    bbox: BBox4;
+    label?: string;
+    pad_ratio?: number;
+    color?: [number, number, number];
+  }
+  interface ContactSheetOpts {
+    layout?: string;
+    no_rotate?: boolean;
+    theme?: string;
+    layer?: string | string[];
+    layers?: string[];
+    cols?: number;
+    tile_px?: number;
+    max_kb?: number;
+  }
+  interface ContactSheetResult {
+    ok: true;
+    out_path: string;
+    width: number;
+    height: number;
+    size_kb: number;
+    cols: number;
+    rows: number;
+    tile_px: number;
+    item_count: number;
+    items: Array<{ id: string; label: string; world_bbox: BBox4; crop_bbox: BBox4; row: number; col: number; tile_pixel_rect: [number, number, number, number] }>;
+  }
+  /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb, grid, marks. `source` draws one item alone into a PNG. */
+  function render(path: string, out: string, opts?: Opts & { marks?: RenderMarkSpec[] }): Result;
+  /** Render up to 64 world-space ROIs into a single numbered VLM contact sheet (<= max_kb). */
+  function renderContactSheet(path: string, items: ContactSheetItemSpec[], out: string, opts?: ContactSheetOpts): ContactSheetResult;
   function create(spec: object, out: string, opts?: Opts): Result;
   /** Materialize one vector PDF page into AC1027 Model space. Scans require allowPartialHybrid.
    * For an unchanged Model export with trusted drawing units, pass the matching render result's

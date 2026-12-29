@@ -18,6 +18,7 @@ mod room_measure;
 mod segment_relations;
 mod sketch_dm;
 mod sketch_solver;
+mod som_overlay;
 
 use crate::command_dispatch::{canonical_query_group, QueryFlagSpec};
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
@@ -71,6 +72,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "audit",
     "diff",
     "render",
+    "renderContactSheet",
     "create",
     "importPdf",
     "edit",
@@ -102,6 +104,7 @@ const NATIVE_METHODS: &[&str] = &[
     "audit",
     "diff",
     "render",
+    "renderContactSheet",
     "compileDrawing",
     "importPdf",
     "drawingCreate",
@@ -636,10 +639,28 @@ impl CadCompilerHost {
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "sourceLine" => Ok(HostReturn::Json(json!(self.traced_line))),
-            _ => Err(format!(
-                "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
-            )),
+            other => match self.try_neuro_symbolic(other, args) {
+                Some(res) => res.map_err(String::from),
+                None => Err(format!("ReferenceError: unknown native method '{other}' (call cad.dts() for the full API declaration)")),
+            },
         }
+    }
+
+    fn try_neuro_symbolic(&self, method: &str, args: &[Value]) -> Option<Result<HostReturn, crate::CadError>> {
+        match method {
+            "renderContactSheet" => Some(self.call_render_contact_sheet(args)),
+            _ => None,
+        }
+    }
+
+    fn call_render_contact_sheet(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let raw_in = req_arg_str(args, 0, "renderContactSheet(path, items, out, opts?)").map_err(crate::CadError::from)?;
+        let items = args.get(1).ok_or_else(|| crate::CadError::invalid_args("renderContactSheet requires items array"))?;
+        let raw_out = req_arg_str(args, 2, "renderContactSheet(path, items, out, opts?)").map_err(crate::CadError::from)?;
+        let pi = self.resolve_str(raw_in).map_err(crate::CadError::from)?;
+        let po = self.resolve_str(raw_out).map_err(crate::CadError::from)?;
+        som_overlay::render_contact_sheet(&pi, items, &po, args.get(3).and_then(Value::as_object))
+            .map(HostReturn::Json)
     }
 
     fn handle_compile_drawing(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
