@@ -729,6 +729,39 @@ mod tests {
     }
 
     #[test]
+    fn one_source_copies_many_times_but_is_edited_at_most_once() {
+        let wall = json!({"op":"add","id":"wall","type":"line","layer":"0","from":[0,0],"to":[100,0]});
+        let copy = |id: &str, dy: f64| json!({"op":"copy","id":id,"ref":"wall","etype":"LINE","delta":[0,dy]});
+        let (doc, batch) = run(&[
+            wall.clone(),
+            copy("a", 10.),
+            copy("b", 20.),
+            shift("wall", "LINE", 5.),
+            // A copy after the edit reads the source as the batch has left it.
+            copy("c", 30.),
+        ])
+        .unwrap();
+        let start = |id| match entity(&doc, &batch, id) {
+            EntityType::Line(l) => [l.start.x, l.start.y],
+            _ => panic!("expected a LINE at {id}"),
+        };
+        assert_eq!(start("a"), [0., 10.]);
+        assert_eq!(start("b"), [0., 20.]);
+        assert_eq!(start("wall"), [5., 0.]);
+        assert_eq!(start("c"), [5., 30.]);
+        // Two edits of one target still conflict, whichever copies sit between them.
+        for between in [vec![], vec![copy("a", 10.)]] {
+            let ops: Vec<_> = [wall.clone(), shift("wall", "LINE", 5.)]
+                .into_iter()
+                .chain(between)
+                .chain([shift("wall", "LINE", 5.)])
+                .collect();
+            let err = run(&ops).err().expect("second edit of one target");
+            assert!(err.contains("null or repeated handle"), "{err}");
+        }
+    }
+
+    #[test]
     fn lineage_trim_records_only_a_split_and_rollback_drops_failed_copy() {
         let (mut doc, mut batch) = run(&[
             json!({"op":"add","id":"wall","type":"line","layer":"0","from":[0,0],"to":[100,0]}),

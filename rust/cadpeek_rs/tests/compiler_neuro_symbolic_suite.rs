@@ -1105,7 +1105,7 @@ fn guided_copies_in_one_transaction_get_unique_aliases() {
         tx.copyGuided(doorHandles, [4425, 100], { close_jambs: true });
         const ids = tx._ops.filter(function (o) { return o.id; }).map(function (o) { return o.id; });
         tx.commit("two_copies.dxf");
-        return { ids: ids, door: bboxes("two_copies.dxf", "DOOR") };
+        return { ids: ids, door: bboxes("two_copies.dxf", "DOOR"), wall: bboxes("two_copies.dxf", "WALL") };
         "#
     );
     let out = eval_ok(td.path(), &js);
@@ -1126,6 +1126,161 @@ fn guided_copies_in_one_transaction_get_unique_aliases() {
         ],
         "second guided copy not seated in its own opening: {r}"
     );
+    // Both copies copy the same source handles in one batch; the second one cuts the rail piece
+    // the first one staged, so the committed walls are exactly the two cuts.
+    assert_eq!(
+        bbox_rows(&r["wall"]),
+        vec![
+            [0, 0, 1000, 0],
+            [0, 200, 1000, 200],
+            [1000, 0, 1000, 200],
+            [1900, 0, 1900, 200],
+            [1900, 0, 2950, 0],
+            [1900, 200, 2950, 200],
+            [2950, 0, 2950, 200],
+            [3850, 0, 3850, 200],
+            [3850, 0, 3975, 0],
+            [3850, 200, 3975, 200],
+            [3975, 0, 3975, 200],
+            [4875, 0, 4875, 200],
+            [4875, 0, 5000, 0],
+            [4875, 200, 5000, 200],
+            [5000, 0, 5000, 4000],
+            [5200, 0, 5200, 4000],
+        ],
+        "walls after two guided copies in one transaction: {r}"
+    );
+}
+
+#[test]
+fn guided_copies_rotated_onto_a_perpendicular_wall_commit_in_one_transaction() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let js = format!(
+        "{}{}",
+        door_wall_js(false),
+        r#"
+        const tx = doc.beginEdit();
+        // Each copy turns 90 deg onto the vertical wall: the rotate addresses the copy by its
+        // alias, so it must carry its own etype for the batch to accept it.
+        tx.copyGuided(doorHandles, [5100, 1500], { close_jambs: true });
+        tx.copyGuided(doorHandles, [5100, 3000], { close_jambs: true });
+        const rotates = tx._ops.filter(function (o) { return o.op === "rotate"; })
+            .map(function (o) { return [o.ref || "", o.etype || ""]; });
+        tx.commit("rotated_copies.dxf");
+        return { rotates: rotates, door: bboxes("rotated_copies.dxf", "DOOR"), wall: bboxes("rotated_copies.dxf", "WALL") };
+        "#
+    );
+    let out = eval_ok(td.path(), &js);
+    let r = &out["result"];
+    let rotates: Vec<(String, String)> = r["rotates"]
+        .as_array()
+        .expect("rotates")
+        .iter()
+        .map(|v| (v[0].as_str().unwrap_or("").to_owned(), v[1].as_str().unwrap_or("").to_owned()))
+        .collect();
+    assert_eq!(rotates.len(), 4, "{r}");
+    assert!(rotates.iter().all(|(alias, etype)| alias.starts_with("guided_copy_") && !etype.is_empty()), "{r}");
+    // Opening axis midpoint (1450, 100) lands on (5100, y) and the door turns +90 deg: the hinge
+    // sits on the inner face x = 5000 at the opening's lower jamb, the leaf points to -x.
+    assert_eq!(
+        bbox_rows(&r["door"]),
+        vec![
+            [1000, 200, 1000, 1100],
+            [1000, 200, 1900, 1100],
+            [4100, 1050, 5000, 1050],
+            [4100, 1050, 5000, 1950],
+            [4100, 2550, 5000, 2550],
+            [4100, 2550, 5000, 3450],
+        ],
+        "rotated guided copies not seated in their openings: {r}"
+    );
+    assert_eq!(
+        bbox_rows(&r["wall"]),
+        vec![
+            [0, 0, 1000, 0],
+            [0, 200, 1000, 200],
+            [1000, 0, 1000, 200],
+            [1900, 0, 1900, 200],
+            [1900, 0, 5000, 0],
+            [1900, 200, 5000, 200],
+            [5000, 0, 5000, 1050],
+            [5000, 1050, 5200, 1050],
+            [5000, 1950, 5000, 2550],
+            [5000, 1950, 5200, 1950],
+            [5000, 2550, 5200, 2550],
+            [5000, 3450, 5000, 4000],
+            [5000, 3450, 5200, 3450],
+            [5200, 0, 5200, 1050],
+            [5200, 1950, 5200, 2550],
+            [5200, 3450, 5200, 4000],
+        ],
+        "vertical wall not cut once per rotated copy: {r}"
+    );
+}
+
+#[test]
+fn guided_copy_after_guided_move_reads_the_moved_door_and_a_second_move_is_refused() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let js = format!(
+        "{}{}",
+        door_wall_js(false),
+        r#"
+        // Positive: slide the door along its wall, then copy the moved door onto the vertical
+        // wall in the same transaction. The copy reads the source as the move left it.
+        const tx = doc.beginEdit();
+        tx.moveGuided(doorHandles, [3400, 100], { close_jambs: true });
+        tx.copyGuided(doorHandles, [5100, 2000], { close_jambs: true });
+        tx.commit("move_then_copy.dxf");
+        // Negative: a second guided move would edit the same handles twice in one batch.
+        const tx2 = doc.beginEdit();
+        tx2.moveGuided(doorHandles, [3400, 100], { close_jambs: true });
+        let twice = "";
+        try {
+            tx2.moveGuided(doorHandles, [5100, 2000], { close_jambs: true });
+        } catch (e) {
+            twice = e.code || String(e.message || e);
+        }
+        const staged = tx2._ops.length;
+        return { door: bboxes("move_then_copy.dxf", "DOOR"), wall: bboxes("move_then_copy.dxf", "WALL"), twice: twice, staged: staged };
+        "#
+    );
+    let out = eval_ok(td.path(), &js);
+    let r = &out["result"];
+    assert_eq!(
+        bbox_rows(&r["door"]),
+        vec![
+            [2950, 200, 2950, 1100],
+            [2950, 200, 3850, 1100],
+            [4100, 1550, 5000, 1550],
+            [4100, 1550, 5000, 2450],
+        ],
+        "copy of the moved door not planned from its moved position: {r}"
+    );
+    assert_eq!(
+        bbox_rows(&r["wall"]),
+        vec![
+            [0, 0, 2950, 0],
+            [0, 200, 2950, 200],
+            [2950, 0, 2950, 200],
+            [3850, 0, 3850, 200],
+            [3850, 0, 5000, 0],
+            [3850, 200, 5000, 200],
+            [5000, 0, 5000, 1550],
+            [5000, 1550, 5200, 1550],
+            [5000, 2450, 5000, 4000],
+            [5000, 2450, 5200, 2450],
+            [5200, 0, 5200, 1550],
+            [5200, 2450, 5200, 4000],
+        ],
+        "walls after a guided move and a guided copy in one transaction: {r}"
+    );
+    assert!(
+        r["twice"].as_str().unwrap_or("").contains("COACH_GUIDED_TARGET_ALREADY_EDITED"),
+        "a second guided move of the same handles must fail at planning time: {r}"
+    );
+    // The refused plan staged nothing: only the first move's ops remain.
+    let staged = r["staged"].as_u64().expect("staged count");
+    assert!(staged > 0, "{r}");
 }
 
 #[test]

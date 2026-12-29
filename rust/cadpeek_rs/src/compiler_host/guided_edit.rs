@@ -55,6 +55,10 @@ struct DoubleRail {
 
 struct TargetInfo {
     handle_hexes: Vec<String>,
+    /// Entity type and, for a block reference, block name of each handle in `handle_hexes`.
+    /// Every planned op names them: an op addressed through a copy alias (`ref`) is never
+    /// completed from the source drawing, so it must carry its own `etype` / `block`.
+    kinds: Vec<(String, Option<String>)>,
     bbox: [f64; 4],
     center: [f64; 2],
 }
@@ -265,6 +269,7 @@ fn collect_target_and_lines(
         .ok_or_else(|| CadError::invalid_args("planGuidedEdit requires non-empty handles array"))?;
     let mut target_set = HashSet::new();
     let mut target_hexes = Vec::new();
+    let mut target_order = Vec::new();
     for v in raw_handles {
         let hex = v
             .as_str()
@@ -276,16 +281,26 @@ fn collect_target_and_lines(
         let h = Handle::new(parsed);
         if target_set.insert(h) {
             target_hexes.push(format!("{:X}", h.value()));
+            target_order.push(h);
         }
     }
 
     let mut tbb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     let mut sbb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     let mut found_targets = Vec::new();
+    let mut kinds = std::collections::HashMap::new();
     let mut lines = Vec::new();
     for e in doc.entities() {
         let c = e.common();
-        if c.owner_handle != ms || c.invisible {
+        if c.owner_handle != ms {
+            continue;
+        }
+        let is_target = target_set.contains(&c.handle);
+        if is_target {
+            let block = crate::expander::as_insert(e).map(|ins| ins.block_name.clone());
+            kinds.insert(c.handle, (e.as_entity().entity_type().to_owned(), block));
+        }
+        if c.invisible {
             continue;
         }
         if let Some(ebb) = entity_2d_bbox(doc, e) {
@@ -293,7 +308,7 @@ fn collect_target_and_lines(
             sbb[1] = sbb[1].min(ebb[1]);
             sbb[2] = sbb[2].max(ebb[2]);
             sbb[3] = sbb[3].max(ebb[3]);
-            if target_set.contains(&c.handle) {
+            if is_target {
                 tbb[0] = tbb[0].min(ebb[0]);
                 tbb[1] = tbb[1].min(ebb[1]);
                 tbb[2] = tbb[2].max(ebb[2]);
@@ -301,6 +316,10 @@ fn collect_target_and_lines(
                 found_targets.push(c.handle);
                 continue;
             }
+        }
+        if is_target {
+            // A target without planar extents still moves with the others; it is never a rail.
+            continue;
         }
         if let EntityType::Line(l) = e {
             let p0 = [l.start.x, l.start.y];
@@ -327,6 +346,19 @@ fn collect_target_and_lines(
     if found_targets.is_empty() || !tbb[0].is_finite() {
         return Err(CadError::invalid_args("guided edit target handles not found in model space"));
     }
+    let missing: Vec<&str> = target_hexes
+        .iter()
+        .zip(&target_order)
+        .filter(|(_, h)| !kinds.contains_key(*h))
+        .map(|(hex, _)| hex.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(CadError::invalid_args(format!(
+            "guided edit target handles not found in model space: {}",
+            missing.join(", ")
+        )));
+    }
+    let kinds = target_order.iter().filter_map(|h| kinds.remove(h)).collect();
     let sctx = ScaleContext::from_span_and_text_h(
         (sbb[2] - sbb[0]).abs().max(1.0),
         (sbb[3] - sbb[1]).abs().max(1.0),
@@ -334,6 +366,7 @@ fn collect_target_and_lines(
     );
     let target = TargetInfo {
         handle_hexes: target_hexes,
+        kinds,
         bbox: tbb,
         center: [0.5 * (tbb[0] + tbb[2]), 0.5 * (tbb[1] + tbb[3])],
     };
@@ -685,6 +718,17 @@ fn emit_cut_rail_ops(rail: &VirtualRail, s_left: f64, s_right: f64, origin: [f64
     ops
 }
 
+/// A target op naming its entity type (and block for a block reference) explicitly.
+fn target_op(mut op: Value, kind: &(String, Option<String>)) -> Value {
+    if let Some(obj) = op.as_object_mut() {
+        obj.insert("etype".to_owned(), json!(kind.0));
+        if let Some(block) = &kind.1 {
+            obj.insert("block".to_owned(), json!(block));
+        }
+    }
+    op
+}
+
 /// `anchor` is the source opening's axis midpoint: the point that lands on `proj_pt`.
 /// `reserved_ids` are the op ids the transaction already staged; copy aliases never reuse one,
 /// so several guided copies in one transaction never collide on a duplicate id.
@@ -711,38 +755,30 @@ fn build_target_ops(
                 let mid = [0.5 * (anchor[0] + proj_pt[0]), 0.5 * (anchor[1] + proj_pt[1])];
                 let scale = 0.5 / tan_half;
                 let pivot = [mid[0] - scale * dy, mid[1] + scale * dx];
-                for hex in &target.handle_hexes {
-                    ops.push(json!({
-                        "op": "rotate",
-                        "handle_hex": hex,
-                        "center": pivot,
-                        "angle_deg": delta_deg,
-                    }));
+                for (hex, kind) in target.handle_hexes.iter().zip(&target.kinds) {
+                    ops.push(target_op(
+                        json!({ "op": "rotate", "handle_hex": hex, "center": pivot, "angle_deg": delta_deg }),
+                        kind,
+                    ));
                 }
                 return ops;
             }
         }
         if delta_deg.abs() > 1e-5 {
-            for hex in &target.handle_hexes {
-                ops.push(json!({
-                    "op": "rotate",
-                    "handle_hex": hex,
-                    "center": anchor,
-                    "angle_deg": delta_deg,
-                }));
+            for (hex, kind) in target.handle_hexes.iter().zip(&target.kinds) {
+                ops.push(target_op(
+                    json!({ "op": "rotate", "handle_hex": hex, "center": anchor, "angle_deg": delta_deg }),
+                    kind,
+                ));
             }
         } else if dist > 1e-5 {
-            for hex in &target.handle_hexes {
-                ops.push(json!({
-                    "op": "move",
-                    "handle_hex": hex,
-                    "delta": [dx, dy],
-                }));
+            for (hex, kind) in target.handle_hexes.iter().zip(&target.kinds) {
+                ops.push(target_op(json!({ "op": "move", "handle_hex": hex, "delta": [dx, dy] }), kind));
             }
         }
     } else {
         let mut next = 0usize;
-        for hex in &target.handle_hexes {
+        for (hex, kind) in target.handle_hexes.iter().zip(&target.kinds) {
             let alias = loop {
                 let candidate = format!("guided_copy_{next}");
                 next += 1;
@@ -750,23 +786,67 @@ fn build_target_ops(
                     break candidate;
                 }
             };
-            ops.push(json!({
-                "op": "copy",
-                "id": alias,
-                "handle_hex": hex,
-                "delta": [dx, dy],
-            }));
+            ops.push(target_op(
+                json!({ "op": "copy", "id": alias, "handle_hex": hex, "delta": [dx, dy] }),
+                kind,
+            ));
             if delta_deg.abs() > 1e-5 {
-                ops.push(json!({
-                    "op": "rotate",
-                    "ref": alias,
-                    "center": proj_pt,
-                    "angle_deg": delta_deg,
-                }));
+                // Addressed through the copy's alias: the batch cannot complete it from the
+                // source drawing, so it names the copy's entity type itself.
+                ops.push(target_op(
+                    json!({ "op": "rotate", "ref": alias, "center": proj_pt, "angle_deg": delta_deg }),
+                    kind,
+                ));
             }
         }
     }
     ops
+}
+
+/// Handle an edit op claims for its whole batch: `move`, `rotate`, `scale`, `delete` and
+/// `move_insert` each change or remove their target, and a batch edits one target at most once.
+/// A `copy` only reads its source, and `add` names no existing target.
+fn claimed_handle(op: &Value) -> Option<u64> {
+    let kind = op.get("op").and_then(Value::as_str)?;
+    if !matches!(kind, "move" | "rotate" | "scale" | "delete" | "move_insert") {
+        return None;
+    }
+    let hex = op.get("handle_hex").and_then(Value::as_str)?.trim();
+    u64::from_str_radix(hex.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
+}
+
+/// A plan made on the staged state must not edit again what the transaction already edited:
+/// the batch would refuse the repeated target only at commit. Fail at planning time instead and
+/// name the handles, so the caller commits the earlier step first.
+fn check_staged_claims(pending: Option<&Value>, ops: &[Value]) -> Result<(), CadError> {
+    let Some(staged) = pending.and_then(|p| p.get("operations")).and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let claimed: HashSet<u64> = staged.iter().filter_map(claimed_handle).collect();
+    let mut repeated: Vec<String> = ops
+        .iter()
+        .filter_map(claimed_handle)
+        .filter(|h| claimed.contains(h))
+        .map(|h| format!("{h:X}"))
+        .collect();
+    repeated.sort();
+    repeated.dedup();
+    if repeated.is_empty() {
+        return Ok(());
+    }
+    Err(CadError::runtime(
+        json!({
+            "code": "COACH_GUIDED_TARGET_ALREADY_EDITED",
+            "name": "CoachError",
+            "message": format!(
+                "guided edit would edit handles {} again, but this transaction already moved, rotated, \
+                 scaled or deleted them; commit that step first and plan on the committed drawing",
+                repeated.join(", ")
+            ),
+            "handles": repeated,
+        })
+        .to_string(),
+    ))
 }
 
 /// Plan atomic `EditTransaction` operations for `tx.moveGuided` / `tx.copyGuided`.
@@ -905,6 +985,7 @@ pub(super) fn plan_guided_edit_in_process(
         Some(_) => return Err(CadError::invalid_args("reserved_ids must be an array of strings")),
     };
     ops.extend(build_target_ops(&target, src_anchor, proj_pt, delta_deg, is_move, &reserved_ids));
+    check_staged_claims(pending, &ops)?;
     Ok(json!({
         "ok": true,
         "mode": if is_move { "move" } else { "copy" },
@@ -987,6 +1068,7 @@ mod tests {
         let bbox = [1000.0, 200.0, 1900.0, 1100.0];
         let target = TargetInfo {
             handle_hexes: vec!["A".to_owned(), "B".to_owned()],
+            kinds: lines_of(2),
             bbox,
             center: [1450.0, 650.0],
         };
@@ -1023,6 +1105,10 @@ mod tests {
         }
     }
 
+    fn lines_of(n: usize) -> Vec<(String, Option<String>)> {
+        vec![("LINE".to_owned(), None); n]
+    }
+
     #[test]
     fn source_anchor_falls_back_to_target_center_without_an_opening() {
         let (lines, target, ..) = opening(false);
@@ -1031,9 +1117,14 @@ mod tests {
 
     #[test]
     fn target_ops_map_the_anchor_onto_the_destination() {
-        let target = TargetInfo { handle_hexes: vec!["A".to_owned()], bbox: [0.0; 4], center: [1450.0, 650.0] };
+        let target = TargetInfo {
+            handle_hexes: vec!["A".to_owned()],
+            kinds: lines_of(1),
+            bbox: [0.0; 4],
+            center: [1450.0, 650.0],
+        };
         let ops = build_target_ops(&target, [1450.0, 100.0], [3400.0, 100.0], 0.0, true, &HashSet::new());
-        assert_eq!(ops, vec![json!({ "op": "move", "handle_hex": "A", "delta": [1950.0, 0.0] })]);
+        assert_eq!(ops, vec![json!({ "op": "move", "handle_hex": "A", "etype": "LINE", "delta": [1950.0, 0.0] })]);
         // Rotation plus translation is one rotation whose pivot maps the anchor onto the target.
         let ops = build_target_ops(&target, [1450.0, 100.0], [7100.0, 2200.0], 90.0, true, &HashSet::new());
         let c = ops[0]["center"].as_array().expect("pivot");
@@ -1078,6 +1169,7 @@ mod tests {
             lines.push(rail(6, [1800.0, 200.0], [1800.0, 0.0]));
             let target = TargetInfo {
                 handle_hexes: vec!["A".to_owned()],
+                kinds: lines_of(1),
                 bbox: [1000.0, 200.0, 1900.0, 1100.0],
                 center: [1450.0, 650.0],
             };
@@ -1099,6 +1191,7 @@ mod tests {
     fn copy_aliases_skip_ids_the_transaction_already_uses() {
         let target = TargetInfo {
             handle_hexes: vec!["A".to_owned(), "B".to_owned()],
+            kinds: vec![("LINE".to_owned(), None), ("INSERT".to_owned(), Some("DOOR_900".to_owned()))],
             bbox: [0.0; 4],
             center: [0.0, 0.0],
         };
@@ -1108,12 +1201,49 @@ mod tests {
         assert_eq!(ids, vec!["guided_copy_1", "guided_copy_3"]);
         let refs: Vec<&str> = ops.iter().filter_map(|o| o["ref"].as_str()).collect();
         assert_eq!(refs, ids, "each rotate must follow its own copy alias");
+        // An op addressed through an alias is never completed from the source drawing: every
+        // copy and every rotate of a copy names its own entity type (and block).
+        let kinds: Vec<(&str, Option<&str>)> =
+            ops.iter().map(|o| (o["etype"].as_str().unwrap_or(""), o["block"].as_str())).collect();
+        assert_eq!(
+            kinds,
+            vec![("LINE", None), ("LINE", None), ("INSERT", Some("DOOR_900")), ("INSERT", Some("DOOR_900"))],
+            "{ops:?}"
+        );
         // No reserved ids: numbering starts at zero.
         let ops = build_target_ops(&target, [0.0, 0.0], [100.0, 0.0], 0.0, false, &HashSet::new());
         let ids: Vec<&str> = ops.iter().filter_map(|o| o["id"].as_str()).collect();
         assert_eq!(ids, vec!["guided_copy_0", "guided_copy_1"]);
     }
 
+
+    #[test]
+    fn staged_claims_refuse_a_second_edit_but_not_a_copy() {
+        let pending = json!({ "operations": [
+            { "op": "move", "handle_hex": "3c", "delta": [10, 0] },
+            { "op": "copy", "id": "c0", "handle_hex": "3D", "delta": [0, 10] },
+            { "op": "add", "type": "line", "from": [0, 0], "to": [1, 0] },
+        ]});
+        // Copies of an edited or copied source and edits of a copied source are fine.
+        let ok = [
+            json!({ "op": "copy", "id": "c1", "handle_hex": "3C", "delta": [5, 0] }),
+            json!({ "op": "rotate", "handle_hex": "0x3D", "center": [0, 0], "angle_deg": 90 }),
+            json!({ "op": "rotate", "ref": "c1", "center": [0, 0], "angle_deg": 90 }),
+            json!({ "op": "delete", "handle_hex": "41" }),
+        ];
+        assert!(check_staged_claims(Some(&pending), &ok).is_ok());
+        assert!(check_staged_claims(None, &[json!({ "op": "move", "handle_hex": "3C", "delta": [1, 0] })]).is_ok());
+        // A second edit of a staged target, however its hex is spelled, is refused up front.
+        for op in [
+            json!({ "op": "move", "handle_hex": "3C", "delta": [1, 0] }),
+            json!({ "op": "delete", "handle_hex": "0x003c" }),
+            json!({ "op": "rotate", "handle_hex": "3C", "center": [0, 0], "angle_deg": 90 }),
+        ] {
+            let err = check_staged_claims(Some(&pending), &[op]).expect_err("repeated edit");
+            let msg = err.to_string();
+            assert!(msg.contains("COACH_GUIDED_TARGET_ALREADY_EDITED") && msg.contains("3C"), "{msg}");
+        }
+    }
 
     #[test]
     fn a_wall_collinear_with_a_jamb_cap_is_not_a_flanking_rail() {

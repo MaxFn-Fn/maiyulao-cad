@@ -621,7 +621,12 @@ impl Change {
             return Err("invalid hexadecimal handle".into());
         }
         let handle = Handle::new(u64::from_str_radix(hex, 16).map_err(|_| "invalid handle")?);
-        if handle.is_null() || !seen.insert(handle) {
+        // An op that changes or removes its target claims it for the whole batch: `verify`
+        // checks the saved target against the one change recorded for it. A copy only reads its
+        // source as the batch has left it, so one source can be copied any number of times
+        // (COPY's multiple mode) and still be claimed once by an op that edits it.
+        let claims = !matches!(action, Operation::Copy { .. });
+        if handle.is_null() || (claims && !seen.insert(handle)) {
             return Err("null or repeated handle".into());
         }
         let before = doc.get_entity_arc(handle).ok_or("unknown entity")?;
