@@ -2321,10 +2321,18 @@ const d = new cad.Drawing({ units: "mm" });
 d.linetype("DASH_X", [5, -2.5]);
 d.line(0, 0, 100, 0, { lineweight: 50, linetype: "DASH_X", linetype_scale: 2 });
 d.line(0, 10, 100, 10);
+d.line(0, 20, 100, 20, { linetype: "DASH_X", linetype_scale: 0.25 });
+d.line(0, 30, 100, 30, { linetype: "DASH_X", linetype_scale: 1 });
+d.line(0, 40, 100, 40, { lineweight: 0 });
+d.line(0, 45, 100, 45, { lineweight: 211 });
 d.circle(0, 50, 20, { lineweight: 35 });
 d.text(0, 100, "A", { height: 5, linetype: "DASH_X" });
 d.polyline([[0, 150], [50, 150]], { width: 2 });
 d.polyline([[0, 200], [40, 200], [60, 230]], { widths: [[0, 4], [4, 0], [0, 0]] });
+d.polyline([[0, 250], [50, 250]], { width: 0.5 });
+d.polyline([[0, 300], [50, 300]], { widths: [[0.25, 1.5], [0, 0]] });
+d.polyline([[0, 350], [50, 350]], { width: 0 });
+d.polyline([[0, 400], [50, 400]], { widths: [[0, 0], [0, 0]] });
 d.ellipse([120, 50], 20, 10, { lineweight: "ByBlock" });
 d.save("stroke.dxf");
 const doc = cad.open("stroke.dxf", { layout: "Model", auto_rotate: false });
@@ -2335,18 +2343,42 @@ return dec.entities;
         let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
         let ents = out["result"].as_array().expect("entities").clone();
         let of = |ty: &str, n: usize| ents.iter().filter(|e| e["type"] == ty).nth(n).cloned().unwrap_or_else(|| panic!("no {ty} #{n}: {ents:?}"));
+        // The result crosses the script VM, whose numbers are JavaScript numbers: an
+        // integral double comes back as a JSON integer (2.0 -> 2), as JSON.stringify
+        // writes it. Lengths and scales are compared by value, never by serde_json's
+        // integer-or-float storage; integer lineweights and names stay exact JSON.
+        let num = |rec: &Value, key: &str| rec.get(key).and_then(Value::as_f64);
+        let pairs = |rec: &Value| -> Option<Vec<[f64; 2]>> {
+            rec.get("widths")?.as_array()?.iter().map(|p| Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?])).collect()
+        };
         let line = of("line", 0);
-        assert_eq!((&line["lineweight"], &line["linetype"], &line["linetype_scale"]), (&json!(50), &json!("DASH_X"), &json!(2.0)), "{line}");
+        assert_eq!((&line["lineweight"], &line["linetype"]), (&json!(50), &json!("DASH_X")), "{line}");
+        assert_eq!(num(&line, "linetype_scale"), Some(2.0), "{line}");
         let plain = of("line", 1);
         for key in ["lineweight", "linetype", "linetype_scale"] {
             assert!(plain.get(key).is_none(), "ByLayer and a scale of 1 add nothing: {plain}");
         }
+        let fine = of("line", 2);
+        assert_eq!(num(&fine, "linetype_scale"), Some(0.25), "a fractional scale keeps its value: {fine}");
+        let unit = of("line", 3);
+        assert_eq!(unit["linetype"], json!("DASH_X"), "{unit}");
+        assert!(unit.get("linetype_scale").is_none(), "an explicit scale of 1 adds nothing: {unit}");
+        assert_eq!(of("line", 4)["lineweight"], json!(0), "0.00 mm is a lineweight the object sets, not ByLayer");
+        assert_eq!(of("line", 5)["lineweight"], json!(211), "the heaviest standard lineweight");
         assert_eq!(of("circle", 0)["lineweight"], json!(35));
         assert_eq!(of("text", 0)["linetype"], json!("DASH_X"));
         let wide = of("polyline", 0);
-        assert_eq!(wide["width"], json!(2.0), "{wide}");
+        assert_eq!(num(&wide, "width"), Some(2.0), "{wide}");
         assert!(wide.get("widths").is_none(), "{wide}");
-        assert_eq!(of("polyline", 1)["widths"], json!([[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]));
+        assert_eq!(pairs(&of("polyline", 1)), Some(vec![[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]));
+        let half = of("polyline", 2);
+        assert_eq!(num(&half, "width"), Some(0.5), "{half}");
+        assert!(half.get("widths").is_none(), "{half}");
+        assert_eq!(pairs(&of("polyline", 3)), Some(vec![[0.25, 1.5], [0.0, 0.0]]));
+        for n in [4, 5] {
+            let thin = of("polyline", n);
+            assert!(thin.get("width").is_none() && thin.get("widths").is_none(), "a zero width adds nothing: {thin}");
+        }
         assert_eq!(of("ellipse", 0)["lineweight"], json!("ByBlock"));
         let _ = std::fs::remove_dir_all(&dir);
     }
