@@ -1377,6 +1377,102 @@ fn a_wrapped_periodic_spline_opens_for_real_or_is_refused() {
     );
 }
 
+/// Whether the drawn curve ends where it starts.
+fn ends_meet(sp: &Spline) -> bool {
+    let line = drawn(sp);
+    (line[0] - line[line.len() - 1]).length() < 1e-9
+}
+
+#[test]
+fn a_control_point_that_a_wrapped_spline_stores_twice_moves_with_its_copy() {
+    for format in FORMATS {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(wrapped([1.; 4])));
+        let src = save(dir.path(), doc, format);
+        let edits = |index: usize| {
+            json!([set(
+                h,
+                json!({"control_point_edits": [{"index": index, "move": [-20, -20], "weight": 2}]})
+            )])
+        };
+        // Seven stored points, four of the curve: 0, 1 and 2 are stored again as 4, 5 and 6.
+        let cases = [(0, Some(4)), (2, Some(6)), (4, Some(0)), (6, Some(2)), (3, None)];
+        for (index, copy) in cases {
+            let (out, report) = edit(&src, &format!("cv{index}"), edits(index));
+            assert_eq!(degraded(&report), "[]", "{format:?} {index}");
+            let s = spline(&read(&out), h);
+            assert_eq!(s.control_points.len(), 7);
+            assert_eq!(xy(&s.control_points)[index], [-20., -20.]);
+            assert_eq!(s.weights[index], 2.);
+            let mut want = spline(&read(&src), h).control_points;
+            want[index] = s.control_points[index];
+            if let Some(copy) = copy {
+                assert_eq!(s.control_points[copy], s.control_points[index]);
+                assert_eq!(s.weights[copy], 2.);
+                want[copy] = s.control_points[index];
+            }
+            // Nothing else moved, and the curve is still closed.
+            assert_eq!(s.control_points, want);
+            assert!(ends_meet(&s), "{format:?} {index}");
+            // Still stored the same way, so it opens to the four points of the curve.
+            let opened = json!([set(h, json!({"closed": false}))]);
+            let (open, _) = edit(&out, &format!("open{index}"), opened);
+            let o = spline(&read(&open), h);
+            assert_eq!(o.control_points.len(), 4);
+            assert_eq!(xy(&o.control_points)[index % 4], [-20., -20.]);
+        }
+        // A point and its copy are one point: changing both is changing it twice.
+        for (a, b) in [(0, 4), (6, 2), (5, 1)] {
+            refused_with(
+                &src,
+                json!([set(
+                    h,
+                    json!({"control_point_edits": [
+                        {"index": a, "move": [-20, -20]}, {"index": b, "move": [-30, -30]}]})
+                )]),
+                "is changed twice",
+                true,
+            );
+        }
+        refused(
+            &src,
+            json!([set(
+                h,
+                json!({"control_point_edits": [{"index": 7, "move": [1, 1]}]})
+            )]),
+            "numbers run from 0 to 6",
+        );
+    }
+}
+
+#[test]
+fn a_wrapped_spline_without_closed_flags_counts_as_closed() {
+    let mut sp = wrapped([1.; 4]);
+    sp.flags.closed = false;
+    sp.flags.periodic = false;
+    let (doc, h) = one(EntityType::Spline(sp));
+    let dir = tempfile::tempdir().unwrap();
+    let src = save(dir.path(), doc, DXF);
+    let before = spline(&read(&src), h);
+    // Already closed: nothing to do, rather than closing the stored points a second time.
+    let (out, report) = edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
+    assert_eq!(degraded(&report), "[]");
+    same_stored_curve(&spline(&read(&out), h), &before);
+    let (out, _) = edit(
+        &src,
+        "cv",
+        json!([set(
+            h,
+            json!({"control_point_edits": [{"index": 1, "move": [50, -20]}]})
+        )]),
+    );
+    let s = spline(&read(&out), h);
+    assert_eq!(xy(&s.control_points)[1], [50., -20.]);
+    assert_eq!(xy(&s.control_points)[5], [50., -20.]);
+    let (open, _) = edit(&out, "open", json!([set(h, json!({"closed": false}))]));
+    assert_eq!(spline(&read(&open), h).control_points.len(), 4);
+}
+
 #[test]
 fn closing_a_control_spline_with_uneven_knots_is_refused() {
     let mut periodic = control_spline();

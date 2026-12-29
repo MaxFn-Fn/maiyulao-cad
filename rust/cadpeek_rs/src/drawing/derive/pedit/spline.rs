@@ -259,7 +259,28 @@ fn drop_fit_data(sp: &mut Spline) {
     sp.dwg_scenario = Some(1);
 }
 
-/// Move control points and set weights. A closed spline whose ends are one point moves both.
+/// The other stored copy of each control point of a closed spline that stores some point twice,
+/// so an edit of one copy alone would open the curve at its seam: the first `degree` points
+/// stored again at the end (see `unwrapped`), or both ends one point.
+fn seam_twins(sp: &Spline) -> impl Fn(usize) -> Option<usize> {
+    let m = sp.control_points.len();
+    let wrapped = unwrapped(sp);
+    let joined = wrapped.is_none()
+        && (sp.flags.closed || sp.flags.periodic)
+        && m > 1
+        && sp.control_points.first() == sp.control_points.last();
+    move |i| match wrapped {
+        // `unwrapped` gives n > degree, so the copies at the start and the end never overlap.
+        Some(n) if i < m - n => Some(i + n),
+        Some(n) if i >= n => Some(i - n),
+        Some(_) => None,
+        None if joined && i == 0 => Some(m - 1),
+        None if joined && i + 1 == m => Some(0),
+        None => None,
+    }
+}
+
+/// Move control points and set weights. A point a closed spline stores twice moves with its copy.
 fn edit_controls(sp: &mut Spline, edits: &[ControlEdit]) -> Result<bool, CadError> {
     if sp.control_points.is_empty() {
         let (controls, knots) = interpolate(sp, &sp.fit_points)?;
@@ -268,8 +289,7 @@ fn edit_controls(sp: &mut Spline, edits: &[ControlEdit]) -> Result<bool, CadErro
         sp.weights.clear();
     }
     let n = sp.control_points.len();
-    let joined = (sp.flags.closed || sp.flags.periodic)
-        && sp.control_points.first() == sp.control_points.last();
+    let twin_of = seam_twins(sp);
     let mut weights = sp.weights.clone();
     weights.resize(n, 1.0);
     let mut points = sp.control_points.clone();
@@ -277,17 +297,13 @@ fn edit_controls(sp: &mut Spline, edits: &[ControlEdit]) -> Result<bool, CadErro
     let mut weighted = false;
     for e in edits {
         let i = e.index;
-        let twin = match i {
-            0 if joined => Some(n - 1),
-            i if joined && i + 1 == n => Some(0),
-            _ => None,
-        };
         if i >= n {
             return Err(invalid(format!(
                 "no control point number {i}: numbers run from 0 to {}",
                 n.saturating_sub(1)
             )));
         }
+        let twin = twin_of(i);
         if !seen.insert(i) || twin.is_some_and(|t| seen.contains(&t)) {
             return Err(invalid(format!(
                 "control point number {i} is changed twice"
@@ -478,13 +494,14 @@ fn reshape_controls(sp: &mut Spline, req: &Request) -> Result<bool, CadError> {
     if !req.control_point_edits.is_empty() {
         reshaped = edit_controls(sp, &req.control_point_edits)?;
     }
-    let closed = sp.flags.closed || sp.flags.periodic;
+    // A spline stored with its first points again at the end is closed whatever its flags say.
+    let closed = sp.flags.closed || sp.flags.periodic || unwrapped(sp).is_some();
     match req.closed {
         Some(true) if !closed => {
             close_controls(sp)?;
             reshaped = true;
         }
-        Some(false) if closed || unwrapped(sp).is_some() => {
+        Some(false) if closed => {
             open_controls(sp)?;
             reshaped = true;
         }
