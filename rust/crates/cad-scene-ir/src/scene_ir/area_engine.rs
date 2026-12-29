@@ -2622,7 +2622,9 @@ impl LayerTotals {
                     })).abs();
                     let curved = cycle_is_curved(&cycle, polygon_area);
                     let index = space.all_overlay_inputs.len();
-                    if curved && crate::cad_trace::is_enabled() {
+                    // Adjacent spline faces use their partition to sum integrated
+                    // areas. This is solver input even when tracing is disabled.
+                    if curved {
                         scope.record(&mut space.bounds, &mut space.budget, index, &cycle);
                     }
                     entry.push(index);
