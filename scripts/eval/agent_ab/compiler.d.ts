@@ -296,6 +296,7 @@ declare namespace cad {
   type DwgFormatVersion = "AC1021" | "AC1024" | "AC1027" | "AC1032" | "2007" | "2010" | "2013" | "2018" | "R2007" | "R2010" | "R2013" | "R2018";
   type EntityColor = number | "ByLayer" | "ByBlock" | { rgb: [number, number, number] };
   /** `linetype_scale`: the object's own linetype scale (DXF 48, > 0, default 1). */
+  /** Use integer hundredths of a millimeter (53) or an explicit unit ("0.53mm") for lineweight. */
   interface CommonOpts { layer?: string; color?: EntityColor; linetype?: string; lineweight?: number | string; transparency?: number | string; linetype_scale?: number; id?: string; }
 
   /**
@@ -662,12 +663,12 @@ declare namespace cad {
   function axisGrid(opts: { xSpans: number[]; ySpans: number[]; origin?: Pt; overhang?: number }): ReturnType<Drawing["axisGrid"]>;
   /** Native i_overlay 9.4 closed-polygon offset (self-intersection safe, handles inset splitting/collapse) & cavalier_contours open-polyline offset. */
   function offsetPolygon(points: Pt[], delta: number, opts?: OffsetPolygonOpts): OffsetPolygonResult;
-  /** Native i_overlay 9.4 2D polygon Boolean operation (union, difference, intersection, xor). */
   /** Absolute base for relative paths in this evaluation. */
   function workspacePath(): string;
   /** Fresh workspace path for intermediate files. Removed when this evaluation ends.
    * const p = cad.tempPath("dwg"); d.save(p); const doc = cad.open(p); */
   function tempPath(ext: "dwg" | "dxf" | "png" | "jpg" | "pdf" | "svg"): string;
+  /** Native i_overlay 9.4 2D polygon Boolean operation (union, difference, intersection, xor). */
   function booleanPolygons(op: BooleanOp, subject: PolygonInput, clip: PolygonInput): BooleanPolygonsResult;
   /** Trace pixels darker than threshold (0..255) over white. Pixel edges, lower-left origin,
    * one drawing unit per pixel. Use d.hatch(cad.traceImage("mask.png", { threshold: 128 })). */
