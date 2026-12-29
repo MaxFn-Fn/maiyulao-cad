@@ -95,6 +95,45 @@ fn drawing_validation_retains_source_for_late_failures() {
 }
 
 #[test]
+fn scratch_paths_are_scoped_to_one_evaluation() {
+    let ws = temp_ws();
+    let opts = opts_in(ws.path());
+    let saved = ws.path().join("original.dwg");
+    std::fs::write(&saved, b"unchanged").unwrap();
+    let code = r#"
+        const d = new cad.Drawing();
+        d.line(0,0,10,0);
+        const p = cad.tempPath("dwg");
+        d.save(p);
+        const doc = cad.open(p);
+        const q = cad.tempPath("dwg");
+        d.save(q);
+        return [cad.workspacePath(), p, q, doc.entities({type:"LINE"}).length];
+    "#;
+    let out = eval_cad_script(code, &opts).unwrap();
+    let result = &out["result"];
+    let root = ws.path().canonicalize().unwrap();
+    assert_eq!(Path::new(result[0].as_str().unwrap()), root);
+    assert_ne!(result[1], result[2]);
+    assert_eq!(result[3], 1);
+    for i in [1, 2] {
+        let path = Path::new(result[i].as_str().unwrap());
+        assert!(path.starts_with(&root));
+        assert!(!path.parent().unwrap().exists());
+    }
+    let err = eval_cad_script(r#"
+        const d = new cad.Drawing();
+        d.line(0,0,10,0);
+        d.save(cad.tempPath("dxf"));
+        d.save("original.dwg");
+    "#, &opts).unwrap_err();
+    assert!(err["message"].as_str().unwrap().contains("already exists"), "{err}");
+    assert_eq!(std::fs::read(saved).unwrap(), b"unchanged");
+    assert!(!std::fs::read_dir(root).unwrap().any(|p| p.unwrap().file_name().to_string_lossy().starts_with(".cad-")));
+    assert!(eval_cad_script("return cad.tempPath('../x');", &opts).is_err());
+}
+
+#[test]
 fn trace_image_preserves_pixels_holes_and_islands() {
     let ws = temp_ws();
     let mask = image::RgbaImage::from_fn(5, 4, |x, y| {

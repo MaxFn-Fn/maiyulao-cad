@@ -3270,6 +3270,8 @@ return {
   offsetPolygon: offsetPolygon,
   booleanPolygons: booleanPolygons,
   traceImage: function (path, opts) { return __native.traceImage(path, opts); },
+  workspacePath: function () { return __native.workspacePath(); },
+  tempPath: function (ext) { return __native.tempPath(ext); },
   path: function (startPt) { return new Path(startPt); },
   layoutLabels: layoutLabels,
   match: match,

@@ -663,6 +663,11 @@ declare namespace cad {
   /** Native i_overlay 9.4 closed-polygon offset (self-intersection safe, handles inset splitting/collapse) & cavalier_contours open-polyline offset. */
   function offsetPolygon(points: Pt[], delta: number, opts?: OffsetPolygonOpts): OffsetPolygonResult;
   /** Native i_overlay 9.4 2D polygon Boolean operation (union, difference, intersection, xor). */
+  /** Absolute base for relative paths in this evaluation. */
+  function workspacePath(): string;
+  /** Fresh workspace path for intermediate files. Removed when this evaluation ends.
+   * const p = cad.tempPath("dwg"); d.save(p); const doc = cad.open(p); */
+  function tempPath(ext: "dwg" | "dxf" | "png" | "jpg" | "pdf" | "svg"): string;
   function booleanPolygons(op: BooleanOp, subject: PolygonInput, clip: PolygonInput): BooleanPolygonsResult;
   /** Trace pixels darker than threshold (0..255) over white. Pixel edges, lower-left origin,
    * one drawing unit per pixel. Use d.hatch(cad.traceImage("mask.png", { threshold: 128 })). */

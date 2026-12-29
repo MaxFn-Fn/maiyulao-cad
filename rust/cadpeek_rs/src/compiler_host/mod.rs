@@ -88,6 +88,8 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "offsetPolygon",
     "booleanPolygons",
     "traceImage",
+    "workspacePath",
+    "tempPath",
     "path",
     "layoutLabels",
     "match",
@@ -119,6 +121,8 @@ const NATIVE_METHODS: &[&str] = &[
     "offsetPolygon",
     "booleanPolygons",
     "traceImage",
+    "workspacePath",
+    "tempPath",
     "cubicToBulges",
     "layoutLabels",
     "match",
@@ -310,6 +314,9 @@ struct CadCompilerHost {
     checkpoints: CheckpointTracker,
     /// Needed for diagnostics even when trace recording is disabled.
     user_line: Option<usize>,
+    // Dropped after open documents, including on VM errors.
+    scratch: Option<tempfile::TempDir>,
+    next_scratch: u64,
 }
 
 impl CadCompilerHost {
@@ -334,6 +341,8 @@ impl CadCompilerHost {
             next_session_id: 1,
             checkpoints: CheckpointTracker::new(),
             user_line: None,
+            scratch: None,
+            next_scratch: 0,
         }
     }
 
@@ -643,10 +652,32 @@ impl CadCompilerHost {
             "sourceLine" => Ok(HostReturn::Json(json!(self.user_line))),
             "checkHatch" | "checkLineweight" => Self::check_drawing_argument(method, args).map_err(String::from),
             "traceImage" => self.trace_image(args).map_err(String::from),
+            "workspacePath" | "tempPath" => self.drawing_path(method, args).map_err(String::from),
             _ => Err(format!(
                 "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
             )),
         }
+    }
+
+    fn drawing_path(&mut self, method: &str, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        use crate::CadError;
+        let root = self.resolve_path(".").map_err(CadError::from)?;
+        let root = root.canonicalize().map_err(|e| CadError::io("resolve drawing workspace", &e))?;
+        if method == "workspacePath" {
+            return Ok(HostReturn::Json(json!(root.to_string_lossy())));
+        }
+        let ext = args.first().and_then(Value::as_str).unwrap_or_default();
+        if !matches!(ext, "dwg" | "dxf" | "png" | "jpg" | "pdf" | "svg") {
+            return Err(CadError::invalid_args("tempPath expects dwg, dxf, png, jpg, pdf or svg"));
+        }
+        if self.scratch.is_none() {
+            self.scratch = Some(tempfile::Builder::new().prefix(".cad-").tempdir_in(root)
+                .map_err(|e| CadError::io("create drawing scratch directory", &e))?);
+        }
+        let dir = self.scratch.as_ref().ok_or_else(|| CadError::runtime("missing scratch directory"))?;
+        self.next_scratch += 1;
+        let path = dir.path().join(format!("{}.{}", self.next_scratch, ext));
+        Ok(HostReturn::Json(json!(path.to_string_lossy())))
     }
 
     fn check_drawing_argument(method: &str, args: &[Value]) -> Result<HostReturn, crate::CadError> {
