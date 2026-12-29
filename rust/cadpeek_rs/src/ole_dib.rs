@@ -374,4 +374,87 @@ pub(super) mod tests {
         put(&mut huge, 8, 65535);
         assert!(full_dib(&huge, (65535, 65535)).is_none());
     }
+
+    fn emf_record(kind: u32, len: usize, fields: &[(usize, u32)]) -> Vec<u8> {
+        let mut r = vec![0; len];
+        put(&mut r, 0, kind);
+        put(&mut r, 4, len as u32);
+        for &(pos, n) in fields {
+            put(&mut r, pos, n);
+        }
+        r
+    }
+
+    // Insert records ahead of EMR_STRETCHDIBITS and keep nBytes / nRecords consistent.
+    fn emf_with(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut e = make_emf();
+        e.splice(88..88, records.concat());
+        let len = e.len() as u32;
+        put(&mut e, 48, len);
+        put(&mut e, 52, 3 + records.len() as u32);
+        e
+    }
+
+    #[test]
+    fn emf_accepts_state_and_full_frame_no_op_records() {
+        let mut e = emf_with(&[
+            emf_record(33, 8, &[]),                    // EMR_SAVEDC
+            emf_record(21, 12, &[(8, 4)]),             // EMR_SETSTRETCHBLTMODE
+            emf_record(98, 12, &[(8, 1)]),             // EMR_SETICMMODE
+            emf_record(30, 24, &[(16, 2), (20, 1)]),   // EMR_INTERSECTCLIPRECT, full frame
+            emf_record(76, 100, &[(40, 0x00aa_0029)]), // EMR_BITBLT with the D (no-op) ROP
+        ]);
+        let eof = e.len() - 20;
+        e.splice(eof..eof, emf_record(34, 12, &[(8, u32::MAX)])); // EMR_RESTOREDC(-1)
+        let len = e.len() as u32;
+        put(&mut e, 48, len);
+        assert_eq!(emf(&e), Some(dib(16).as_slice()));
+    }
+
+    #[test]
+    fn emf_rejects_partial_clip_real_blit_and_malformed_state_records() {
+        for bad in [
+            emf_record(30, 24, &[(16, 1), (20, 1)]), // clip narrower than the frame
+            emf_record(30, 24, &[(8, u32::MAX), (16, 2), (20, 1)]), // clip shifted off the frame
+            emf_record(76, 100, &[(40, SRCCOPY)]),   // a real BitBlt that paints pixels
+            emf_record(33, 12, &[]),                 // EMR_SAVEDC with an unexpected payload
+            emf_record(21, 16, &[]),                 // oversized EMR_SETSTRETCHBLTMODE
+        ] {
+            assert!(emf(&emf_with(&[bad])).is_none());
+        }
+    }
+
+    // Insert META_SETMAPMODE and META_SETWINDOWORG ahead of the window extent.
+    // `origin` and `blit_origin` pack the two signed words as stored: (Y, X).
+    fn wmf_with_origin(map_mode: u16, origin: u32, blit_origin: u32) -> Vec<u8> {
+        let mut mode = vec![0; 8];
+        put(&mut mode, 0, 4);
+        put(&mut mode, 4, 0x0103 | (u32::from(map_mode) << 16));
+        let mut org = vec![0; 10];
+        put(&mut org, 0, 5);
+        put(&mut org, 4, 0x020b);
+        put(&mut org, 6, origin);
+        let inserted = mode.len() + org.len();
+        let mut w = make_wmf(1);
+        w.splice(18..18, mode.into_iter().chain(org));
+        put(&mut w, 28 + inserted + 22, blit_origin);
+        let words = w.len() as u32 / 2;
+        put(&mut w, 6, words);
+        w
+    }
+
+    #[test]
+    fn wmf_anisotropic_mapping_with_shifted_and_extreme_origins() {
+        // (X, Y) = (5, -3) and the signed 16-bit extremes (32767, -32768).
+        for origin in [0x0005_fffd, 0x7fff_8000] {
+            assert_eq!(
+                wmf(&wmf_with_origin(8, origin, origin)),
+                Some(dib(24).as_slice())
+            );
+        }
+        // MM_TEXT, or a blit that does not start at the window origin, is not full frame.
+        assert!(wmf(&wmf_with_origin(1, 0x0005_fffd, 0x0005_fffd)).is_none());
+        assert!(wmf(&wmf_with_origin(8, 0x0005_fffd, 0)).is_none());
+        assert!(wmf(&wmf_with_origin(8, 0x0005_fffd, 0x0004_fffd)).is_none());
+    }
 }
