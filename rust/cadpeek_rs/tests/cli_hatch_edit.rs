@@ -5,6 +5,7 @@ use acadrust::entities::{BoundaryEdge, Hatch, HatchPatternType};
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter, EntityType, Handle};
 use serde_json::{json, Value};
+use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -180,7 +181,12 @@ fn assert_fill(edited: &Hatch, added: &Hatch, case: &str) {
         "{case}"
     );
     if !added.is_solid {
-        let (a, b) = (numbers(edited), numbers(added));
+        // A turned line may be stored a whole turn off (405 degrees for 45): the same line.
+        let mut edited = edited.clone();
+        for (e, a) in edited.pattern.lines.iter_mut().zip(&added.pattern.lines) {
+            e.angle -= ((e.angle - a.angle) / TAU).round() * TAU;
+        }
+        let (a, b) = (numbers(&edited), numbers(added));
         assert_eq!(a.len(), b.len(), "{case}");
         for (x, y) in a.iter().zip(&b) {
             assert!(close(*x, *y), "{case}: {x} != {y} in {a:?} != {b:?}");
@@ -1128,7 +1134,7 @@ fn an_angle_a_little_off_the_stored_one_ends_where_add_puts_it() {
         let dir = tempfile::tempdir().unwrap();
         let src = create(dir.path(), "src", ext, json!([hatch(far(30.))]));
         let h = only_hatch(&read(&src));
-        for degrees in [30.00001, 30. + 1e-9, 29.99999] {
+        for degrees in [30.00001_f64, 30. + 1e-9, 29.99999] {
             let case = format!("{ext} {degrees}");
             let got = only_hatch(&read(&edit(
                 &src,
