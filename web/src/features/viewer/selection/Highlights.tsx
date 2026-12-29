@@ -1,6 +1,8 @@
 import { memo } from 'react'
-import type { Point, Vec } from '../../../../shared/types'
+import type { Point } from '../../../../shared/types'
+import type { RoomPolygon } from '../../../lib/types'
 import type { Area } from '../canvas/useGestures'
+import { roomPath } from './roomPath'
 import type { Mark, Tone } from './focus'
 
 type Place = (p: Point) => Point
@@ -11,15 +13,12 @@ const TONES: Record<Tone, string> = {
   accent: 'var(--accent)', warn: 'var(--warn)', added: 'var(--good)', removed: 'var(--bad)',
 }
 
-const path = (points: Vec[], place: Place) =>
-  points.map(([x, y]) => place({ x, y })).map((p) => `${p.x},${p.y}`).join(' ')
-
-type Props = { marks: Mark[]; room: Vec[] | null; place: Place }
+type Props = { marks: Mark[]; room: RoomPolygon[] | null; place: Place }
 
 export const Highlights = memo(function Highlights({ marks, room, place }: Props) {
   return (
     <>
-      {room && <polygon points={path(room, place)} fill="var(--accent)" fillOpacity={0.28} stroke="var(--accent)" strokeWidth={2} />}
+      {room && <path fillRule="evenodd" d={roomPath(room, place)} fill="var(--accent)" fillOpacity={0.28} stroke="var(--accent)" strokeWidth={2} />}
       {marks.slice(0, MAX_MARKS).map((mark) => <MarkBox key={mark.key} mark={mark} place={place} />)}
     </>
   )
