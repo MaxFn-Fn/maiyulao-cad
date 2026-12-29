@@ -2338,11 +2338,19 @@ const d = new cad.Drawing({ units: "mm" });
 d.linetype("DASH_X", [5, -2.5]);
 d.line(0, 0, 100, 0, { lineweight: 50, linetype: "DASH_X", linetype_scale: 2 });
 d.line(0, 10, 100, 10);
+d.line(0, 20, 100, 20, { lineweight: 0, linetype_scale: 0.001 });
+d.line(0, 30, 100, 30, { lineweight: 211, linetype_scale: 1000 });
+d.line(0, 40, 100, 40, { linetype: "Continuous" });
 d.circle(0, 50, 20, { lineweight: 35 });
 d.text(0, 100, "A", { height: 5, linetype: "DASH_X" });
 d.polyline([[0, 150], [50, 150]], { width: 2 });
 d.polyline([[0, 200], [40, 200], [60, 230]], { widths: [[0, 4], [4, 0], [0, 0]] });
+d.polyline([[0, 300], [5e6, 300]], { width: 1e6 });
+d.polyline([[0, 400], [50, 400]], { width: 5e-7 });
 d.ellipse([120, 50], 20, 10, { lineweight: "ByBlock" });
+d.block("TAG", (b) => { b.line(0, 0, 10, 0, { lineweight: 70, linetype: "DASH_X" }); });
+d.insert("TAG", 200, 0, { lineweight: 25, linetype: "DASH_X" });
+d.insert("TAG", 200, 50);
 d.save("stroke.dxf");
 const doc = cad.open("stroke.dxf", { layout: "Model", auto_rotate: false });
 const dec = doc.decompile();
@@ -2352,20 +2360,120 @@ return dec.entities;
         let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
         let ents = out["result"].as_array().expect("entities").clone();
         let of = |ty: &str, n: usize| ents.iter().filter(|e| e["type"] == ty).nth(n).cloned().unwrap_or_else(|| panic!("no {ty} #{n}: {ents:?}"));
+        // The records cross the JS boundary, which writes a whole f64 as an
+        // integer (2.0 -> 2): compare numbers by value, never by serde_json's
+        // integer/float representation.
+        let num = |v: &Value| v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"));
+        let pairs = |v: &Value| -> Vec<[f64; 2]> {
+            v.as_array().unwrap_or_else(|| panic!("not an array: {v}")).iter().map(|p| [num(&p[0]), num(&p[1])]).collect()
+        };
         let line = of("line", 0);
-        assert_eq!((&line["lineweight"], &line["linetype"], &line["linetype_scale"]), (&json!(50), &json!("DASH_X"), &json!(2.0)), "{line}");
+        assert_eq!((num(&line["lineweight"]), &line["linetype"], num(&line["linetype_scale"])), (50.0, &json!("DASH_X"), 2.0), "{line}");
         let plain = of("line", 1);
         for key in ["lineweight", "linetype", "linetype_scale"] {
             assert!(plain.get(key).is_none(), "ByLayer and a scale of 1 add nothing: {plain}");
         }
-        assert_eq!(of("circle", 0)["lineweight"], json!(35));
+        let fine = of("line", 2);
+        assert_eq!((num(&fine["lineweight"]), num(&fine["linetype_scale"])), (0.0, 0.001), "explicit 0 lineweight is not ByLayer: {fine}");
+        assert_eq!((num(&of("line", 3)["lineweight"]), num(&of("line", 3)["linetype_scale"])), (211.0, 1000.0));
+        assert_eq!(of("line", 4)["linetype"], json!("Continuous"), "built-in names keep their canonical spelling");
+        assert_eq!(num(&of("circle", 0)["lineweight"]), 35.0);
         assert_eq!(of("text", 0)["linetype"], json!("DASH_X"));
         let wide = of("polyline", 0);
-        assert_eq!(wide["width"], json!(2.0), "{wide}");
+        assert_eq!(num(&wide["width"]), 2.0, "{wide}");
         assert!(wide.get("widths").is_none(), "{wide}");
-        assert_eq!(of("polyline", 1)["widths"], json!([[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]));
+        assert_eq!(pairs(&of("polyline", 1)["widths"]), vec![[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]);
+        assert_eq!(num(&of("polyline", 2)["width"]), 1e6, "a very wide band keeps its width");
+        let hairline = of("polyline", 3);
+        assert!(hairline.get("width").is_none() && hairline.get("widths").is_none(), "below the thin threshold draws as a stroke: {hairline}");
         assert_eq!(of("ellipse", 0)["lineweight"], json!("ByBlock"));
+        let ins = of("insert", 0);
+        assert_eq!((num(&ins["lineweight"]), &ins["linetype"]), (25.0, &json!("DASH_X")), "INSERT carries its own stroke: {ins}");
+        assert!(ins.get("width").is_none(), "{ins}");
+        assert!(of("insert", 1).get("lineweight").is_none(), "a ByLayer INSERT adds nothing even when its block's members set a stroke");
+        // `entities` and `code` read the same stroke.
+        for rec in [&line, &fine, &wide] {
+            let h = rec["handle"].as_str().expect("handle");
+            assert!(ents.iter().filter(|e| e["handle"] == h).count() == 1, "one record per object: {h}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_stroke_matches_code_options_at_the_extremes() {
+        use acadrust::entities::{Line, LwPolyline, LwVertex};
+        use acadrust::types::{LineWeight, Vector2};
+        let mut doc = acadrust::CadDocument::new();
+        doc.line_types.add(acadrust::tables::LineType::new("Dash_Mixed")).expect("add linetype");
+        let record = |e: &acadrust::EntityType| {
+            let mut rec = json!({});
+            decompiler_ext::record_stroke(&doc, e, &mut rec);
+            rec
+        };
+        let line = |lw: LineWeight, lt: &str, scale: f64| {
+            let mut l = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            l.common.line_weight = lw;
+            l.common.linetype = lt.into();
+            l.common.linetype_scale = scale;
+            acadrust::EntityType::Line(l)
+        };
+        // Stored names: the table's spelling, canonical built-ins, ByLayer left out.
+        assert_eq!(record(&line(LineWeight::ByLayer, "dash_mixed", 1.0)), json!({ "linetype": "Dash_Mixed" }));
+        assert_eq!(record(&line(LineWeight::ByLayer, " BYBLOCK ", 1.0)), json!({ "linetype": "ByBlock" }));
+        assert_eq!(record(&line(LineWeight::ByLayer, "continuous", 1.0)), json!({ "linetype": "Continuous" }));
+        assert_eq!(record(&line(LineWeight::ByLayer, "ByLayer", 1.0)), json!({}));
+        assert_eq!(record(&line(LineWeight::Default, "", 1.0)), json!({}));
+        // Lineweight bounds: an explicit 0 is a value, not ByLayer.
+        assert_eq!(record(&line(LineWeight::Value(0), "", 1.0)), json!({ "lineweight": 0 }));
+        assert_eq!(record(&line(LineWeight::Value(211), "", 1.0)), json!({ "lineweight": 211 }));
+        assert_eq!(record(&line(LineWeight::ByBlock, "", 1.0)), json!({ "lineweight": "ByBlock" }));
+        // Linetype scale: tiny and huge scales are kept exactly; 1 and values `d.*` refuses add nothing.
+        for s in [f64::MIN_POSITIVE, 1e-12, 1.0 + f64::EPSILON, 1e12, f64::MAX] {
+            assert_eq!(record(&line(LineWeight::ByLayer, "", s)), json!({ "linetype_scale": s }), "{s:e}");
+            assert_eq!(decompiler::own_linetype_scale(s), Ok(Some(s)));
+        }
+        for s in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(record(&line(LineWeight::ByLayer, "", s)), json!({}), "{s}");
+            assert_eq!(decompiler::own_linetype_scale(s), Err(()), "{s}");
+        }
+        assert_eq!(decompiler::own_linetype_scale(1.0), Ok(None));
+
+        let poly = |cw: f64, widths: &[[f64; 2]]| {
+            let mut lp = LwPolyline::new();
+            for (i, &[s, e]) in widths.iter().enumerate() {
+                let mut v = LwVertex::new(Vector2::new(i as f64 * 10.0, 0.0));
+                (v.start_width, v.end_width) = (s, e);
+                lp.vertices.push(v);
+            }
+            lp.constant_width = cw;
+            lp
+        };
+        let thin = crate::rich_ir::normalize::LWPOLYLINE_THIN_WIDTH;
+        let cases: [(f64, Vec<[f64; 2]>, Value); 9] = [
+            (0.0, vec![[0.0, 0.0], [0.0, 0.0]], json!({})),
+            (thin, vec![[thin, -thin], [0.0, 0.0]], json!({})),
+            (thin * 2.0, vec![[0.0, 0.0], [0.0, 0.0]], json!({ "width": thin * 2.0 })),
+            (-1e9, vec![[5.0, 5.0], [5.0, 5.0]], json!({ "width": 1e9 })),
+            (0.0, vec![[-2.0, 3.0], [0.0, 1e-300]], json!({ "widths": [[2.0, 3.0], [0.0, 1e-300]] })),
+            (0.0, vec![[thin * 2.0, 0.0], [0.0, 0.0]], json!({ "widths": [[thin * 2.0, 0.0], [0.0, 0.0]] })),
+            // NaN constant width draws thin, as in the render, whatever the vertices say.
+            (f64::NAN, vec![[4.0, 4.0], [4.0, 4.0]], json!({})),
+            // An infinite constant width is not drawn; the vertex widths are.
+            (f64::INFINITY, vec![[1.0, 1.0], [1.0, 1.0]], json!({ "widths": [[1.0, 1.0], [1.0, 1.0]] })),
+            // JSON has no infinity: the widths are left out (and `code` counts POLYLINE_WIDTH).
+            (0.0, vec![[f64::INFINITY, 1.0], [1.0, 1.0]], json!({})),
+        ];
+        for (cw, widths, want) in cases {
+            assert_eq!(record(&acadrust::EntityType::LwPolyline(poly(cw, &widths))), want, "cw={cw} widths={widths:?}");
+            let lp = poly(cw, &widths);
+            // `code` writes the same width or none at all.
+            let code = decompiler_ext::lwpolyline_width_opt(&lp);
+            match (&want.get("width"), &want.get("widths")) {
+                (Some(w), _) => assert_eq!(code, Ok(format!(", width: {}", w.as_f64().expect("width")))),
+                (_, Some(_)) => assert!(code.as_deref().is_ok_and(|c| c.starts_with(", widths: [")), "{code:?}"),
+                _ => assert!(matches!(code.as_deref(), Ok("") | Err(_)), "{code:?}"),
+            }
+        }
     }
 
     #[test]

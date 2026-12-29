@@ -677,23 +677,52 @@ fn expand_sparse_inserts_into_boxes(
     }
 }
 
+/// Absolute width at or below which a `LWPOLYLINE` is drawn as a plain hairline
+/// stroke instead of a filled band. The renderer and the decompiler (`code` and
+/// `entities`) all read widths through [`lwpolyline_width`], so they agree on
+/// which polylines are wide.
+pub(crate) const LWPOLYLINE_THIN_WIDTH: f64 = 1e-6;
+
+/// Which width a `LWPOLYLINE` is drawn with. A finite non-zero `constant_width`
+/// (DXF 43) wins over the vertex widths (DXF 40/41); a NaN one marks the whole
+/// polyline thin. Widths are drawn by absolute value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LwPolylineWidth {
+    /// Plain stroke: no width above [`LWPOLYLINE_THIN_WIDTH`].
+    Thin,
+    /// One band of this absolute width along every segment.
+    Constant(f64),
+    /// Each vertex's own `[start, end]` widths, at least one above the threshold.
+    PerVertex,
+}
+
+pub(crate) fn lwpolyline_width(lp: &LwPolyline) -> LwPolylineWidth {
+    let cw = lp.constant_width;
+    if cw.is_nan() {
+        return LwPolylineWidth::Thin;
+    }
+    if cw.is_finite() && cw.abs() > LWPOLYLINE_THIN_WIDTH {
+        return LwPolylineWidth::Constant(cw.abs());
+    }
+    let wide = |w: f64| w.abs() > LWPOLYLINE_THIN_WIDTH;
+    if lp.vertices.iter().any(|v| wide(v.start_width) || wide(v.end_width)) {
+        LwPolylineWidth::PerVertex
+    } else {
+        LwPolylineWidth::Thin
+    }
+}
+
 /// Maximum absolute width (world/local units) if this `LWPOLYLINE` uses the filled
 /// width path (uniform `constant_width` or per-vertex `start_width`/`end_width`, including
 /// bulged arc segments).
 fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
-    if lp.constant_width.is_nan() {
-        return None;
+    match lwpolyline_width(lp) {
+        LwPolylineWidth::Thin => None,
+        LwPolylineWidth::Constant(w) => Some(w),
+        LwPolylineWidth::PerVertex => {
+            Some(lp.vertices.iter().fold(0.0_f64, |m, v| m.max(v.start_width.abs()).max(v.end_width.abs())))
+        }
     }
-    if lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6 {
-        return Some(lp.constant_width.abs());
-    }
-    let mut positive = false;
-    let mut max_width: f64 = 0.0;
-    for v in &lp.vertices {
-        positive |= v.start_width.abs() > 1e-6 || v.end_width.abs() > 1e-6;
-        max_width = max_width.max(v.start_width.abs()).max(v.end_width.abs());
-    }
-    positive.then_some(max_width)
 }
 
 /// A 2D `POLYLINE` with segment widths, as the `LWPOLYLINE` it draws like: each
@@ -746,8 +775,10 @@ fn tessellate_wide_lwpolyline_world(
         return Vec::new();
     }
     let segs = if lp.is_closed { n } else { n - 1 };
-    let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6;
-    let cw = if use_cw { lp.constant_width.abs() * mat_scale } else { 0.0 };
+    let (use_cw, cw) = match lwpolyline_width(lp) {
+        LwPolylineWidth::Constant(w) => (true, w * mat_scale),
+        LwPolylineWidth::Thin | LwPolylineWidth::PerVertex => (false, 0.0),
+    };
     let policy = cad_kernel::curves::ArcStepPolicy::PixelAdaptive {
         px_scale,
         px_per_seg: 3.0,

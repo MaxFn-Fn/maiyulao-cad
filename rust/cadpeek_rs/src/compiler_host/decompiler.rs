@@ -210,29 +210,24 @@ impl EmitCtx {
     /// and is counted in loss_report; so is a scale `d` would refuse.
     fn entity_linetype_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
         let mut opt = self.entity_linetype_name_opt(doc, c);
-        let s = c.linetype_scale;
-        match finite_parameter(s) {
-            Some(q) if q > 0.0 && s > 0.0 => {
-                if q != 1.0 {
-                    opt.push_str(&format!(", linetype_scale: {}", fmt_num(q)));
-                }
-            }
-            _ => self.skip("LINETYPE_SCALE"),
+        match own_linetype_scale(c.linetype_scale) {
+            Ok(Some(s)) => opt.push_str(&format!(", linetype_scale: {}", fmt_num(s))),
+            Ok(None) => {}
+            Err(()) => self.skip("LINETYPE_SCALE"),
         }
         opt
     }
 
     fn entity_linetype_name_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
-        let name = c.linetype.trim();
-        if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
+        let Some(name) = own_linetype_name(doc, c) else {
             return String::new();
-        }
-        if let Some(fixed) = ["ByBlock", "Continuous"].iter().find(|s| name.eq_ignore_ascii_case(s)) {
-            return format!(", linetype: {}", js_str(fixed));
+        };
+        if BUILTIN_LINETYPES.contains(&name) {
+            return format!(", linetype: {}", js_str(name));
         }
         let key = name.to_ascii_uppercase();
         match self.linetype_defs.iter().find(|(k, _)| *k == key) {
-            Some((_, def)) if !def.is_empty() => linetype_ref(doc, name),
+            Some((_, def)) if !def.is_empty() => format!(", linetype: {}", js_str(name)),
             _ => {
                 self.skip("ENTITY_LINETYPE");
                 String::new()
@@ -347,6 +342,33 @@ impl EmitCtx {
 
 /// Validate before testing geometric degeneracy. Rounding here can turn a
 /// positive radius into zero or make distinct endpoints coincide (#878).
+/// Linetypes every drawing has, spelled the way `cad.Drawing` takes them.
+const BUILTIN_LINETYPES: [&str; 2] = ["ByBlock", "Continuous"];
+
+/// The linetype an object sets itself, named as both `code` and `entities` name
+/// it: `None` for ByLayer (or no name), the canonical spelling for ByBlock and
+/// Continuous, otherwise the name as the linetype table stores it.
+pub(super) fn own_linetype_name<'a>(doc: &'a CadDocument, c: &'a acadrust::entities::EntityCommon) -> Option<&'a str> {
+    let name = c.linetype.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
+        return None;
+    }
+    if let Some(fixed) = BUILTIN_LINETYPES.into_iter().find(|s| name.eq_ignore_ascii_case(s)) {
+        return Some(fixed);
+    }
+    Some(doc.line_types.get(name).map_or(name, |lt| lt.name.as_str()))
+}
+
+/// An object's own linetype scale (DXF 48): `Ok(None)` for 1, which `d.*`
+/// writes when the option is left out; `Err` for a value `d.*` refuses (not
+/// finite, zero or negative), which `code` counts as `LINETYPE_SCALE`.
+pub(super) fn own_linetype_scale(s: f64) -> Result<Option<f64>, ()> {
+    match finite_parameter(s) {
+        Some(q) if q > 0.0 => Ok((q != 1.0).then_some(q)),
+        _ => Err(()),
+    }
+}
+
 pub(super) fn finite_parameter(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
@@ -2199,7 +2221,7 @@ pub(super) fn decompile_document_with_opts(
         emit_single_entity(doc, e, scene, &mut ctx, &mut target);
         if let Some(list) = target.entities_json.as_mut() {
             for rec in &mut list[before..] {
-                super::decompiler_ext::record_stroke(e, rec);
+                super::decompiler_ext::record_stroke(doc, e, rec);
             }
         }
         if !opts.include_code {
