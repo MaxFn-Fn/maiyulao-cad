@@ -320,3 +320,85 @@ fn split_frames_with_export_cad_dir_rejects_invalid_formats_before_writing() {
     assert!(!invalid_cad_out.exists(), "no raster output may be written");
     assert!(!cad_e.exists(), "no CAD output may be written");
 }
+
+/// #918: `--cad-format` resolves through one rule on every `--export-cad-dir` route:
+/// blank means the default `dwg`, case/whitespace are ignored, and the standalone CAD route
+/// no longer refuses a value the split-frames route (and the writer itself) accepts.
+#[test]
+fn export_cad_dir_cad_format_resolves_identically_on_both_routes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+    let dxf = dir.path().join("two-sheets.dxf");
+    build_two_sheet_fixture(&dxf);
+    let dxf_s = dxf.to_str().expect("utf8 path");
+
+    for (label, fmt, ext) in [("blank", "", "dwg"), ("upper", "DXF", "dxf")] {
+        // Split-frames route.
+        let out = dir.path().join(format!("split-{label}"));
+        let cad = dir.path().join(format!("split-cad-{label}"));
+        let o = run_raw(&[
+            "render",
+            dxf_s,
+            "-o",
+            out.to_str().unwrap(),
+            "--split-frames",
+            "--format",
+            "png",
+            "--export-cad-dir",
+            cad.to_str().unwrap(),
+            "--cad-format",
+            fmt,
+            "--json",
+        ]);
+        assert!(
+            o.status.success(),
+            "split route cad_format {fmt:?} failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(files_with_ext(&cad, ext).len(), 2, "split route {fmt:?} -> .{ext}");
+
+        // Standalone ExportCad route.
+        let cad2 = dir.path().join(format!("cad-only-{label}"));
+        let o2 = run_raw(&[
+            "render",
+            dxf_s,
+            "-o",
+            dir.path().join(format!("unused-{label}.png")).to_str().unwrap(),
+            "--export-cad-dir",
+            cad2.to_str().unwrap(),
+            "--cad-format",
+            fmt,
+            "--json",
+        ]);
+        assert!(
+            o2.status.success(),
+            "ExportCad route cad_format {fmt:?} failed: {}",
+            String::from_utf8_lossy(&o2.stderr)
+        );
+        let n = files_with_ext(&cad2, ext).len();
+        assert_eq!(n, 2, "ExportCad route {fmt:?} -> .{ext}");
+        for p in files_with_ext(&cad2, ext) {
+            if ext == "dwg" {
+                assert_dwg(&p);
+            }
+        }
+    }
+
+    // Negative: an unknown value is refused on the standalone route too, before writing.
+    let cad_bad = dir.path().join("cad-only-bad");
+    let bad = run_raw(&[
+        "render",
+        dxf_s,
+        "-o",
+        dir.path().join("unused-bad.png").to_str().unwrap(),
+        "--export-cad-dir",
+        cad_bad.to_str().unwrap(),
+        "--cad-format",
+        "dwgx",
+        "--json",
+    ]);
+    assert_eq!(bad.status.code(), Some(2), "{}", String::from_utf8_lossy(&bad.stderr));
+    let err_json: Value = serde_json::from_slice(&bad.stdout).expect("json error");
+    assert_eq!(err_json["error_code"], "INVALID_ARGS", "{err_json}");
+    assert!(!cad_bad.exists(), "no CAD output may be written");
+}

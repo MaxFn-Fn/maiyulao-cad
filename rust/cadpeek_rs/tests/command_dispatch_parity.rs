@@ -160,7 +160,6 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         stb_layers: None,
         source: None,
         preview: false,
-        chord_tol: None,
         close_gaps: None,
         split_frames: false,
         export_cad_dir: None,
@@ -246,6 +245,34 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         renderer: RenderBackend::TinySkia,
     };
     assert!(bad_raster.validate().is_err());
+
+    // #918: export_cad_dir on the raster path is only an extra artifact of --split-frames,
+    // and shares one cad_format resolution with the render route (blank => dwg).
+    let mut cad_raster = bad_raster.clone();
+    cad_raster.theme = "color";
+    cad_raster.out = "./split_out";
+    assert!(cad_raster.validate().is_ok(), "baseline split-less raster must validate");
+    cad_raster.export_cad_dir = Some("./sheets");
+    let err = cad_raster.validate().unwrap_err();
+    assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{err}");
+    assert!(err.to_string().contains("export_cad_dir requires split_frames"), "{err}");
+    cad_raster.split_frames = true;
+    for ok_fmt in ["", "   ", "dwg", "DXF", " dxf "] {
+        cad_raster.cad_format = ok_fmt;
+        assert!(
+            cad_raster.validate().is_ok(),
+            "cad_format {ok_fmt:?} must be accepted with split_frames"
+        );
+    }
+    for bad_fmt in ["step", "dwgx", "pdf", "dwg,dxf"] {
+        cad_raster.cad_format = bad_fmt;
+        let err = cad_raster.validate().unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{bad_fmt:?}: {err}");
+    }
+    // Without export_cad_dir an unrelated cad_format value is never inspected.
+    cad_raster.export_cad_dir = None;
+    cad_raster.cad_format = "step";
+    assert!(cad_raster.validate().is_ok());
 
     let bad_svg = SvgRenderRequest {
         file: "",
@@ -499,11 +526,9 @@ fn render_modes_without_a_region_refuse_one() {
     let tmp = hermetic_tempdir();
     let dwg = stage_fixture(tmp.path(), "lineweights.dwg");
     let dwg_s = dwg.to_str().unwrap();
-    let glb = tmp.path().join("out.glb");
     let dir = tmp.path().join("out_dir");
     let cad = tmp.path().join("cad_dir");
-    let (glb_s, dir_s, cad_s) =
-        (glb.to_str().unwrap(), dir.to_str().unwrap(), cad.to_str().unwrap());
+    let (dir_s, cad_s) = (dir.to_str().unwrap(), cad.to_str().unwrap());
 
     for (out, flags, options) in [
         (dir_s, vec!["--tiles"], json!({ "tiles": true })),
@@ -512,7 +537,6 @@ fn render_modes_without_a_region_refuse_one() {
         (dir_s, vec!["--split-frames", "--format", "pdf"],
             json!({ "split_frames": true, "format": "pdf" })),
         (dir_s, vec!["--export-cad-dir", cad_s], json!({ "export_cad_dir": cad_s })),
-        (glb_s, vec![], json!({})),
     ] {
         for (region, value) in [("bbox", "0,0,10,10"), ("norm", "0.1,0.1,0.5,0.5")] {
             let region_flag = format!("--{region}");
@@ -531,7 +555,7 @@ fn render_modes_without_a_region_refuse_one() {
             assert!(text.contains("does not support bbox or norm"), "{args:?}: {text}");
         }
     }
-    for path in [&glb, &dir, &cad] {
+    for path in [&dir, &cad] {
         assert!(!path.exists(), "{path:?} was written");
     }
 }

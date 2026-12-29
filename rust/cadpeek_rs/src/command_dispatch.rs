@@ -8,8 +8,7 @@
 //! - Strongly-typed Request structs with `validate()` (`InspectRequest`, `RenderRequest`,
 //!   `RasterRenderRequest`, `PdfRenderRequest`, `SvgRenderRequest`, `TileRenderRequest`,
 //!   `QueryFlagSpec`, `MeasureFlagSpec`, `StatsRequest`, `LoopsRequest`, `MatchSymbolRequest`,
-//!   `DiffRequest`, `AnnotateRequest`, `AxesRequest`, `CrossCheckRequest`, `OverlayCheckRequest`,
-//!   `PmiRequest`, `HealthRequest`)
+//!   `DiffRequest`, `AnnotateRequest`)
 //! - Identical argument validation (`clash_tol`, `locate`, `files.len() >= 2`, `out` PDF/JPG
 //!   routing, split-frames/plot/format rules, query/measure mode conflicts, bbox/norm validation)
 //! - Identical JSON payload enrichment (`with_axes`, `located`, `elicitation`, `context_applied`)
@@ -38,7 +37,7 @@ use crate::elicitation_eval::{
 };
 use crate::error_classify::{self, CadError};
 use crate::health_annotate::{
-    annotate_review_dxf_typed, compute_health_rs, AnnotateReviewOpts, AnnotateReviewOutcome,
+    annotate_review_dxf_typed, AnnotateReviewOpts, AnnotateReviewOutcome,
     DrawingHealthReport, ReviewAnnotation,
 };
 use crate::native_enablers_bridge::{
@@ -1756,7 +1755,6 @@ pub enum RenderRoute {
     Tiles,
     ExportCad,
     SplitFrames { format: SplitFramesFormat },
-    Glb,
     Pdf,
     Svg,
     Raster,
@@ -1854,7 +1852,6 @@ pub struct RenderRequest<'a> {
     pub stb_layers: Option<&'a str>,
     pub source: Option<&'a str>,
     pub preview: bool,
-    pub chord_tol: Option<f64>,
     pub close_gaps: Option<f64>,
     pub split_frames: bool,
     pub export_cad_dir: Option<&'a str>,
@@ -1891,7 +1888,7 @@ pub fn validate_split_frames_out_and_format(
         .map(|e| e.to_ascii_lowercase());
     if matches!(
         ext.as_deref(),
-        Some("pdf" | "jpg" | "jpeg" | "png" | "svg" | "glb")
+        Some("pdf" | "jpg" | "jpeg" | "png" | "svg")
     ) {
         return Err(CadError::invalid_args(format!(
             "--split-frames expects --out (-o) to be an output directory, not a file path '{out}'; use '-o <dir> --split-frames --format pdf' for per-frame PDFs and <dir>/frames_all.pdf"
@@ -1922,15 +1919,21 @@ pub fn validate_render_format_for_ext(
     let Some(fmt) = format else {
         return Ok(());
     };
+    let normalized = fmt.trim().to_ascii_lowercase();
     if matches!(ext_lower, Some("pdf" | "svg" | "glb")) {
+        if (ext_lower == Some("pdf") && normalized == "pdf")
+            || (ext_lower == Some("svg") && normalized == "svg")
+        {
+            return Ok(());
+        }
         return Err(CadError::invalid_format(
-            "--format (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb",
+            "--format (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg",
         ));
     }
-    match fmt.trim().to_ascii_lowercase().as_str() {
-        "png" | "jpg" | "jpeg" => Ok(()),
+    match normalized.as_str() {
+        "png" | "jpg" | "jpeg" | "pdf" | "svg" => Ok(()),
         other => Err(CadError::invalid_format(format!(
-            "invalid 'format' '{other}' (expected 'png', 'jpg', or 'jpeg')"
+            "invalid 'format' '{other}' (expected 'png', 'jpg', 'jpeg', 'pdf', or 'svg')"
         ))),
     }
 }
@@ -1960,7 +1963,6 @@ impl<'a> RenderRequest<'a> {
             (self.ctb.is_some(), "--ctb"),
             (self.font.is_some(), "--font"),
             (self.shx_dir.is_some(), "--shx-dir"),
-            (self.chord_tol.is_some(), "--chord-tol"),
             (self.epsg.is_some(), "--epsg"),
             (self.ctx.context.is_some(), "--context"),
             (self.ctx.save_context, "--save-context"),
@@ -2051,18 +2053,13 @@ impl<'a> RenderRequest<'a> {
                 has_region,
             )?;
             if self.export_cad_dir.is_some() {
-                let cad_fmt = if self.cad_format.trim().is_empty() {
-                    "dwg"
-                } else {
-                    self.cad_format
-                };
-                error_classify::validate_cad_format_typed(cad_fmt)?;
+                resolve_export_cad_format(self.cad_format)?;
             }
             return Ok(RenderRoute::SplitFrames { format });
         }
         if self.export_cad_dir.is_some() {
             refuse_region(has_region, "export_cad_dir")?;
-            error_classify::validate_cad_format_typed(self.cad_format)?;
+            resolve_export_cad_format(self.cad_format)?;
             return Ok(RenderRoute::ExportCad);
         }
         let ext = Path::new(self.out)
@@ -2070,15 +2067,40 @@ impl<'a> RenderRequest<'a> {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
         validate_render_format_for_ext(ext.as_deref(), self.format)?;
-        match ext.as_deref() {
-            Some("glb") => {
-                refuse_region(has_region, ".glb output")?;
-                Ok(RenderRoute::Glb)
-            }
-            Some("pdf") => Ok(RenderRoute::Pdf),
-            Some("svg") => Ok(RenderRoute::Svg),
-            _ => Ok(RenderRoute::Raster),
+        if ext.as_deref() == Some("glb") {
+            return Err(CadError::unsupported_format(
+                "3D .glb export is no longer supported; use .png, .jpg, .pdf, or .svg",
+            ));
         }
+        if self
+            .format
+            .is_some_and(|f| f.trim().eq_ignore_ascii_case("pdf"))
+            || ext.as_deref() == Some("pdf")
+        {
+            Ok(RenderRoute::Pdf)
+        } else if self
+            .format
+            .is_some_and(|f| f.trim().eq_ignore_ascii_case("svg"))
+            || ext.as_deref() == Some("svg")
+        {
+            Ok(RenderRoute::Svg)
+        } else {
+            Ok(RenderRoute::Raster)
+        }
+    }
+}
+
+/// Single source of truth for the `cad_format` that accompanies `export_cad_dir`.
+///
+/// An omitted/blank value means the documented default `dwg` (MCP/JSON callers and
+/// `RasterRenderRequest::default()` leave it empty); anything else must be `dwg`/`dxf`
+/// (case/whitespace-insensitive). Every route that honours `export_cad_dir` (standalone
+/// `ExportCad` and `--split-frames`) validates through here so they cannot disagree (#918).
+pub(crate) fn resolve_export_cad_format(raw: &str) -> Result<&'static str, CadError> {
+    if raw.trim().is_empty() {
+        Ok("dwg")
+    } else {
+        error_classify::validate_cad_format_typed(raw)
     }
 }
 
@@ -2135,12 +2157,7 @@ impl<'a> RasterRenderRequest<'a> {
                     "export_cad_dir requires split_frames on the raster render path",
                 ));
             }
-            let cad_fmt = if self.cad_format.trim().is_empty() {
-                "dwg"
-            } else {
-                self.cad_format
-            };
-            error_classify::validate_cad_format_typed(cad_fmt)?;
+            resolve_export_cad_format(self.cad_format)?;
         }
         let has_region = self.bbox.is_some() || self.norm.is_some();
         if self.split_frames && self.split_frames_pdf {
@@ -2182,7 +2199,7 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
                 ucs_deg: res.ucs_deg,
                 frames: &frames,
                 export_cad_dir: cad_dir,
-                cad_format: req.cad_format,
+                cad_format: resolve_export_cad_format(req.cad_format)?,
             };
             export_split_frames_cad(&job, &mut res.items)?;
             // Keep the manifest in sync with the extra CAD artifacts.
@@ -2906,110 +2923,8 @@ pub fn execute_loops(req: &LoopsRequest<'_>) -> Result<ClosedLoopsResult, CadErr
 }
 
 // ---------------------------------------------------------------------------
-// Domain & Write Verbs (Axes / CrossCheck / OverlayCheck / PMI / Diff / Annotate / Health)
+// Write Verbs (Diff / Annotate)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct AxesRequest<'a> {
-    pub file: &'a str,
-    pub layout: &'a str,
-    pub auto_rotate: bool,
-    pub locate: Option<(f64, f64)>,
-    pub ctx: ContextOpts<'a>,
-}
-
-pub fn execute_axes(req: AxesRequest<'_>) -> Result<(String, Value), CadError> {
-    with_command_context(Path::new(req.file), req.ctx, None, |pack| {
-        crate::plugin_host::execute_axes(
-            req.file,
-            req.layout,
-            req.auto_rotate,
-            req.locate,
-            Some(pack),
-        )
-    })
-}
-
-#[derive(Debug, Clone)]
-pub struct CrossCheckRequest<'a> {
-    pub file: &'a str,
-    pub layout: &'a str,
-    pub auto_rotate: bool,
-    pub ctx: ContextOpts<'a>,
-}
-
-pub fn execute_cross_check(
-    req: CrossCheckRequest<'_>,
-) -> Result<(String, Value), CadError> {
-    with_command_context(Path::new(req.file), req.ctx, None, |pack| {
-        let res = crate::plugin_host::execute_cross_check(
-            req.file,
-            req.layout,
-            req.auto_rotate,
-            Some(pack),
-        )?;
-        let val = res.1.clone();
-        Ok((res.0, val))
-    })
-}
-
-#[derive(Debug, Clone)]
-pub struct OverlayCheckRequest<'a> {
-    pub files: &'a [String],
-    pub layout: &'a str,
-    pub auto_rotate: bool,
-    pub base_layers: &'a [String],
-    pub other_layers: &'a [String],
-    pub clash_tol: f64,
-    pub limit: usize,
-    pub ctx: ContextOpts<'a>,
-}
-
-pub fn execute_overlay_check(
-    req: OverlayCheckRequest<'_>,
-) -> Result<(String, Value), CadError> {
-    if req.files.len() < 2 {
-        return Err(CadError::invalid_args(
-            "'files' must contain at least 2 CAD paths",
-        ));
-    }
-    error_classify::validate_finite_nonneg_typed("--clash-tol", Some(req.clash_tol))?;
-    with_command_context(Path::new(&req.files[0]), req.ctx, None, |pack| {
-        let res = crate::plugin_host::execute_overlay_check(&crate::plugin_host::OverlayCheckArgs {
-            files: req.files,
-            layout: req.layout,
-            auto_rotate: req.auto_rotate,
-            base_layers: req.base_layers,
-            other_layers: req.other_layers,
-            clash_tol: req.clash_tol,
-            limit: req.limit,
-            pack: Some(pack),
-        })?;
-        let val = res.1.clone();
-        Ok((res.0, val))
-    })
-}
-
-#[derive(Debug, Clone)]
-pub struct PmiRequest<'a> {
-    pub file: &'a str,
-    pub layout: &'a str,
-    pub auto_rotate: bool,
-    pub ctx: ContextOpts<'a>,
-}
-
-pub fn execute_pmi(req: PmiRequest<'_>) -> Result<(String, Value), CadError> {
-    with_command_context(Path::new(req.file), req.ctx, None, |pack| {
-        let res = crate::plugin_host::execute_pmi(
-            req.file,
-            req.layout,
-            req.auto_rotate,
-            Some(pack),
-        )?;
-        let val = res.1.clone();
-        Ok((res.0, val))
-    })
-}
 
 #[derive(Debug, Clone)]
 pub struct DiffRequest<'a> {
@@ -3153,20 +3068,6 @@ pub fn execute_annotate_with_status(
         Ok((res, val))
     })();
     (result, published)
-}
-
-#[derive(Debug, Clone)]
-pub struct HealthRequest<'a> {
-    pub file: &'a str,
-    pub layout: &'a str,
-    pub auto_rotate: bool,
-}
-
-pub fn execute_health(req: HealthRequest<'_>) -> Result<(DrawingHealthReport, Value), CadError> {
-    let res = compute_health_rs(req.file, req.layout, req.auto_rotate)?;
-    let val = serde_json::to_value(&res)
-        .map_err(|e| CadError::runtime(format!("Failed serializing health result: {e}")))?;
-    Ok((res, val))
 }
 
 /// Shared multi-layout measure aggregator used by both CLI (`measure --layout all`) and MCP
@@ -3373,7 +3274,6 @@ mod tests {
             stb_layers: None,
             source: None,
             preview: false,
-            chord_tol: None,
             close_gaps: None,
             split_frames: false,
             export_cad_dir: None,
@@ -3528,9 +3428,10 @@ mod tests {
         assert_eq!(req.validate_and_route().unwrap(), RenderRoute::Svg);
 
         req.out = "model.glb";
-        assert_eq!(req.validate_and_route().unwrap(), RenderRoute::Glb);
+        assert!(req.validate_and_route().is_err());
 
         // Format rejected for non-raster extensions
+        req.out = "sheet.pdf";
         req.format = Some("png");
         let err = req.validate_and_route().unwrap_err();
         assert_eq!(err.code(), CadErrorCode::InvalidArgs);
@@ -3620,6 +3521,38 @@ mod tests {
         cad.cad_format = "step";
         assert!(cad.validate_and_route().is_err());
 
+        // #918: blank / mixed-case cad_format resolves identically on both export_cad_dir routes.
+        for fmt in ["", "  ", "DWG", " dxf "] {
+            cad.cad_format = fmt;
+            cad.split_frames = true;
+            assert_eq!(
+                cad.validate_and_route().unwrap(),
+                RenderRoute::SplitFrames {
+                    format: SplitFramesFormat::Png
+                },
+                "split route must accept cad_format {fmt:?}"
+            );
+            cad.split_frames = false;
+            cad.format = None;
+            cad.out = "./sheet.jpg";
+            assert_eq!(
+                cad.validate_and_route().unwrap(),
+                RenderRoute::ExportCad,
+                "ExportCad route must accept cad_format {fmt:?}"
+            );
+            cad.out = "./split_out";
+            cad.format = Some("png");
+        }
+        for bad in ["step", "dwgx", "pdf", "dwg,dxf"] {
+            cad.cad_format = bad;
+            cad.split_frames = true;
+            assert_eq!(cad.validate_and_route().unwrap_err().code(), CadErrorCode::InvalidArgs);
+            cad.split_frames = false;
+            cad.format = None;
+            assert_eq!(cad.validate_and_route().unwrap_err().code(), CadErrorCode::InvalidArgs);
+            cad.format = Some("png");
+        }
+
         // Non-finite bbox / out-of-range norm rejected before I/O
         let mut bad_bb = sample_render_req();
         bad_bb.bbox = Some((0.0, f64::NAN, 10.0, 10.0));
@@ -3633,6 +3566,51 @@ mod tests {
             bad_norm.validate_and_route().unwrap_err().code(),
             CadErrorCode::InvalidBBox
         );
+    }
+
+    /// `--format pdf|svg` is the explicit vector selector that replaces the retired `pdf`/`svg`
+    /// verbs: it may restate a matching `.pdf`/`.svg` extension or force a vector route for a
+    /// raster/extension-less `-o`, but it must never contradict a vector extension.
+    #[test]
+    fn render_explicit_vector_format_routes_and_refuses_contradictions() {
+        let routed = |out: &'static str, fmt: &'static str| {
+            let mut req = sample_render_req();
+            req.out = out;
+            req.format = Some(fmt);
+            req.validate_and_route()
+        };
+        // Accepted: format agrees with the vector extension (case/whitespace-insensitive).
+        assert_eq!(routed("sheet.svg", "svg").unwrap(), RenderRoute::Svg);
+        assert_eq!(routed("sheet.pdf", "pdf").unwrap(), RenderRoute::Pdf);
+        assert_eq!(routed("SHEET.SVG", " SVG ").unwrap(), RenderRoute::Svg);
+        assert_eq!(routed("SHEET.PDF", "Pdf").unwrap(), RenderRoute::Pdf);
+        // Accepted: explicit vector format wins over a raster or missing extension.
+        assert_eq!(routed("sheet.png", "pdf").unwrap(), RenderRoute::Pdf);
+        assert_eq!(routed("-sheet", "pdf").unwrap(), RenderRoute::Pdf);
+        assert_eq!(routed("sheet", "svg").unwrap(), RenderRoute::Svg);
+        // Control: raster formats keep the raster route.
+        assert_eq!(routed("sheet.png", "png").unwrap(), RenderRoute::Raster);
+        assert_eq!(routed("sheet.jpg", "jpeg").unwrap(), RenderRoute::Raster);
+        // Refused: the format contradicts the vector extension, or targets .glb.
+        for (out, fmt) in [
+            ("sheet.pdf", "svg"),
+            ("sheet.svg", "pdf"),
+            ("model.glb", "pdf"),
+            ("model.glb", "svg"),
+            ("sheet.svg", "png"),
+            ("sheet.pdf", "jpg"),
+        ] {
+            let err = routed(out, fmt).unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{out} --format {fmt}");
+            assert!(err.to_string().contains("InvalidFormat"), "{out} --format {fmt}: {err}");
+        }
+        // Refused: unknown formats on any extension.
+        for out in ["sheet.png", "sheet", "sheet.pdf"] {
+            let err = routed(out, "webp").unwrap_err();
+            assert!(err.to_string().contains("InvalidFormat"), "{out}: {err}");
+        }
+        let err = routed("sheet", "").unwrap_err();
+        assert!(err.to_string().contains("InvalidFormat"), "{err}");
     }
 
     #[test]
