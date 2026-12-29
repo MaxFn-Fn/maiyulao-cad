@@ -1,8 +1,14 @@
 //! TypeScript syntax support for the resumable JS/TS VM.
 //!
-//! Parses standard ES2023+ first (preserving 100% JS conformance) and falls back
-//! transparently to SWC's `TsSyntax` when TypeScript syntax is present, then runs
-//! a single AST-to-AST pass that:
+//! User programs are parsed with SWC's `TsSyntax` first, exactly as the
+//! production preflight (`preflight.rs`) and the pre-Stage-8 compiler always did,
+//! and fall back to plain `EsSyntax` only when the TypeScript grammar rejects the
+//! source. TypeScript-first is required, not a preference: `f<T>(x)` and
+//! `new Set<number>([1, 2])` are *also* valid ES (`(f < T) > (x)`), so an
+//! ES-first parse silently turns a TypeScript generic call into a comparison
+//! whenever the script carries no other TypeScript syntax. Internal (prelude /
+//! stdlib) sources stay ES-only. The parsed module then goes through a single
+//! AST-to-AST pass that:
 //! - erases type-only declarations (`interface`, `type`, `declare`, `import type`,
 //!   `export type`, overloads, `this: T` parameters, type annotations, generics)
 //! - unwraps expression/target wrappers (`as`, `satisfies`, `!`, `<T>x`, `as const`, `fn<T>`)
@@ -18,7 +24,7 @@ use swc_ecma_parser::{
 };
 use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
-/// Result of attempting ES-first, TS-fallback parsing.
+/// Result of attempting TS-first, ES-fallback parsing.
 pub(super) enum ParseOutcome {
     Ok {
         module: ast::Module,
@@ -62,9 +68,12 @@ fn try_parse_once(
     }
 }
 
-/// Parse a module as ES first; when ES parsing fails (and not in strict
-/// conformance mode), transparently retry with `Syntax::Typescript`.
-pub(super) fn parse_module_es_or_ts(
+/// Parse a module. Internal sources (`strict_es_only`) are parsed as plain ES
+/// only. User sources are parsed as TypeScript first, so a generic call such as
+/// `f<T>(x)` or `new Set<number>(xs)` keeps its TypeScript meaning instead of
+/// the ES reading `(f < T) > (x)`; plain ES is tried only when the TypeScript
+/// grammar rejects the source.
+pub(super) fn parse_module_ts_or_es(
     file: &Lrc<swc_common::SourceFile>,
     allow_top_level_return: bool,
     strict_es_only: bool,
@@ -73,17 +82,13 @@ pub(super) fn parse_module_es_or_ts(
         allow_return_outside_function: allow_top_level_return,
         ..Default::default()
     });
-    let (es_mod, es_comments, es_errs) = try_parse_once(file, es_syntax, allow_top_level_return);
-    if let Some(module) = es_mod {
-        if es_errs.is_empty() {
-            return ParseOutcome::Ok {
-                module,
-                comments: es_comments,
-            };
-        }
-    }
     if strict_es_only {
-        return ParseOutcome::Err { errors: es_errs };
+        return match try_parse_once(file, es_syntax, allow_top_level_return) {
+            (Some(module), comments, errs) if errs.is_empty() => {
+                ParseOutcome::Ok { module, comments }
+            }
+            (_, _, errors) => ParseOutcome::Err { errors },
+        };
     }
     let ts_syntax = Syntax::Typescript(TsSyntax {
         tsx: false,
@@ -98,13 +103,24 @@ pub(super) fn parse_module_es_or_ts(
             };
         }
     }
-    // Prefer whichever error reached further into the source (more specific diagnostic).
-    let es_pos = es_errs.first().map(|e| e.span().lo.0).unwrap_or(0);
-    let ts_pos = ts_errs.first().map(|e| e.span().lo.0).unwrap_or(0);
-    if ts_pos > es_pos && !ts_errs.is_empty() {
-        ParseOutcome::Err { errors: ts_errs }
-    } else {
-        ParseOutcome::Err { errors: es_errs }
+    let (es_mod, es_comments, es_errs) = try_parse_once(file, es_syntax, allow_top_level_return);
+    if let Some(module) = es_mod {
+        if es_errs.is_empty() {
+            return ParseOutcome::Ok {
+                module,
+                comments: es_comments,
+            };
+        }
+    }
+    // Both grammars rejected it: report whichever error reached further into
+    // the source (the more specific diagnostic); on a tie keep the TypeScript
+    // diagnostic, which is what user programs have always been reported with.
+    let first_pos =
+        |errs: &[swc_ecma_parser::error::Error]| errs.first().map(|e| e.span().lo.0);
+    match (first_pos(&ts_errs), first_pos(&es_errs)) {
+        (Some(ts_pos), Some(es_pos)) if es_pos > ts_pos => ParseOutcome::Err { errors: es_errs },
+        (None, Some(_)) => ParseOutcome::Err { errors: es_errs },
+        _ => ParseOutcome::Err { errors: ts_errs },
     }
 }
 
@@ -167,30 +183,21 @@ pub(super) fn collect_exported_names(module: &ast::Module) -> std::collections::
 
 /// Erase TypeScript-only syntax and lower TS runtime sugar (`enum`, parameter
 /// properties, `namespace`) plus ESM `export` declarations into plain JS AST.
+///
+/// With `allow_exports_assign`, each runtime `export` also assigns
+/// `exports["name"]`. Those assignments are emitted only when the program will
+/// actually get Node's `module` / `exports` pair, which the compiler installs
+/// exactly when the program binds neither name anywhere (`commonjs` in
+/// `compiler.rs`, decided with the same `Bound` visitor used here). Deciding it
+/// any other way would either clobber a user's own `exports` binding or emit
+/// writes to an `exports` that is never defined.
 pub(super) fn strip_typescript(module: &mut ast::Module, allow_exports_assign: bool) {
-    // Check if the user declared their own `exports` variable so we never clobber it.
-    let user_declares_exports = {
-        struct FindsExports(bool);
-        impl Visit for FindsExports {
-            fn visit_var_declarator(&mut self, n: &ast::VarDeclarator) {
-                let mut names = std::collections::BTreeSet::new();
-                collect_pat_ident_names(&n.name, &mut names);
-                if names.contains("exports") || names.contains("module") {
-                    self.0 = true;
-                }
-            }
-            fn visit_fn_decl(&mut self, n: &ast::FnDecl) {
-                if matches!(n.ident.sym.as_ref(), "exports" | "module") {
-                    self.0 = true;
-                }
-            }
-        }
-        let mut finder = FindsExports(false);
-        module.visit_with(&mut finder);
-        finder.0
-    };
-    let emit_exports = allow_exports_assign && !user_declares_exports;
+    let emit_exports =
+        allow_exports_assign && has_export_items(module) && !binds_commonjs_names(module);
+    lower_and_strip(module, emit_exports);
+}
 
+fn lower_and_strip(module: &mut ast::Module, emit_exports: bool) {
     // 1. Transform top-level ModuleItems (imports, exports, ambient decls).
     let old_body = std::mem::take(&mut module.body);
     let mut new_body = Vec::with_capacity(old_body.len());
@@ -202,6 +209,41 @@ pub(super) fn strip_typescript(module: &mut ast::Module, allow_exports_assign: b
     // 2. Recursively strip types and lower TS sugar across the entire AST.
     let mut stripper = TsStripper;
     module.visit_mut_with(&mut stripper);
+}
+
+/// Whether the module has any ESM `export` (or TS `export =`) item that could
+/// lower to an `exports[...]` / `module.exports` assignment.
+fn has_export_items(module: &ast::Module) -> bool {
+    module.body.iter().any(|item| {
+        matches!(
+            item,
+            ast::ModuleItem::ModuleDecl(
+                ast::ModuleDecl::ExportDecl(_)
+                    | ast::ModuleDecl::ExportDefaultDecl(_)
+                    | ast::ModuleDecl::ExportDefaultExpr(_)
+                    | ast::ModuleDecl::ExportNamed(_)
+                    | ast::ModuleDecl::TsExportAssignment(_)
+            )
+        )
+    })
+}
+
+/// Whether the program the compiler will see binds `module` or `exports`
+/// itself (a variable, parameter, catch binding, function or class anywhere),
+/// in which case the compiler installs no CommonJS pair. Measured on the
+/// stripped program, with the compiler's own `Bound` visitor, so a name that
+/// only occurs in an erased type position (`(exports: T) => void`) or an erased
+/// overload signature does not count. The generated assignments bind nothing,
+/// so stripping without them yields the same bound names.
+fn binds_commonjs_names(module: &ast::Module) -> bool {
+    let mut probe = module.clone();
+    lower_and_strip(&mut probe, false);
+    let mut bound = super::Bound(
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeMap::new(),
+    );
+    probe.visit_with(&mut bound);
+    bound.0.contains("module") || bound.0.contains("exports")
 }
 
 fn lower_export_decl(

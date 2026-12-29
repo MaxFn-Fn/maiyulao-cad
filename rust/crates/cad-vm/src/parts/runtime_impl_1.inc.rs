@@ -427,6 +427,26 @@ impl Runtime {
             }
         }
     }
+    /// Node's per-module `module` / `exports` pair (`module.exports === exports`),
+    /// as an environment directly above `parent`. Installed for every program
+    /// the compiler marked `commonjs`, whichever way the runtime is built, so a
+    /// user program sees the same bindings under `Runtime::new` and when it is
+    /// mounted on a bootstrap snapshot.
+    fn commonjs_environment(
+        heap: &mut super::heap::Heap,
+        parent: Option<HeapId>,
+    ) -> Result<HeapId> {
+        let exports = heap.allocate(HeapNode::Object(Vec::new()))?;
+        let module = heap.allocate(HeapNode::Object(vec![(
+            "exports".into(),
+            VmValue::Reference(exports),
+        )]))?;
+        let bindings = [
+            ("module".to_owned(), VmValue::Reference(module)),
+            ("exports".to_owned(), VmValue::Reference(exports)),
+        ];
+        heap.new_environment(parent, bindings.into(), BTreeSet::new())
+    }
     pub fn new(program: Program, entry: &str, args: Vec<Value>) -> Result<Self> {
         Self::new_with_scope(program, entry, args, BTreeMap::new())
     }
@@ -455,10 +475,7 @@ impl Runtime {
             Some(heap.new_environment(None, bindings, BTreeSet::new())?)
         };
         let inherited = if program.commonjs {
-            let exports = heap.allocate(HeapNode::Object(Vec::new()))?;
-            let module = heap.allocate(HeapNode::Object(vec![("exports".into(), VmValue::Reference(exports))]))?;
-            let bindings = [("module".to_owned(), VmValue::Reference(module)), ("exports".to_owned(), VmValue::Reference(exports))];
-            Some(heap.new_environment(inherited, bindings.into(), BTreeSet::new())?)
+            Some(Self::commonjs_environment(&mut heap, inherited)?)
         } else {
             inherited
         };
@@ -646,6 +663,8 @@ impl Runtime {
         user_program: Program,
         config: &crate::CadVmConfig,
     ) -> Result<()> {
+        // Read before `user_program` is taken apart below.
+        let commonjs = user_program.commonjs;
         self.program.source = user_program.source;
 
         let mut user_hoisted = Vec::new();
@@ -672,11 +691,20 @@ impl Runtime {
         let global_env = self
             .heap
             .new_environment(None, global_bindings, BTreeSet::new())?;
+        // A user program the compiler marked `commonjs` (it reads `module` /
+        // `exports`, or lowers ESM `export`s into `exports[...]`) gets its own
+        // fresh pair between the global scope and its module scope, exactly as
+        // `Runtime::new_with_scope` installs it.
+        let user_scope = if commonjs {
+            Self::commonjs_environment(&mut self.heap, Some(global_env))?
+        } else {
+            global_env
+        };
 
         let entry_frame = Self::vm_frame(
             &self.program,
             &mut self.heap,
-            Some(global_env),
+            Some(user_scope),
             super::ENTRY,
             Vec::new(),
             None,

@@ -1535,3 +1535,162 @@ fn program_version_15_reads_v14_shaped_json_but_refuses_to_run_it() {
         .expect("v14 program must be refused, not run with new opcodes");
     assert!(format!("{err:#}").contains("unsupported program version"), "{err:#}");
 }
+
+/// PR #948 review B1: top-level ESM `export`s lower to `exports["x"] = x`, which
+/// marks the program `commonjs`; the bootstrap mount path (cadpeek's production
+/// `eval_with_module_bootstrap`) must then install `module` / `exports` exactly
+/// like `Runtime::new` does, fresh for every call.
+#[test]
+fn eval_with_module_bootstrap_installs_commonjs_bindings_for_esm_exports() {
+    let vm = CadVm::default();
+    let run = |source: &str| {
+        let mut host = NativeBootstrapHost::new();
+        vm.eval_with_module_bootstrap("cad", BOOTSTRAP_JS, source, &mut host)
+            .unwrap_or_else(|e| panic!("{source}: {}: {}", e.code, e.message))
+            .value
+    };
+
+    // ESM exports (TS-typed) next to the bare global bootstrap module.
+    let out = run(r#"
+export const version: number = 2;
+export function greet(name: string): string { return `hi ${name}`; }
+export default function mainExport(): string { return greet("QA"); }
+const hidden = 42;
+export { hidden as answer };
+const doc = new cad.Drawing();
+doc.circle(0, 0, 1);
+({
+    version: exports.version,
+    viaModule: module.exports.greet("x"),
+    def: exports.default(),
+    answer: exports.answer,
+    same: module.exports === exports,
+    circles: doc.circles.length,
+})
+"#);
+    assert_eq!(
+        out,
+        json!({ "version": 2, "viaModule": "hi x", "def": "hi QA", "answer": 42, "same": true, "circles": 1 })
+    );
+
+    // A plain `export` script that never names `exports` itself (the reviewer's
+    // repro: `exports is not defined` at 1:1).
+    assert_eq!(run("export function f() { return 1; } f()"), json!(1));
+    assert_eq!(run("export const x = 3; x * 2"), json!(6));
+
+    // Hand-written CommonJS under the bootstrap, including reassignment.
+    assert_eq!(
+        run("module.exports = { a: 1 }; exports.b = 2; ({ a: module.exports.a, b: exports.b, replaced: module.exports !== exports })"),
+        json!({ "a": 1, "b": 2, "replaced": true })
+    );
+
+    // Every call gets its own pair: nothing leaks through the cached snapshot.
+    assert_eq!(run("export const leak = 1; Object.keys(exports)"), json!(["leak"]));
+    assert_eq!(run("exports.marker = 1; Object.keys(exports)"), json!(["marker"]));
+}
+
+/// The `exports[...]` lowering is emitted only when the compiler will install
+/// the CommonJS pair, i.e. when the program binds neither `module` nor
+/// `exports` anywhere (same rule as the compiler's `commonjs` gate).
+#[test]
+fn esm_export_lowering_respects_user_bound_module_and_exports_names() {
+    let vm = CadVm::default();
+    let run_plain = |source: &str| {
+        vm.eval(source, &mut NoopHost)
+            .unwrap_or_else(|e| panic!("{source}: {}: {}", e.code, e.message))
+            .value
+    };
+    let run_boot = |source: &str| {
+        let mut host = NativeBootstrapHost::new();
+        vm.eval_with_module_bootstrap("cad", BOOTSTRAP_JS, source, &mut host)
+            .unwrap_or_else(|e| panic!("{source}: {}: {}", e.code, e.message))
+            .value
+    };
+    for (source, expected) in [
+        // The user's own `exports` is never clobbered.
+        (
+            "const exports = { mine: true }; export const a = 1; ({ mine: exports.mine, a, hasA: \"a\" in exports })",
+            json!({ "mine": true, "a": 1, "hasA": false }),
+        ),
+        // Parameter / catch / class bindings count too: no assignment is
+        // emitted, so no write to an `exports` that is never installed.
+        (
+            "function pick(exports: { k: number }) { return exports.k; } export const a = 5; pick({ k: a })",
+            json!(5),
+        ),
+        (
+            "let caught = 0; try { throw 9; } catch (module) { caught = module; } export const a = 1; caught + a",
+            json!(10),
+        ),
+        (
+            "class module { constructor() { this.v = 3; } } export function f() { return new module().v; } f()",
+            json!(3),
+        ),
+        // A name that only appears in an erased type position binds nothing.
+        (
+            "type Sink = (exports: number) => void; export const a = 7; exports.a",
+            json!(7),
+        ),
+        (
+            "function over(exports: number): number; function over(x: any) { return x; } export const a = 8; [over(1), exports.a]",
+            json!([1, 8]),
+        ),
+    ] {
+        assert_eq!(run_plain(source), expected, "Runtime::new: {source}");
+        assert_eq!(run_boot(source), expected, "bootstrap mount: {source}");
+    }
+}
+
+/// PR #948 review B2: user programs are parsed as TypeScript first. `f<T>(x)` and
+/// `new Set<number>(...)` are also valid ES (`(f < T) > (x)`), so an ES-first parse
+/// turned a script whose only TS syntax is a generic call into a comparison
+/// (ReferenceError on the type name, or a silent boolean when it resolves).
+#[test]
+fn typescript_first_parse_keeps_generic_calls_and_plain_js_semantics() {
+    let vm = CadVm::default();
+    let run = |source: &str| {
+        vm.eval(source, &mut NoopHost)
+            .unwrap_or_else(|e| panic!("{source}: {}: {}", e.code, e.message))
+            .value
+    };
+    for (source, expected) in [
+        // Generic calls / constructions with no other TypeScript syntax.
+        ("function id(x) { return x; } return id<number>(5);", json!(5)),
+        ("const s = new Set<number>([1, 2, 2]); return s.size;", json!(2)),
+        ("const m = new Map<string, number>([[\"a\", 1]]); return m.get(\"a\");", json!(1)),
+        ("function pair(a, b) { return [a, b]; } return pair<string, number>(\"k\", 3);", json!(["k", 3])),
+        ("class Box { constructor(v) { this.v = v; } } return new Box<number>(4).v;", json!(4)),
+        ("return Array.from<number>([1, 2]).length;", json!(2)),
+        // The type name also resolves as a value: ES-first silently returned `false`.
+        ("const number = 0; function id(x) { return x; } return id<number>(5);", json!(5)),
+        // Plain JS keeps its JS meaning under the TypeScript grammar.
+        ("const a = 1, b = 2, c = 0; return a < b > c;", json!(true)),
+        ("const a = 3, b = 2, c = 1; return [a < b, b > c, (a < b) > c];", json!([false, true, false])),
+        (
+            "let as = 1, type = 2, declare = 3, namespace = 4, readonly = 5, satisfies = 6, abstract = 7; return as + type + declare + namespace + readonly + satisfies + abstract;",
+            json!(28),
+        ),
+        ("const y = 0; const f = y ? (y) : (z) => z + 1; return f(1);", json!(2)),
+    ] {
+        assert_eq!(run(source), expected, "{source}");
+    }
+
+    // Same on cadpeek's production bootstrap path.
+    let mut host = NativeBootstrapHost::new();
+    let out = vm
+        .eval_with_module_bootstrap(
+            "cad",
+            BOOTSTRAP_JS,
+            "const ids = new Set<string>([\"a\", \"b\", \"a\"]); ids.size",
+            &mut host,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    assert_eq!(out.value, json!(2));
+
+    // Source that neither grammar accepts is still a positioned SyntaxError.
+    let err = vm
+        .eval("const = 1;", &mut NoopHost)
+        .expect_err("invalid source must not compile");
+    assert_eq!(err.name, "SyntaxError", "{err:?}");
+    assert!(err.message.starts_with("TS_PROGRAM 1:7:"), "{err:?}");
+}

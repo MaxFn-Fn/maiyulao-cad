@@ -160,7 +160,7 @@ impl Visit for Bound {
 pub fn required_libraries(source: &str) -> Vec<String> {
     let map: Lrc<SourceMap> = Default::default();
     let file = map.new_source_file(FileName::Custom("script.ts".into()).into(), source.to_owned());
-    let ts::ParseOutcome::Ok { mut module, .. } = ts::parse_module_es_or_ts(&file, true, false) else {
+    let ts::ParseOutcome::Ok { mut module, .. } = ts::parse_module_ts_or_es(&file, true, false) else {
         return Vec::new();
     };
     ts::strip_typescript(&mut module, false);
@@ -460,7 +460,7 @@ pub fn uncalled_functions(source: &str, entry: Option<&str>) -> Result<()> {
     let preprocessed = preprocess_raw_triple_quotes(source).unwrap_or_else(|_| source.to_owned());
     let map: Lrc<SourceMap> = Default::default();
     let file = map.new_source_file(FileName::Custom("script.ts".into()).into(), preprocessed.clone());
-    let ts::ParseOutcome::Ok { mut module, comments } = ts::parse_module_es_or_ts(&file, true, false) else {
+    let ts::ParseOutcome::Ok { mut module, comments } = ts::parse_module_ts_or_es(&file, true, false) else {
         return Ok(());
     };
     let mut exported_top = ts::collect_exported_names(&module);
@@ -1104,7 +1104,7 @@ fn compile_inner(
                 ""
             }
         };
-        match ts::parse_module_es_or_ts(&file, !refinement, internal) {
+        match ts::parse_module_ts_or_es(&file, !refinement, internal) {
             ts::ParseOutcome::Ok { module, comments } => break (map, file, comments, module),
             ts::ParseOutcome::Err { errors } => {
                 if repairs < 64 {
