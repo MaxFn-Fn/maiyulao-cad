@@ -122,6 +122,8 @@ const NATIVE_METHODS: &[&str] = &[
     "exportXlsx",
     "dts",
     "sourceLine",
+    "checkHatch",
+    "checkLineweight",
 ];
 
 /// Execution options for `maiyulao-cad eval` and MCP `cad_eval`.
@@ -303,8 +305,8 @@ struct CadCompilerHost {
     sessions: HashMap<String, drawing_session::DrawingSessionHandle>,
     next_session_id: u64,
     checkpoints: CheckpointTracker,
-    /// The script line of the current native call, only in a traced run.
-    traced_line: Option<usize>,
+    /// Needed for diagnostics even when trace recording is disabled.
+    user_line: Option<usize>,
 }
 
 impl CadCompilerHost {
@@ -328,7 +330,7 @@ impl CadCompilerHost {
             sessions: HashMap::new(),
             next_session_id: 1,
             checkpoints: CheckpointTracker::new(),
-            traced_line: None,
+            user_line: None,
         }
     }
 
@@ -635,11 +637,24 @@ impl CadCompilerHost {
                 .map_err(String::from),
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
-            "sourceLine" => Ok(HostReturn::Json(json!(self.traced_line))),
+            "sourceLine" => Ok(HostReturn::Json(json!(self.user_line))),
+            "checkHatch" | "checkLineweight" => {
+                Self::check_drawing_argument(method, args).map_err(String::from)
+            }
             _ => Err(format!(
                 "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
             )),
         }
+    }
+
+    fn check_drawing_argument(method: &str, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let raw = args.first().ok_or_else(|| crate::CadError::invalid_args("missing drawing argument"))?;
+        if method == "checkHatch" {
+            crate::drawing::check_hatch_boundary(raw)?;
+        } else {
+            crate::drawing::check_lineweight(raw, args.get(1) == Some(&Value::Bool(true)))?;
+        }
+        Ok(HostReturn::Json(Value::Null))
     }
 
     fn handle_compile_drawing(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
@@ -926,7 +941,7 @@ impl CadVmHost for CadCompilerHost {
     }
 
     fn at_user_line(&mut self, line: Option<usize>) {
-        self.traced_line = line.filter(|_| crate::cad_trace::is_enabled());
+        self.user_line = line;
     }
 
     fn call_module(
@@ -955,7 +970,7 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine") {
+        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "checkHatch" | "checkLineweight") {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }

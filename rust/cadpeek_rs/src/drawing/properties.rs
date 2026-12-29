@@ -59,6 +59,9 @@ impl<'de> Deserialize<'de> for Weight {
                 {
                     return Ok(Weight::Hundredths(v as i16));
                 }
+                if Weight::Millimeters(v.to_string()).native().is_err() {
+                    return Err(E::custom(allowed_weights()));
+                }
                 Err(E::custom(format!(
                     "lineweight {v} is not a whole number of hundredths of mm; pass {} or \"{v}mm\"",
                     (v * 100.0).round()
@@ -72,6 +75,23 @@ impl<'de> Deserialize<'de> for Weight {
 
         deserializer.deserialize_any(WeightVisitor)
     }
+}
+
+fn allowed_weights() -> String {
+    let values = (0..=LineWeight::Default.to_dwg_index())
+        .filter_map(|idx| LineWeight::from_dwg_index(idx).millimeters())
+        .map(|mm| format!("{mm:.2}mm"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("expected a standard CAD lineweight in hundredths of mm (50) or a string such as \"0.50mm\". Allowed: {values}")
+}
+
+pub(crate) fn check_lineweight(raw: &Value, layer: bool) -> Result<(), crate::CadError> {
+    let weight = Weight::deserialize(raw).map_err(|e| crate::CadError::invalid_args(e.to_string()))?;
+    if !layer && weight.named().is_some() {
+        return Ok(());
+    }
+    weight.native().map(|_| ()).map_err(crate::CadError::invalid_args)
 }
 
 impl Weight {
@@ -94,7 +114,7 @@ impl Weight {
         };
         let w = LineWeight::Value(n);
         if LineWeight::from_dwg_index(w.to_dwg_index()) != w {
-            return Err("expected a standard CAD lineweight in hundredths of mm".into());
+            return Err(allowed_weights());
         }
         Ok(w)
     }

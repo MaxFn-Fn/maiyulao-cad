@@ -1,8 +1,6 @@
 // Embedded CAD Compiler Standard Library (`globalThis.cad` & `import * as cad from "cad"`).
 // Loaded once per VM execution on the same Heap via `CadVm::eval_with_module_bootstrap`.
 const __native = require("__cad_native");
-// Only a traced run asks which line of the script draws each entity.
-const __TRACE_LINES = __native.sourceLine() !== null;
 
 class CoachError extends Error {
   constructor(code, message, detail) {
@@ -112,7 +110,10 @@ function __layerSpec(name, opts, previous) {
   }
   if (o.rgb !== undefined) spec.rgb = o.rgb;
   if (o.linetype !== undefined) spec.linetype = o.linetype;
-  if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
+  if (o.lineweight !== undefined) {
+    __native.checkLineweight(o.lineweight, true);
+    spec.lineweight = o.lineweight;
+  }
   if (o.transparency !== undefined) spec.transparency = o.transparency;
   if (o.plot !== undefined) {
     if (typeof o.plot !== "boolean") {
@@ -713,7 +714,7 @@ class Drawing {
 
   _pushEntity(ent) {
     this._entities.push(ent);
-    if (__TRACE_LINES) this._entityLines.push(__native.sourceLine());
+    this._entityLines.push(__native.sourceLine());
     if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
       this._flushChunk();
     }
@@ -729,6 +730,7 @@ class Drawing {
 
   _applyCommon(ent, opts) {
     if (!opts) return ent;
+    if (opts.lineweight !== undefined) __native.checkLineweight(opts.lineweight, false);
     if (opts.layer !== undefined) {
       if (typeof opts.layer === "string" && opts.layer.length > 0) {
         this._ensureLayer(opts.layer);
@@ -840,7 +842,7 @@ class Drawing {
       const ent = { type: "line", from: [x1, y1], to: [x2, y2] };
       if (opts) this._applyCommon(ent, opts);
       this._entities.push(ent);
-      if (__TRACE_LINES) this._entityLines.push(__native.sourceLine());
+      this._entityLines.push(__native.sourceLine());
       if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
         this._flushChunk();
       }
@@ -1586,7 +1588,7 @@ class Drawing {
   _pushDeriveOp(op) {
     this._assertUsable();
     this._operations.push(op);
-    if (__TRACE_LINES) this._operationLines.push(__native.sourceLine());
+    this._operationLines.push(__native.sourceLine());
     return this;
   }
 
@@ -3082,18 +3084,22 @@ function __hatchGeometry(boundary, opts) {
     throw new CoachError("COACH_INVALID_HATCH", "hole_bulges length must match holes length");
   }
   if (!boundary.edges && !holeEdges.length) {
-    const ent = { type: "hatch", points: points };
+    const ent = { points: points };
     if (bulges !== undefined) ent.bulges = bulges;
     if (holes.length) ent.holes = holes;
     if (holeBulges.length) ent.hole_bulges = holeBulges;
+    __native.checkHatch(ent);
+    ent.type = "hatch";
     return ent;
   }
   const edges = boundary.edges || __hatchRingEdges(points, bulges);
   for (let i = 0; i < holes.length; i++) {
     holeEdges.push(__hatchRingEdges(holes[i], holeBulges[i]));
   }
-  const ent = { type: "hatch", edges: edges };
+  const ent = { edges: edges };
   if (holeEdges.length) ent.hole_edges = holeEdges;
+  __native.checkHatch(ent);
+  ent.type = "hatch";
   return ent;
 }
 
