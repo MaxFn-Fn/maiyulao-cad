@@ -77,14 +77,46 @@ pub(super) fn fmt_color_opt(color: Option<u8>) -> String {
     }
 }
 
-/// Format an explicit lineweight suffix for JS option object literals. ByLayer and Default are
-/// what `d.*` writes when the option is left out.
-pub(super) fn fmt_lineweight_opt(weight: acadrust::types::LineWeight) -> String {
+/// The `lineweight` an object sets itself, as `d.*` takes it: 1/100 mm or
+/// `"ByBlock"`. `None` for ByLayer and Default, which are what `d.*` writes
+/// when the option is left out. `code` and `entities` both read it from here.
+pub(super) fn entity_lineweight(weight: acadrust::types::LineWeight) -> Option<Value> {
     match weight {
-        acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
-        acadrust::types::LineWeight::ByBlock => ", lineweight: \"ByBlock\"".to_owned(),
-        acadrust::types::LineWeight::ByLayer | acadrust::types::LineWeight::Default => String::new(),
+        acadrust::types::LineWeight::Value(n) => Some(json!(n)),
+        acadrust::types::LineWeight::ByBlock => Some(json!("ByBlock")),
+        acadrust::types::LineWeight::ByLayer | acadrust::types::LineWeight::Default => None,
     }
+}
+
+/// Format an explicit lineweight suffix for JS option object literals.
+pub(super) fn fmt_lineweight_opt(weight: acadrust::types::LineWeight) -> String {
+    entity_lineweight(weight).map_or_else(String::new, |v| format!(", lineweight: {v}"))
+}
+
+/// Linetype names `d.*` takes without a definition, in the spelling it writes.
+const FIXED_LINETYPES: [&str; 2] = ["ByBlock", "Continuous"];
+
+/// The linetype an object sets itself, by the name `d.*` takes: `None` for
+/// ByLayer, `ByBlock` / `Continuous` in their fixed spelling whatever the
+/// case stored, otherwise the linetype table's stored name (the object's own
+/// reference when the table lacks it). `code` and `entities` both read it from here.
+pub(super) fn entity_linetype_name<'a>(doc: &'a CadDocument, c: &'a acadrust::entities::EntityCommon) -> Option<&'a str> {
+    let name = c.linetype.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
+        return None;
+    }
+    if let Some(fixed) = FIXED_LINETYPES.iter().find(|s| name.eq_ignore_ascii_case(s)) {
+        return Some(*fixed);
+    }
+    Some(doc.line_types.get(name).map_or(name, |lt| lt.name.as_str()))
+}
+
+/// The `linetype_scale` an object sets itself: `Ok(None)` for a scale of 1,
+/// which needs no option, and `Err(())` for one `d.*` refuses (not finite, or
+/// not > 0). `code` and `entities` both read it from here.
+pub(super) fn entity_linetype_scale(c: &acadrust::entities::EntityCommon) -> Result<Option<f64>, ()> {
+    let s = finite_parameter(c.linetype_scale).filter(|s| *s > 0.0).ok_or(())?;
+    Ok((s != 1.0).then_some(s))
 }
 
 /// Preserve inheritance as well as appearance. An omitted color / transparency
@@ -210,29 +242,24 @@ impl EmitCtx {
     /// and is counted in loss_report; so is a scale `d` would refuse.
     fn entity_linetype_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
         let mut opt = self.entity_linetype_name_opt(doc, c);
-        let s = c.linetype_scale;
-        match finite_parameter(s) {
-            Some(q) if q > 0.0 && s > 0.0 => {
-                if q != 1.0 {
-                    opt.push_str(&format!(", linetype_scale: {}", fmt_num(q)));
-                }
-            }
-            _ => self.skip("LINETYPE_SCALE"),
+        match entity_linetype_scale(c) {
+            Ok(Some(q)) => opt.push_str(&format!(", linetype_scale: {}", fmt_num(q))),
+            Ok(None) => {}
+            Err(()) => self.skip("LINETYPE_SCALE"),
         }
         opt
     }
 
     fn entity_linetype_name_opt(&mut self, doc: &CadDocument, c: &acadrust::entities::EntityCommon) -> String {
-        let name = c.linetype.trim();
-        if name.is_empty() || name.eq_ignore_ascii_case("bylayer") {
+        let Some(name) = entity_linetype_name(doc, c) else {
             return String::new();
+        };
+        if FIXED_LINETYPES.contains(&name) {
+            return format!(", linetype: {}", js_str(name));
         }
-        if let Some(fixed) = ["ByBlock", "Continuous"].iter().find(|s| name.eq_ignore_ascii_case(s)) {
-            return format!(", linetype: {}", js_str(fixed));
-        }
-        let key = name.to_ascii_uppercase();
+        let key = c.linetype.trim().to_ascii_uppercase();
         match self.linetype_defs.iter().find(|(k, _)| *k == key) {
-            Some((_, def)) if !def.is_empty() => linetype_ref(doc, name),
+            Some((_, def)) if !def.is_empty() => format!(", linetype: {}", js_str(name)),
             _ => {
                 self.skip("ENTITY_LINETYPE");
                 String::new()
@@ -2199,7 +2226,7 @@ pub(super) fn decompile_document_with_opts(
         emit_single_entity(doc, e, scene, &mut ctx, &mut target);
         if let Some(list) = target.entities_json.as_mut() {
             for rec in &mut list[before..] {
-                super::decompiler_ext::record_stroke(e, rec);
+                super::decompiler_ext::record_stroke(doc, e, rec);
             }
         }
         if !opts.include_code {

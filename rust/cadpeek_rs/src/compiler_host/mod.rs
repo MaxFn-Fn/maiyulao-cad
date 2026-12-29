@@ -2319,21 +2319,30 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         let script = r#"
 const d = new cad.Drawing({ units: "mm" });
 d.linetype("DASH_X", [5, -2.5]);
+d.block("TAG", (b) => { b.circle(0, 0, 5); });
 d.line(0, 0, 100, 0, { lineweight: 50, linetype: "DASH_X", linetype_scale: 2 });
 d.line(0, 10, 100, 10);
+d.line(0, 20, 100, 20, { linetype: "ByBlock" });
+d.line(0, 30, 100, 30, { linetype: "Continuous" });
 d.circle(0, 50, 20, { lineweight: 35 });
 d.text(0, 100, "A", { height: 5, linetype: "DASH_X" });
 d.polyline([[0, 150], [50, 150]], { width: 2 });
 d.polyline([[0, 200], [40, 200], [60, 230]], { widths: [[0, 4], [4, 0], [0, 0]] });
 d.ellipse([120, 50], 20, 10, { lineweight: "ByBlock" });
+d.insert("TAG", 150, 0, { lineweight: 25, linetype: "DASH_X" });
+d.insert("TAG", 180, 0);
+d.linearDim([0, 300], [20, 300], { offset: 5, lineweight: 35, linetype: "DASH_X" });
+d.alignedDim([0, 320], [20, 330], { offset: 5 });
 d.save("stroke.dxf");
 const doc = cad.open("stroke.dxf", { layout: "Model", auto_rotate: false });
 const dec = doc.decompile();
 doc.close();
-return dec.entities;
+return { entities: dec.entities, code: dec.code };
 "#;
         let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
-        let ents = out["result"].as_array().expect("entities").clone();
+        let ents = out["result"]["entities"].as_array().expect("entities").clone();
+        let code = out["result"]["code"].as_str().expect("decompiled code").to_owned();
+        let code_line = |head: &str, n: usize| code.lines().filter(|l| l.starts_with(head)).nth(n).unwrap_or_else(|| panic!("no {head} #{n}: {code}")).to_owned();
         let of = |ty: &str, n: usize| ents.iter().filter(|e| e["type"] == ty).nth(n).cloned().unwrap_or_else(|| panic!("no {ty} #{n}: {ents:?}"));
         let line = of("line", 0);
         assert_eq!((&line["lineweight"], &line["linetype"]), (&json!(50), &json!("DASH_X")), "{line}");
@@ -2350,7 +2359,133 @@ return dec.entities;
         let widths: Vec<Vec<f64>> = serde_json::from_value(of("polyline", 1)["widths"].clone()).expect("widths");
         assert_eq!(widths, [[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]);
         assert_eq!(of("ellipse", 0)["lineweight"], json!("ByBlock"));
+        // Fixed linetypes keep the spelling `code` writes for them.
+        for (n, fixed) in [(2, "ByBlock"), (3, "Continuous")] {
+            let rec = of("line", n);
+            assert_eq!(rec["linetype"], json!(fixed), "{rec}");
+            assert!(code_line("d.line(", n).contains(&format!("linetype: \"{fixed}\"")), "{code}");
+        }
+        // INSERT and DIMENSION records carry the stroke their `code` line writes.
+        let ins = of("insert", 0);
+        assert_eq!((&ins["lineweight"], &ins["linetype"]), (&json!(25), &json!("DASH_X")), "{ins}");
+        assert!(code_line("d.insert(", 0).contains(r#"lineweight: 25, linetype: "DASH_X""#), "{code}");
+        let dim = of("dimension", 0);
+        assert_eq!((&dim["lineweight"], &dim["linetype"]), (&json!(35), &json!("DASH_X")), "{dim}");
+        for plain in [of("insert", 1), of("dimension", 1)] {
+            for key in ["lineweight", "linetype", "linetype_scale", "width", "widths"] {
+                assert!(plain.get(key).is_none(), "ByLayer adds nothing: {plain}");
+            }
+        }
+        for rec in &ents {
+            for key in ["lineweight", "linetype", "linetype_scale", "width", "widths"] {
+                assert!(!rec.get(key).is_some_and(|v| v.is_null() || v.to_string().contains("null")), "no null stroke: {rec}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_stroke_agrees_with_code_at_the_edges() {
+        use acadrust::entities::{EntityType, Line, LwPolyline, LwVertex};
+        use acadrust::types::{LineWeight, Vector2};
+        let doc = acadrust::CadDocument::new();
+        let stroke = |ent: &EntityType| {
+            let mut rec = json!({});
+            decompiler_ext::record_stroke(&doc, ent, &mut rec);
+            rec
+        };
+        // Just above the thin bound, so the bound itself is tested exactly.
+        let thin = 1e-6_f64;
+        let above = f64::from_bits(thin.to_bits() + 1);
+        let poly = |pts: &[[f64; 2]], widths: &[[f64; 2]], cw: f64| {
+            let mut lp = LwPolyline::new();
+            for (&[x, y], &[s, e]) in pts.iter().zip(widths) {
+                let mut v = LwVertex::new(Vector2::new(x, y));
+                v.start_width = s;
+                v.end_width = e;
+                lp.vertices.push(v);
+            }
+            lp.constant_width = cw;
+            EntityType::LwPolyline(lp)
+        };
+        let two = [[0.0, 0.0], [10.0, 0.0]];
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        // (case, polyline, record width, record widths, code option)
+        let cases: Vec<(&str, EntityType, Option<f64>, Option<Vec<[f64; 2]>>, Result<String, ()>)> = vec![
+            ("vertex width at the bound", poly(&two, &[[thin, thin], [thin, -thin]], 0.0), None, None, Ok(String::new())),
+            ("vertex width above the bound", poly(&two, &[[above, 0.0], [0.0, 0.0]], 0.0), None, Some(vec![[above, 0.0], [0.0, 0.0]]),
+                Ok(format!(", widths: [[{}, 0], [0, 0]]", decompiler::fmt_num(above)))),
+            ("constant width at the bound", poly(&two, &[[0.0, 0.0], [0.0, 0.0]], -thin), None, None, Ok(String::new())),
+            ("constant width above the bound", poly(&two, &[[3.0, 3.0], [3.0, 3.0]], -above), Some(above), None,
+                Ok(format!(", width: {}", decompiler::fmt_num(above)))),
+            ("NaN vertex width", poly(&two, &[[nan, 1.0], [1.0, 1.0]], 0.0), None, None, Err(())),
+            ("infinite vertex width", poly(&two, &[[1.0, 1.0], [1.0, -inf]], 0.0), None, None, Err(())),
+            ("NaN constant width draws thin", poly(&two, &[[2.0, 2.0], [2.0, 2.0]], nan), None, None, Ok(String::new())),
+            ("infinite constant width falls back to the vertices", poly(&two, &[[2.0, 2.0], [2.0, 2.0]], inf), None,
+                Some(vec![[2.0, 2.0], [2.0, 2.0]]), Ok(", widths: [[2, 2], [2, 2]]".to_owned())),
+        ];
+        for (case, ent, width, widths, opt) in cases {
+            let EntityType::LwPolyline(lp) = &ent else { unreachable!() };
+            assert_eq!(decompiler_ext::lwpolyline_width_opt(lp), opt, "{case}");
+            let rec = stroke(&ent);
+            assert_eq!(rec.get("width").and_then(Value::as_f64), width, "{case}: {rec}");
+            let got: Option<Vec<[f64; 2]>> = rec.get("widths").map(|w| serde_json::from_value(w.clone()).unwrap_or_else(|e| panic!("{case}: {e}: {rec}")));
+            assert_eq!(got, widths, "{case}: {rec}");
+            assert!(!rec.to_string().contains("null"), "{case}: {rec}");
+        }
+        // Repeated vertices: `polyline` would merge them, so `code` counts the
+        // loss, but the record lists every stored vertex and keeps its widths.
+        let repeated = poly(&[[0.0, 0.0], [0.0, 0.0], [10.0, 0.0]], &[[2.0, 2.0]; 3], 0.0);
+        let EntityType::LwPolyline(lp) = &repeated else { unreachable!() };
+        assert_eq!(decompiler_ext::lwpolyline_width_opt(lp), Err(()));
+        let points = decompiler::curve_to_json(&repeated, "1", "0").expect("record")["points"].as_array().map_or(0, Vec::len);
+        assert_eq!(stroke(&repeated)["widths"].as_array().map(Vec::len), Some(points));
+
+        let mut line = EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0));
+        for (stored, want) in [
+            ("ByBlock", Some("ByBlock")),
+            ("BYBLOCK", Some("ByBlock")),
+            ("continuous", Some("Continuous")),
+            (" CONTINUOUS ", Some("Continuous")),
+            ("ByLayer", None),
+            ("BYLAYER", None),
+            ("", None),
+            ("   ", None),
+            ("DASH_X", Some("DASH_X")),
+        ] {
+            line.common_mut().linetype = stored.into();
+            assert_eq!(decompiler::entity_linetype_name(&doc, line.common()), want, "{stored:?}");
+            assert_eq!(stroke(&line).get("linetype"), want.map(|w| json!(w)).as_ref(), "{stored:?}");
+        }
+        line.common_mut().linetype = "ByLayer".into();
+        for (weight, want, opt) in [
+            (LineWeight::ByLayer, None, ""),
+            (LineWeight::Default, None, ""),
+            (LineWeight::ByBlock, Some(json!("ByBlock")), r#", lineweight: "ByBlock""#),
+            (LineWeight::Value(0), Some(json!(0)), ", lineweight: 0"),
+            (LineWeight::Value(211), Some(json!(211)), ", lineweight: 211"),
+        ] {
+            line.common_mut().line_weight = weight;
+            assert_eq!(decompiler::fmt_lineweight_opt(weight), opt);
+            assert_eq!(stroke(&line).get("lineweight"), want.as_ref(), "{opt}");
+        }
+        line.common_mut().line_weight = LineWeight::ByLayer;
+        let just_above_one = f64::from_bits(1.0_f64.to_bits() + 1);
+        for (scale, want) in [
+            (1.0, Ok(None)),
+            (just_above_one, Ok(Some(just_above_one))),
+            (f64::MIN_POSITIVE, Ok(Some(f64::MIN_POSITIVE))),
+            (0.0, Err(())),
+            (-0.0, Err(())),
+            (-2.0, Err(())),
+            (nan, Err(())),
+            (inf, Err(())),
+        ] {
+            line.common_mut().linetype_scale = scale;
+            assert_eq!(decompiler::entity_linetype_scale(line.common()), want, "{scale}");
+            let rec = stroke(&line);
+            assert_eq!(rec.get("linetype_scale").and_then(Value::as_f64), want.ok().flatten(), "{scale}: {rec}");
+        }
     }
 
     #[test]
