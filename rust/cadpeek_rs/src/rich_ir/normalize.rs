@@ -3674,17 +3674,14 @@ impl<'a> RichBuildCtx<'a> {
                 matches!(label.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
             ),
         };
-        // Center, Middle and Right always anchor at group 11 (DXF 72 = 1, 4, 2),
-        // even when it sits at the block origin. Falling back to the cached start
-        // there would apply the horizontal offset twice.
-        let ap_ok = if matches!(
-            label.horizontal_alignment,
-            AttHAlign::Center | AttHAlign::Middle | AttHAlign::Right
-        ) {
-            label.alignment_point.x.is_finite() && label.alignment_point.y.is_finite()
-        } else {
-            use_ap && (label.alignment_point.x.abs() > 1e-6 || label.alignment_point.y.abs() > 1e-6)
-        };
+        // Group 11 is the anchor whenever the justification uses it (DXF 72 = 1,
+        // 2, 4, or 73 = Top/Middle), even when it sits at the block origin, the
+        // same rule as `attrib_anchor_xy` in scene geometry. Treating an origin
+        // anchor as missing and falling back to the cached group 10 there would
+        // apply the justification offset twice.
+        let ap_ok = use_ap
+            && label.alignment_point.x.is_finite()
+            && label.alignment_point.y.is_finite();
         let pt = if ap_ok {
             label.alignment_point
         } else {
@@ -7782,11 +7779,15 @@ mod tests {
         let doc = CadDocument::new();
         let transform = Mat4::translation(100., 200., 0.);
         // Group 11 at the block origin is a real anchor for Center, Middle and
-        // Right. Left with a baseline has no group 11 and still draws from group 10.
+        // Right, and for Left with a Top or Middle vertical justification. Left
+        // with a baseline has no group 11 and still draws from group 10.
         let cases = [
             (AttHAlign::Center, AttVAlign::Middle, [100., 200.], (0.5, 0.5)),
             (AttHAlign::Middle, AttVAlign::Baseline, [100., 200.], (0.5, 0.5)),
             (AttHAlign::Right, AttVAlign::Baseline, [100., 200.], (1., 0.)),
+            (AttHAlign::Right, AttVAlign::Top, [100., 200.], (1., 1.)),
+            (AttHAlign::Left, AttVAlign::Top, [100., 200.], (0., 1.)),
+            (AttHAlign::Left, AttVAlign::Middle, [100., 200.], (0., 0.5)),
             (AttHAlign::Left, AttVAlign::Baseline, [84., 195.], (0., 0.)),
         ];
         for (h, v, anchor, align) in cases {
@@ -7850,7 +7851,8 @@ mod tests {
         assert_eq!(labels, [
             ("ATTDEF", "DEFAULT", [40.0, 320.0]),
             ("ATTRIB", "VALUE", [40.0, 320.0]),
-            ("ATTRIB", "VALUE", [98.0, 206.0]),
+            // Right/Top anchors at group 11 even at the block origin (#932).
+            ("ATTRIB", "VALUE", [100.0, 200.0]),
         ]);
     }
 
