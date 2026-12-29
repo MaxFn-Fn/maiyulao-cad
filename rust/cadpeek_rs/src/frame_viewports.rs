@@ -8,6 +8,9 @@ use crate::transform::{Mat4, OrthoCamera3D};
 use acadrust::{entities::Viewport, CadDocument, EntityType, Handle};
 use std::collections::{HashMap, HashSet};
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) struct FrameView<'a> {
     vp: &'a Viewport,
     paper: ActiveClip,
@@ -184,7 +187,12 @@ impl Dependencies<'_> {
         }
     }
 
-    pub fn verify(&self, doc: &CadDocument, paper: Handle) -> Result<(), crate::CadError> {
+    pub fn verify(
+        &self,
+        source: &CadDocument,
+        doc: &CadDocument,
+        paper: Handle,
+    ) -> Result<(), crate::CadError> {
         if self.views.is_empty() {
             return Ok(());
         }
@@ -204,8 +212,11 @@ impl Dependencies<'_> {
             if !sheet.entity_handles.contains(&h)
                 || !is_renderable_ps_viewport(saved)
                 || saved.clip_boundary_handle != vp.clip_boundary_handle
+                || saved.status.non_rectangular_clipping != vp.status.non_rectangular_clipping
                 || (!vp.clip_boundary_handle.is_null()
-                    && extract_vp_clip_polygon_paper(doc, saved).is_none())
+                    && (!sheet.entity_handles.contains(&vp.clip_boundary_handle)
+                        || !same_dependency(source, doc, vp.clip_boundary_handle)
+                        || extract_vp_clip_polygon_paper(doc, saved).is_none()))
                 || !crate::writeback::same_viewport_projection(vp, saved)
             {
                 return Err(crate::CadError::runtime(format!(
@@ -223,13 +234,24 @@ impl Dependencies<'_> {
         if let Some(h) = self
             .model
             .iter()
-            .find(|h| !saved.contains(h) || doc.get_entity(**h).is_none())
+            .find(|h| !saved.contains(h) || !same_dependency(source, doc, **h))
         {
-            return Err(crate::CadError::runtime(format!(
-                "Split CAD lost model entity {:X}",
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "Split CAD lost or changed model entity {:X}",
                 h.value()
             )));
         }
         Ok(())
     }
+}
+
+/// Check the source drawing, not the already-pruned copy. The correct handle
+/// alone cannot establish that a curve or a label survived the split.
+fn same_dependency(source: &CadDocument, saved: &CadDocument, h: Handle) -> bool {
+    let (Some(a), Some(b)) = (source.get_entity(h), saved.get_entity(h)) else {
+        return false;
+    };
+    a.common().layer.eq_ignore_ascii_case(&b.common().layer)
+        && a.common().invisible == b.common().invisible
+        && crate::writeback::same_entity_geometry(source, saved, a, b)
 }

@@ -3511,7 +3511,7 @@ pub fn export_frames_unified_with_cad_rs(
                     version: None,
                 }),
                 &sub_doc,
-                |reread| selected.verify(reread, active_br_h),
+                |reread| selected.verify(&doc_arc, reread, active_br_h),
             )
         });
 
