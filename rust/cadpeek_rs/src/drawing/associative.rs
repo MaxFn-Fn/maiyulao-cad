@@ -35,6 +35,7 @@ use super::{
 };
 use crate::writeback::references;
 use acadrust::{
+    entities::hatch::Hatch,
     objects::ObjectType,
     types::Transform,
     CadDocument, EntityType, Handle, Vector3,
@@ -283,6 +284,51 @@ pub(super) struct NewHatch {
     boundaries: Vec<(Handle, usize)>,
 }
 
+/// Pattern values that were set after a boundary had already changed. They are final, so a hatch
+/// that follows its boundary must not turn or scale them again.
+#[derive(Clone, Copy, Default)]
+pub(super) struct LateFill {
+    pub(super) angle: bool,
+    pub(super) scale: bool,
+}
+
+impl Batch {
+    pub(super) fn is_new_linked(&self, id: Handle) -> bool {
+        self.pending_hatches.iter().any(|new| new.hatch == id)
+    }
+
+    /// Whether the hatch has yet to follow an edit of one of its boundaries.
+    pub(super) fn boundary_edited(&self, id: Handle, hatch: &Hatch) -> bool {
+        let new = self.pending_hatches.iter().find(|new| new.hatch == id);
+        let seen = |b: Handle| {
+            new.and_then(|n| n.boundaries.iter().find(|(h, _)| *h == b))
+                .map_or(0, |&(_, count)| count)
+        };
+        self.touch_count(id) == 0
+            && hatch.paths.iter().flat_map(|p| &p.boundary_handles).any(|&b| self.touch_count(b) > seen(b))
+    }
+
+    /// `old`, about to follow `sim`, with its late values turned and scaled back first.
+    fn before_following(&self, id: Handle, old: &EntityType, sim: Similarity) -> EntityType {
+        let mut old = old.clone();
+        let (Some(late), EntityType::Hatch(h)) = (self.late_fills.get(&id), &mut old) else {
+            return old;
+        };
+        match sim {
+            Similarity::Rotate { angle_deg, .. } if late.angle => {
+                h.rotate_pattern_about_origin(-angle_deg.to_radians());
+                h.pattern_angle -= angle_deg.to_radians();
+            }
+            Similarity::Scale { factor, .. } if late.scale => {
+                h.scale_pattern_about_origin(factor.recip());
+                h.pattern_scale /= factor;
+            }
+            _ => {}
+        }
+        old
+    }
+}
+
 /// Move the hatches created by this batch with boundaries that moved after them.
 /// `reconcile_and_propagate` compares with the source document, so it only
 /// covers hatches that were saved before. The rule is the same: every boundary
@@ -311,7 +357,7 @@ pub(super) fn follow_new_hatches(doc: &mut CadDocument, batch: &mut Batch) -> Re
             })?;
         if !hatch_moved {
             let old = doc.get_entity(hatch).ok_or("missing associative HATCH")?;
-            let next = transformed_hatch(old, sim)?;
+            let next = transformed_hatch(&batch.before_following(hatch, old, sim), sim)?;
             *doc.get_entity_mut(hatch).ok_or("lost associative HATCH")? = next;
         } else if batch.touch_count(hatch) != 1 || batch.similarities.get(&hatch) != Some(&sim) {
             return Err(format!(
@@ -675,6 +721,7 @@ fn propagate_hatches(
                 .ok_or_else(|| crate::CadError::runtime("missing associative HATCH"))?;
             let circle_only = boundaries.len() == 1
                 && matches!(original.get_entity(first_bh), Some(EntityType::Circle(_)));
+            let old = &batch.before_following(h_hatch, old, sim);
             let (next, update) = implicit_transform(old, sim, circle_only)?;
             if crate::text_decode::entity_has_invalid_coords(&next)
                 || crate::writeback::same_geometry_payload(old, &next)
@@ -752,7 +799,8 @@ fn verify_hatches(
             HatchUpdate::Loops { paths, seeds } => {
                 if read_h.paths != *paths
                     || read_h.seed_points != *seeds
-                    || read_h.pattern != orig_h.pattern
+                    // A pattern edit in the same batch is checked against the working copy.
+                    || !batch.geometry_kept.contains(&h_hatch) && read_h.pattern != orig_h.pattern
                     || read_h.stored_pattern_origin() != orig_h.stored_pattern_origin()
                 {
                     return Err(crate::CadError::lossy_write_refused(format!("HATCH {h_hatch} loop changed on readback")));
