@@ -98,12 +98,27 @@ pub(super) fn shown_bounds(
 
 /// Bounds of what each underlay of `doc` shows, in the coordinates of its owner, so the blocks
 /// and external references that hold a page reach its edge.
-pub(super) fn local_bounds<'p>(
+///
+/// A named type, not an opaque `impl Fn`: the compiler must assume an opaque type may run a
+/// destructor that still reads the pages, which would keep them borrowed until the end of the
+/// scope. This one holds only shared borrows and has no destructor, so the borrow ends at its last
+/// use and the prepared layout can take ownership of the pages afterwards.
+#[derive(Clone, Copy)]
+pub(super) struct LocalBounds<'p> {
     pages: &'p UnderlayPages,
     doc: &'p CadDocument,
     parent_path: &'p Path,
-) -> impl Fn(&EntityType) -> Option<(f64, f64, f64, f64)> + 'p {
-    move |entity| shown_bounds(pages, doc, entity, parent_path, |x, y| (x, y))
+}
+
+impl<'p> LocalBounds<'p> {
+    pub(super) fn new(pages: &'p UnderlayPages, doc: &'p CadDocument, parent_path: &'p Path) -> Self {
+        Self { pages, doc, parent_path }
+    }
+
+    /// What `entity` shows if it is an underlay whose page was read, else `None`.
+    pub(super) fn of(&self, entity: &EntityType) -> Option<(f64, f64, f64, f64)> {
+        shown_bounds(self.pages, self.doc, entity, self.parent_path, |x, y| (x, y))
+    }
 }
 
 /// Images of all pages by name, and their size in bytes.
@@ -467,29 +482,49 @@ mod tests {
         assert_eq!(ir.unsupported_count, 0, "{:?}", ir.unsupported_kinds);
     }
 
-    #[test]
-    fn a_page_follows_the_block_or_external_reference_that_holds_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("xref");
-        std::fs::create_dir(&sub).unwrap();
+    /// A block `SHEET` and an external reference `CHILD` that each hold page 1 of `site.pdf`,
+    /// inserted at uniform scale 3 at the given x.
+    fn sheet_and_child(dir: &Path, inserts: &[(&str, f64)]) -> CadDocument {
+        let sub = dir.join("xref");
+        std::fs::create_dir_all(&sub).unwrap();
         write_pdf(&sub.join("site.pdf"), &[(PAGE, LINE)]);
         let mut child = CadDocument::new();
         attach(&mut child, "site.pdf", "1", |_| {});
         acadrust::DxfWriter::new(&child).write_to_file(sub.join("child.dxf")).unwrap();
 
         let mut doc = CadDocument::new();
-        let mut block = BlockRecord::new("SHEET");
-        block.handle = doc.allocate_handle();
-        let owner = block.handle;
-        doc.block_records.add(block).unwrap();
+        let owner = add_block(&mut doc, "SHEET");
         attach(&mut doc, "xref/site.pdf", "1", |u| u.common.owner_handle = owner);
         let mut reference = BlockRecord::new("CHILD");
         reference.flags.is_xref = true;
         reference.xref_path = "xref/child.dxf".to_owned();
         doc.block_records.add(reference).unwrap();
-        for (name, x) in [("SHEET", 100.0), ("CHILD", 200.0)] {
+        for &(name, x) in inserts {
             insert_at(&mut doc, name, [x, 0.0], 3.0, None);
         }
+        doc
+    }
+
+    #[test]
+    fn each_holder_alone_frames_its_whole_page() {
+        // Alone, each holder must reach the far corner of its page, not stop at the point where
+        // the page is attached: the block page (100,0)-(106,3), the reference page (200,0)-(206,3).
+        for (name, x, want) in [
+            ("SHEET", 100.0, [[100.0, 0.0], [106.0, 3.0]]),
+            ("CHILD", 200.0, [[200.0, 0.0], [206.0, 3.0]]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let doc = sheet_and_child(dir.path(), &[(name, x)]);
+            let (ir, bounds) = draw(&doc, dir.path());
+            assert_eq!(ir.unsupported_count, 0, "{name}: {:?}", ir.unsupported_kinds);
+            assert_bounds(bounds, want);
+        }
+    }
+
+    #[test]
+    fn a_page_follows_the_block_or_external_reference_that_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = sheet_and_child(dir.path(), &[("SHEET", 100.0), ("CHILD", 200.0)]);
         let (ir, bounds) = draw(&doc, dir.path());
         assert_eq!(ir.unsupported_count, 0, "{:?}", ir.unsupported_kinds);
         let strokes = strokes(&ir);

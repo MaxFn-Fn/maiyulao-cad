@@ -312,7 +312,8 @@ impl<'a> PreparedLayout<'a> {
             resolve_xrefs_rs(doc, path, 4)
         };
         let underlay_pages = underlay::load_pages(doc, path, &layer_states, &resolved_xrefs);
-        let shown = underlay::local_bounds(&underlay_pages, doc, path);
+        let local = underlay::LocalBounds::new(&underlay_pages, doc, path);
+        let shown = |e: &EntityType| local.of(e);
         let blk_bboxes = compute_block_bboxes_with_shown(doc, &layer_states, Some(&xclip_index), Some(&shown));
         let prepared_xref_boxes = if need_bbox && !resolved_xrefs.is_empty() {
             PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs, &underlay_pages)
@@ -1057,7 +1058,8 @@ impl<'a> PreparedXrefBboxNode<'a> {
         for xr in resolved {
             let eff_layer_states = crate::effective_xref_layer_states(parent_layer_states, xr);
             let xclip_index = crate::scene_ir::build_xclip_index(&xr.doc);
-            let shown = underlay::local_bounds(pages, &xr.doc, &xr.resolved_path);
+            let local = underlay::LocalBounds::new(pages, &xr.doc, &xr.resolved_path);
+            let shown = |e: &EntityType| local.of(e);
             let blk_bboxes = compute_block_bboxes_with_shown(
                 &xr.doc,
                 &eff_layer_states,
