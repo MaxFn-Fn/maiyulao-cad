@@ -14,6 +14,7 @@ mod label_layout;
 mod log_guard;
 mod pdf_ai_handoff;
 pub mod pdf_import;
+mod pdf_optimize;
 mod render_call;
 mod room_measure;
 mod segment_relations;

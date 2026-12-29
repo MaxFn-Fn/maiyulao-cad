@@ -285,6 +285,7 @@ pub fn import_pdf_in_process(
     let scale_mode = parse_scale_mode(opts)?;
     let curve_mode = parse_curve_mode(opts)?;
     let recover = parse_recover_mode(opts)?;
+    let optimize_cfg = super::pdf_optimize::parse_optimize_opts(opts).map_err(String::from)?;
     let image_mode = parse_image_mode(opts)?;
     let allow_partial = parse_allow_partial_hybrid(opts);
     let allow_empty_page = parse_allow_empty_page(opts)?;
@@ -299,6 +300,14 @@ pub fn import_pdf_in_process(
     let handoff = check_page_convertible(&outcome, allow_partial, allow_empty_page)?;
 
     let decoded_count = outcome.vector_entities + outcome.text_entities;
+    let optimize_report = if optimize_cfg.enabled {
+        Some(super::pdf_optimize::optimize_imported_pdf_geometry(
+            &mut outcome.doc,
+            &optimize_cfg,
+        ))
+    } else {
+        None
+    };
     let mut recovery = crate::drawing::lineage::pdf::Recovery::default();
     let recover_report = if recover {
         Some(crate::cad_recover::run_full_pdf_recovery_for_export(
@@ -399,6 +408,7 @@ pub fn import_pdf_in_process(
         "source_entities": outcome.source_entities,
         "unattributed_entities": decoded_count.saturating_sub(outcome.source_entities),
         "recover_report": recover_report,
+        "optimize_report": optimize_report,
         "ai_handoff": ai_handoff,
         "mode": if recover { "recover" } else { "visual" },
         "page_content": page_content.as_str(),

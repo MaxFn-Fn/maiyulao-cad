@@ -160,19 +160,88 @@ fn push_raster_task(
     }));
 }
 
-fn wrap_envelope(tasks: Vec<Value>) -> Value {
+fn build_contact_sheet_group(
+    tasks: &[Value],
+    kinds: &[&str],
+    out_path: &str,
+    suffix: &str,
+) -> Option<Value> {
+    let mut items = Vec::new();
+    for t in tasks {
+        if items.len() >= 64 {
+            break;
+        }
+        let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !kinds.contains(&kind) {
+            continue;
+        }
+        let Some(crop) = t.get("crop_bbox") else {
+            continue;
+        };
+        let id = t.get("id").and_then(Value::as_str).unwrap_or("item");
+        let label = t
+            .get("block_name")
+            .and_then(Value::as_str)
+            .unwrap_or(id);
+        items.push(json!({
+            "id": id,
+            "label": label,
+            "bbox": crop,
+        }));
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let sheet_out = format!("{out_path}.{suffix}");
+    Some(json!({
+        "item_count": items.len(),
+        "items": items,
+        "render_call": {
+            "path": out_path,
+            "out": sheet_out,
+            "opts": { "cols": 4, "max_kb": 90 }
+        }
+    }))
+}
+
+fn wrap_envelope(tasks: Vec<Value>, out_path: Option<&str>) -> Value {
     let mut summary: BTreeMap<String, usize> = BTreeMap::new();
     for t in &tasks {
         if let Some(kind) = t.get("kind").and_then(Value::as_str) {
             *summary.entry(kind.to_owned()).or_insert(0) += 1;
         }
     }
-    json!({
+    let mut contact_sheets = serde_json::Map::new();
+    if let Some(p) = out_path {
+        if let Some(blocks) = build_contact_sheet_group(
+            &tasks,
+            &["rename_block", "blockify_singleton"],
+            p,
+            "blocks_contact_sheet.png",
+        ) {
+            contact_sheets.insert("blocks".to_owned(), blocks);
+        }
+        if let Some(st) = build_contact_sheet_group(
+            &tasks,
+            &["ocr_stroked_text"],
+            p,
+            "stroked_texts_contact_sheet.png",
+        ) {
+            contact_sheets.insert("stroked_texts".to_owned(), st);
+        }
+    }
+    let mut env = json!({
         "needs_ai": !tasks.is_empty(),
         "task_count": tasks.len(),
         "summary": summary,
         "tasks": tasks,
-    })
+    });
+    if !contact_sheets.is_empty() {
+        if let Some(obj) = env.as_object_mut() {
+            obj.insert("contact_sheets".to_owned(), Value::Object(contact_sheets));
+        }
+    }
+    env
 }
 
 pub(super) fn build_pdf_ai_handoff(ctx: &PdfHandoffCtx<'_>) -> Value {
@@ -191,7 +260,7 @@ pub(super) fn build_pdf_ai_handoff(ctx: &PdfHandoffCtx<'_>) -> Value {
             &mut tasks,
         );
     }
-    wrap_envelope(tasks)
+    wrap_envelope(tasks, Some(ctx.out_path))
 }
 
 pub(super) fn build_raster_only_ai_handoff(
@@ -207,5 +276,5 @@ pub(super) fn build_raster_only_ai_handoff(
         None,
         &mut tasks,
     );
-    wrap_envelope(tasks)
+    wrap_envelope(tasks, None)
 }
