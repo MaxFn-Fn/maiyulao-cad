@@ -1304,6 +1304,80 @@ fn prepare_source(
     })
 }
 
+/// The working copy after a request's tables and operations are applied, before any
+/// preflight, readback or write.
+struct StagedWorking {
+    working: CadDocument,
+    batch: Batch,
+    added_blocks: HashSet<String>,
+    ops_count: usize,
+    assoc_notes: Vec<String>,
+}
+
+/// Apply a request's styles, tables and operations to a copy of `original`. Commit and
+/// [`preview_staged_document`] share this one path, so a preview allocates the same handles
+/// and resolves the same targets as the commit that later replays the same request.
+fn stage_request_on_copy(
+    original: &CadDocument,
+    version: crate::cache_version::FileVersion,
+    req: &mut EditExtendedReq,
+    (dwg, allow_lossy, ent_cap, geom_budget): (bool, bool, usize, usize),
+) -> Result<StagedWorking, CadError> {
+    let mut working = original.clone();
+    check_cancelled()?;
+    let mut batch = Batch::with_limits(ent_cap, geom_budget);
+    batch.targets = super::lineage::Targets::prepare(original, version, &mut req.operations)?;
+    enrich_edit_operations(original, &mut req.operations);
+    super::settings::apply_edit_text_styles(
+        &mut working,
+        req.font_file.as_deref(),
+        req.bigfont_file.as_deref(),
+        std::mem::take(&mut req.text_styles),
+    )?;
+    super::dimensions::add_styles(&mut working, std::mem::take(&mut req.dimension_styles))?;
+    properties::add_linetypes(&mut working, &mut batch, std::mem::take(&mut req.linetypes))?;
+    let added_blocks = apply_new_tables(
+        &mut working, &mut batch, std::mem::take(&mut req.layers),
+        std::mem::take(&mut req.blocks), (ent_cap, geom_budget),
+    )?;
+    let (ops_count, assoc_notes) = apply_batch_with_fallback(
+        original, &mut working, &mut batch,
+        std::mem::take(&mut req.operations), (dwg, allow_lossy, ent_cap, geom_budget),
+    )?;
+    Ok(StagedWorking { working, batch, added_blocks, ops_count, assoc_notes })
+}
+
+/// In-memory document a pending transaction would produce, without preflight or writing.
+/// Planners that read geometry mid-transaction (`tx.moveGuided`) read this instead of the
+/// file on disk, so they see what the transaction has already staged.
+pub(crate) fn preview_staged_document(
+    file: &str,
+    spec: &Value,
+    preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
+) -> Result<CadDocument, CadError> {
+    let mut req = EditExtendedReq::parse(spec)?;
+    let allow_lossy = req.is_allow_lossy();
+    let (_, ent_cap, geom_budget) = validate_request(&req)?;
+    let source = Path::new(file);
+    let (cached, version) = resolve_source_doc(file, source, preloaded)?;
+    if req.snapshot_version != version.token() {
+        crate::cache_version::verify_file_snapshot_version_typed(
+            source,
+            Some(&req.snapshot_version),
+        )?;
+    }
+    let estimate =
+        crate::doc_loader::estimate_doc_bytes_for_doc(cached.probe.file_size_bytes, &cached.doc);
+    let _working_budget = crate::memory_budget::reserve(
+        "edit preview working copy",
+        estimate.saturating_add(req.operations.len().saturating_mul(256)),
+    )?;
+    let dwg = source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dwg"));
+    let staged =
+        stage_request_on_copy(&cached.doc, version, &mut req, (dwg, allow_lossy, ent_cap, geom_budget))?;
+    Ok(staged.working)
+}
+
 pub(crate) fn edit_extended_with_cached(
     file: &str,
     spec: &Value,
@@ -1335,27 +1409,8 @@ fn execute_extended_edit(
         "edit working copy",
         estimate.saturating_add(req.operations.len().saturating_mul(256)),
     )?;
-    let mut working = (**original).clone();
-    check_cancelled()?;
-    let mut batch = Batch::with_limits(ent_cap, geom_budget);
-    batch.targets = super::lineage::Targets::prepare(original, version, &mut req.operations)?;
-    enrich_edit_operations(original, &mut req.operations);
-    super::settings::apply_edit_text_styles(
-        &mut working,
-        req.font_file.as_deref(),
-        req.bigfont_file.as_deref(),
-        std::mem::take(&mut req.text_styles),
-    )?;
-    super::dimensions::add_styles(&mut working, std::mem::take(&mut req.dimension_styles))?;
-    properties::add_linetypes(&mut working, &mut batch, std::mem::take(&mut req.linetypes))?;
-    let added_blocks = apply_new_tables(
-        &mut working, &mut batch, std::mem::take(&mut req.layers),
-        std::mem::take(&mut req.blocks), (ent_cap, geom_budget),
-    )?;
-    let (ops_count, assoc_notes) = apply_batch_with_fallback(
-        original, &mut working, &mut batch,
-        std::mem::take(&mut req.operations), (dwg, allow_lossy, ent_cap, geom_budget),
-    )?;
+    let StagedWorking { mut working, mut batch, added_blocks, ops_count, assoc_notes } =
+        stage_request_on_copy(original, version, &mut req, (dwg, allow_lossy, ent_cap, geom_budget))?;
     degraded_reasons.extend(assoc_notes);
     super::lineage::append(&mut working, Some(version), std::mem::take(&mut batch.lineage))?;
     check_prewrite_protect(original, &working, &batch, protect)?;

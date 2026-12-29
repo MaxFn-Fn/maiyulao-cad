@@ -59,6 +59,43 @@ struct TargetInfo {
     center: [f64; 2],
 }
 
+/// Two collinear rail pieces flanking the target's opening, normalized so `lo` is the piece
+/// below the gap and `hi` the piece above it along `u`, whatever order the drawing stores them
+/// in. `s_lo` / `s_hi` are the gap's bounds in the station frame `s = dot(p - target.center, u)`.
+#[derive(Clone, Copy, Debug)]
+struct FlankPair {
+    lo: usize,
+    hi: usize,
+    s_lo: f64,
+    s_hi: f64,
+    u: [f64; 2],
+}
+
+impl FlankPair {
+    fn gap(&self) -> f64 {
+        self.s_hi - self.s_lo
+    }
+
+    /// World point of the opening's mid-station on this rail line (the axis midpoint of the gap).
+    fn gap_mid(&self, lines: &[RailSeg], center: [f64; 2]) -> [f64; 2] {
+        let n = [-self.u[1], self.u[0]];
+        let perp = 0.5
+            * (dot(sub(lines[self.lo].p0, center), n) + dot(sub(lines[self.hi].p0, center), n));
+        add(add(center, mul(self.u, 0.5 * (self.s_lo + self.s_hi))), mul(n, perp))
+    }
+}
+
+/// Anchor of the source opening that the destination point `proj_pt` maps onto: the axis
+/// midpoint of the healed gap (on the wall centerline for a double rail). Only without a
+/// detected opening does the target's own bbox center stand in for it.
+fn source_anchor(flank_pairs: &[FlankPair], lines: &[RailSeg], target: &TargetInfo) -> [f64; 2] {
+    match flank_pairs {
+        [] => target.center,
+        [p] => p.gap_mid(lines, target.center),
+        [a, b, ..] => mul(add(a.gap_mid(lines, target.center), b.gap_mid(lines, target.center)), 0.5),
+    }
+}
+
 fn dot(a: [f64; 2], b: [f64; 2]) -> f64 {
     a[0] * b[0] + a[1] * b[1]
 }
@@ -146,22 +183,32 @@ fn entity_2d_bbox_depth(
             bb[3] = bb[3].max(y);
         }
     };
+    // Curved leaves use the kernel's exact analytic OCS extents: an ARC spans only its swept
+    // quadrant extrema (a door swing is not its full circle) and an LWPOLYLINE includes its
+    // bulge arcs, so the bbox and its center describe the drawn geometry.
+    let world = cad_kernel::transform::Mat4::IDENTITY;
+    let curved: Option<(f64, f64, f64, f64)> = match e {
+        EntityType::Circle(c) => world.transform_circle_bbox_xy(c.center, c.radius, c.normal),
+        EntityType::Arc(a) => world.transform_arc_bbox_xy(
+            a.center,
+            a.radius,
+            a.start_angle,
+            a.end_angle,
+            a.normal,
+        ),
+        EntityType::LwPolyline(lp) => cad_kernel::entity_geom::polyline::lwpolyline_bbox_xy(lp, &world)
+            .map(|[x0, y0, x1, y1]| (x0, y0, x1, y1)),
+        _ => None,
+    };
     match e {
         EntityType::Line(l) => {
             expand(l.start.x, l.start.y);
             expand(l.end.x, l.end.y);
         }
-        EntityType::Circle(c) => {
-            expand(c.center.x - c.radius, c.center.y - c.radius);
-            expand(c.center.x + c.radius, c.center.y + c.radius);
-        }
-        EntityType::Arc(a) => {
-            expand(a.center.x - a.radius, a.center.y - a.radius);
-            expand(a.center.x + a.radius, a.center.y + a.radius);
-        }
-        EntityType::LwPolyline(lp) => {
-            for v in &lp.vertices {
-                expand(v.location.x, v.location.y);
+        EntityType::Circle(_) | EntityType::Arc(_) | EntityType::LwPolyline(_) => {
+            if let Some((x0, y0, x1, y1)) = curved {
+                expand(x0, y0);
+                expand(x1, y1);
             }
         }
         other => {
@@ -298,7 +345,7 @@ fn find_flanking_pairs(
     target: &TargetInfo,
     diag: f64,
     sctx: ScaleContext,
-) -> Vec<(usize, usize, f64, [f64; 2])> {
+) -> Vec<FlankPair> {
     let ang_tol = 1.5_f64.to_radians();
     let perp_tol = (diag * 1e-3).max(sctx.collinear_tol()).max(1e-2);
     let t_w = (target.bbox[2] - target.bbox[0]).hypot(target.bbox[3] - target.bbox[1]);
@@ -339,10 +386,12 @@ fn find_flanking_pairs(
             }
             let db_min = dot(sub(b.p0, target.center), u).min(dot(sub(b.p1, target.center), u));
             let db_max = dot(sub(b.p0, target.center), u).max(dot(sub(b.p1, target.center), u));
-            let (left_max, right_min, s_outer_min, s_outer_max) = if da_max <= db_min + perp_tol {
-                (da_max, db_min, da_min, db_max)
+            // Normalize the pair by station so `lo` is the piece below the gap, whichever of
+            // the two the drawing happens to store first.
+            let (lo, hi, left_max, right_min, s_outer_min, s_outer_max) = if da_max <= db_min + perp_tol {
+                (i, j, da_max, db_min, da_min, db_max)
             } else if db_max <= da_min + perp_tol {
-                (db_max, da_min, db_min, da_max)
+                (j, i, db_max, da_min, db_min, da_max)
             } else {
                 continue;
             };
@@ -351,7 +400,7 @@ fn find_flanking_pairs(
                 if s_outer_max - s_outer_min > gap * 1.05 {
                     used.insert(i);
                     used.insert(j);
-                    pairs.push((i, j, gap, u));
+                    pairs.push(FlankPair { lo, hi, s_lo: left_max, s_hi: right_min, u });
                     break;
                 }
             }
@@ -362,26 +411,22 @@ fn find_flanking_pairs(
 
 fn find_jamb_caps(
     lines: &[RailSeg],
-    pair_indices: &[(usize, usize, f64, [f64; 2])],
+    pair_indices: &[FlankPair],
     target: &TargetInfo,
     perp_tol: f64,
 ) -> Vec<usize> {
     let mut caps = Vec::new();
-    let used: HashSet<usize> = pair_indices.iter().flat_map(|p| [p.0, p.1]).collect();
+    let used: HashSet<usize> = pair_indices.iter().flat_map(|p| [p.lo, p.hi]).collect();
     if pair_indices.len() < 2 {
         return caps;
     }
-    let u = pair_indices[0].3;
+    let u = pair_indices[0].u;
     let n = [-u[1], u[0]];
-    let a0 = &lines[pair_indices[0].0];
-    let a1 = &lines[pair_indices[1].0];
+    let a0 = &lines[pair_indices[0].lo];
+    let a1 = &lines[pair_indices[1].lo];
     let thickness = dot(sub(a1.p0, a0.p0), n).abs();
-    let s_bounds = [
-        dot(sub(lines[pair_indices[0].0].p0, target.center), u)
-            .max(dot(sub(lines[pair_indices[0].0].p1, target.center), u)),
-        dot(sub(lines[pair_indices[0].1].p0, target.center), u)
-            .min(dot(sub(lines[pair_indices[0].1].p1, target.center), u)),
-    ];
+    // The jambs sit at the gap bounds, which the pair already carries in station order.
+    let s_bounds = [pair_indices[0].s_lo, pair_indices[0].s_hi];
     for (idx, seg) in lines.iter().enumerate() {
         if used.contains(&idx) {
             continue;
@@ -402,14 +447,14 @@ fn find_jamb_caps(
 
 fn build_virtual_rails(
     lines: &[RailSeg],
-    flank_pairs: &[(usize, usize, f64, [f64; 2])],
+    flank_pairs: &[FlankPair],
     jamb_caps: &[usize],
     is_move: bool,
 ) -> Vec<VirtualRail> {
     let mut consumed = HashSet::new();
     let mut rails = Vec::new();
     if is_move {
-        for &(i, j, _gap, u) in flank_pairs {
+        for &FlankPair { lo: i, hi: j, u, .. } in flank_pairs {
             consumed.insert(i);
             consumed.insert(j);
             let a = &lines[i];
@@ -582,15 +627,17 @@ fn emit_cut_rail_ops(rail: &VirtualRail, s_left: f64, s_right: f64, origin: [f64
     ops
 }
 
+/// `anchor` is the source opening's axis midpoint: the point that lands on `proj_pt`.
 fn build_target_ops(
     target: &TargetInfo,
+    anchor: [f64; 2],
     proj_pt: [f64; 2],
     delta_deg: f64,
     is_move: bool,
 ) -> Vec<Value> {
     let mut ops = Vec::new();
-    let dx = proj_pt[0] - target.center[0];
-    let dy = proj_pt[1] - target.center[1];
+    let dx = proj_pt[0] - anchor[0];
+    let dy = proj_pt[1] - anchor[1];
     let dist = dx.hypot(dy);
     if is_move {
         if delta_deg.abs() > 1e-5 && dist > 1e-5 {
@@ -600,10 +647,7 @@ fn build_target_ops(
             let half = (delta_deg * 0.5).to_radians();
             let tan_half = half.tan();
             if tan_half.is_finite() && tan_half.abs() > 1e-7 {
-                let mid = [
-                    0.5 * (target.center[0] + proj_pt[0]),
-                    0.5 * (target.center[1] + proj_pt[1]),
-                ];
+                let mid = [0.5 * (anchor[0] + proj_pt[0]), 0.5 * (anchor[1] + proj_pt[1])];
                 let scale = 0.5 / tan_half;
                 let pivot = [mid[0] - scale * dy, mid[1] + scale * dx];
                 for hex in &target.handle_hexes {
@@ -622,7 +666,7 @@ fn build_target_ops(
                 ops.push(json!({
                     "op": "rotate",
                     "handle_hex": hex,
-                    "center": target.center,
+                    "center": anchor,
                     "angle_deg": delta_deg,
                 }));
             }
@@ -658,7 +702,16 @@ fn build_target_ops(
 }
 
 /// Plan atomic `EditTransaction` operations for `tx.moveGuided` / `tx.copyGuided`.
-pub(super) fn plan_guided_edit_in_process(path: &str, req: &Value) -> Result<Value, CadError> {
+///
+/// The plan reads the transaction's own state, never the file on disk alone: `preloaded` is
+/// the snapshot the transaction was opened on, and `req.pending` (the transaction's staged
+/// operations and tables, shaped like a commit request) is replayed on a copy of it first, so
+/// rails and targets already moved, cut or deleted by earlier steps are planned as staged.
+pub(super) fn plan_guided_edit_in_process(
+    path: &str,
+    req: &Value,
+    preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
+) -> Result<Value, CadError> {
     let to_arr = req
         .get("to")
         .and_then(Value::as_array)
@@ -672,21 +725,38 @@ pub(super) fn plan_guided_edit_in_process(path: &str, req: &Value) -> Result<Val
     let close_jambs = req.get("close_jambs").and_then(Value::as_bool).unwrap_or(true);
     let preserve_hand = req.get("preserve_hand").and_then(Value::as_bool).unwrap_or(false);
 
-    let (cached, _, _) = crate::doc_loader::load_versioned_doc(path, None).map_err(CadError::from)?;
-    let (target, lines, sctx) = collect_target_and_lines(&cached.doc, req)?;
+    let pending = req.get("pending").filter(|p| !p.is_null());
+    let staged_doc;
+    let cached;
+    let doc: &CadDocument = match (pending, preloaded) {
+        (Some(spec), preloaded) => {
+            staged_doc = crate::drawing::edit_lossy::preview_staged_document(path, spec, preloaded)?;
+            &staged_doc
+        }
+        (None, Some((snapshot, _))) => {
+            cached = snapshot;
+            &*cached.doc
+        }
+        (None, None) => {
+            cached = crate::doc_loader::load_versioned_doc(path, None).map_err(CadError::from)?.0;
+            &*cached.doc
+        }
+    };
+    let (target, lines, sctx) = collect_target_and_lines(doc, req)?;
     let diag = sctx.characteristic_scale().max(10.0);
     let perp_tol = (diag * 1e-3).max(sctx.collinear_tol()).max(1e-2);
 
     let flank_pairs = find_flanking_pairs(&lines, &target, diag, sctx);
     let jamb_caps = find_jamb_caps(&lines, &flank_pairs, &target, perp_tol);
+    let src_anchor = source_anchor(&flank_pairs, &lines, &target);
     let (src_theta, opening_w, src_thickness) = if flank_pairs.len() >= 2 {
-        let u = flank_pairs[0].3;
+        let u = flank_pairs[0].u;
         let n = [-u[1], u[0]];
-        let sep = dot(sub(lines[flank_pairs[1].0].p0, lines[flank_pairs[0].0].p0), n).abs();
-        (u[1].atan2(u[0]), 0.5 * (flank_pairs[0].2 + flank_pairs[1].2), Some(sep))
+        let sep = dot(sub(lines[flank_pairs[1].lo].p0, lines[flank_pairs[0].lo].p0), n).abs();
+        (u[1].atan2(u[0]), 0.5 * (flank_pairs[0].gap() + flank_pairs[1].gap()), Some(sep))
     } else if flank_pairs.len() == 1 {
-        let u = flank_pairs[0].3;
-        (u[1].atan2(u[0]), flank_pairs[0].2, None)
+        let u = flank_pairs[0].u;
+        (u[1].atan2(u[0]), flank_pairs[0].gap(), None)
     } else {
         let w = (target.bbox[2] - target.bbox[0]).max(target.bbox[3] - target.bbox[1]).max(1.0);
         let theta = if (target.bbox[2] - target.bbox[0]) >= (target.bbox[3] - target.bbox[1]) { 0.0 } else { PI * 0.5 };
@@ -758,7 +828,7 @@ pub(super) fn plan_guided_edit_in_process(path: &str, req: &Value) -> Result<Val
     }
 
     let delta_deg = normalize_signed_deg((dst_theta - src_theta).to_degrees(), !preserve_hand);
-    ops.extend(build_target_ops(&target, proj_pt, delta_deg, is_move));
+    ops.extend(build_target_ops(&target, src_anchor, proj_pt, delta_deg, is_move));
     Ok(json!({
         "ok": true,
         "mode": if is_move { "move" } else { "copy" },
@@ -766,10 +836,134 @@ pub(super) fn plan_guided_edit_in_process(path: &str, req: &Value) -> Result<Val
         "opening_width": opening_w,
         "thickness": thickness_out,
         "source_center": target.center,
+        "source_anchor": src_anchor,
         "dest_point": proj_pt,
         "rotation_delta_deg": delta_deg,
         "healed_pairs": if is_move { flank_pairs.len() } else { 0 },
         "removed_jamb_caps": if is_move { jamb_caps.len() } else { 0 },
         "operations": ops,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::Arc as CadArc;
+    use acadrust::Vector3;
+    use std::f64::consts::FRAC_PI_2;
+
+    fn arc_bbox(center: [f64; 2], r: f64, a0: f64, a1: f64, normal: Vector3) -> [f64; 4] {
+        let mut arc = CadArc::from_center_radius_angles(Vector3::new(center[0], center[1], 0.0), r, a0, a1);
+        arc.normal = normal;
+        entity_2d_bbox(&CadDocument::new(), &EntityType::Arc(arc)).expect("finite arc bbox")
+    }
+
+    fn assert_bbox(actual: [f64; 4], expected: [f64; 4]) {
+        for (a, e) in actual.iter().zip(expected) {
+            assert!((a - e).abs() <= 1e-9, "bbox {actual:?} != {expected:?}");
+        }
+    }
+
+    #[test]
+    fn arc_bbox_is_the_swept_extent_not_the_full_circle() {
+        // A 90-degree door swing hinged at (1000, 200): its bbox center is not the hinge.
+        assert_bbox(arc_bbox([1000.0, 200.0], 900.0, 0.0, FRAC_PI_2, Vector3::UNIT_Z), [1000.0, 200.0, 1900.0, 1100.0]);
+        // Sweep crossing 0 deg (270 -> 90 CCW) reaches +x but neither endpoint's x reaches -x.
+        assert_bbox(
+            arc_bbox([0.0, 0.0], 10.0, 3.0 * FRAC_PI_2, FRAC_PI_2, Vector3::UNIT_Z),
+            [0.0, -10.0, 10.0, 10.0],
+        );
+        // Mirrored OCS (extrusion -Z) flips the arc to -x.
+        assert_bbox(
+            arc_bbox([1000.0, 200.0], 900.0, 0.0, FRAC_PI_2, Vector3::new(0.0, 0.0, -1.0)),
+            [-1900.0, 200.0, -1000.0, 1100.0],
+        );
+    }
+
+    fn rail(h: u64, p0: [f64; 2], p1: [f64; 2]) -> RailSeg {
+        let d = sub(p1, p0);
+        let len = d[0].hypot(d[1]);
+        let dir = [d[0] / len, d[1] / len];
+        RailSeg {
+            handle: Handle::new(h),
+            handle_hex: format!("{h:X}"),
+            layer: "WALL".to_owned(),
+            aci: None,
+            p0,
+            p1,
+            len,
+            dir,
+            theta: dir[1].atan2(dir[0]),
+        }
+    }
+
+    /// Opening x=[1000, 1900] in a 200-thick wall, door bbox from its exact swing extent.
+    fn opening(reversed: bool) -> (Vec<RailSeg>, TargetInfo, f64, f64, ScaleContext) {
+        let left = [rail(1, [0.0, 0.0], [1000.0, 0.0]), rail(2, [0.0, 200.0], [1000.0, 200.0])];
+        let right = [rail(3, [1900.0, 0.0], [5000.0, 0.0]), rail(4, [1900.0, 200.0], [5000.0, 200.0])];
+        let mut lines: Vec<RailSeg> = if reversed {
+            right.iter().chain(left.iter()).cloned().collect()
+        } else {
+            left.iter().chain(right.iter()).cloned().collect()
+        };
+        lines.push(rail(5, [1000.0, 0.0], [1000.0, 200.0]));
+        lines.push(rail(6, [1900.0, 0.0], [1900.0, 200.0]));
+        let bbox = [1000.0, 200.0, 1900.0, 1100.0];
+        let target = TargetInfo {
+            handle_hexes: vec!["A".to_owned(), "B".to_owned()],
+            bbox,
+            center: [1450.0, 650.0],
+        };
+        let sctx = ScaleContext::from_span_and_text_h(5000.0, 1100.0, 0.0);
+        let diag = sctx.characteristic_scale().max(10.0);
+        let perp_tol = (diag * 1e-3).max(sctx.collinear_tol()).max(1e-2);
+        (lines, target, diag, perp_tol, sctx)
+    }
+
+    #[test]
+    fn flank_pairs_and_jamb_caps_do_not_depend_on_rail_storage_order() {
+        for reversed in [false, true] {
+            let (lines, target, diag, perp_tol, sctx) = opening(reversed);
+            let pairs = find_flanking_pairs(&lines, &target, diag, sctx);
+            assert_eq!(pairs.len(), 2, "reversed={reversed}");
+            for p in &pairs {
+                // `lo` is always the piece below the gap along `u`.
+                let lo_max = dot(sub(lines[p.lo].p0, target.center), p.u).max(dot(sub(lines[p.lo].p1, target.center), p.u));
+                let hi_min = dot(sub(lines[p.hi].p0, target.center), p.u).min(dot(sub(lines[p.hi].p1, target.center), p.u));
+                assert!((p.s_lo - lo_max).abs() < 1e-9 && (p.s_hi - hi_min).abs() < 1e-9, "reversed={reversed}: {p:?}");
+                assert!((p.gap() - 900.0).abs() < 1e-9, "reversed={reversed}: {p:?}");
+            }
+            let mut caps: Vec<String> = find_jamb_caps(&lines, &pairs, &target, perp_tol)
+                .into_iter()
+                .map(|i| lines[i].handle_hex.clone())
+                .collect();
+            caps.sort();
+            assert_eq!(caps, vec!["5".to_owned(), "6".to_owned()], "reversed={reversed}: jamb caps missed");
+            let anchor = source_anchor(&pairs, &lines, &target);
+            assert!(
+                (anchor[0] - 1450.0).abs() < 1e-9 && (anchor[1] - 100.0).abs() < 1e-9,
+                "reversed={reversed}: anchor {anchor:?} is not the opening's axis midpoint"
+            );
+        }
+    }
+
+    #[test]
+    fn source_anchor_falls_back_to_target_center_without_an_opening() {
+        let (lines, target, ..) = opening(false);
+        assert_eq!(source_anchor(&[], &lines, &target), target.center);
+    }
+
+    #[test]
+    fn target_ops_map_the_anchor_onto_the_destination() {
+        let target = TargetInfo { handle_hexes: vec!["A".to_owned()], bbox: [0.0; 4], center: [1450.0, 650.0] };
+        let ops = build_target_ops(&target, [1450.0, 100.0], [3400.0, 100.0], 0.0, true);
+        assert_eq!(ops, vec![json!({ "op": "move", "handle_hex": "A", "delta": [1950.0, 0.0] })]);
+        // Rotation plus translation is one rotation whose pivot maps the anchor onto the target.
+        let ops = build_target_ops(&target, [1450.0, 100.0], [7100.0, 2200.0], 90.0, true);
+        let c = ops[0]["center"].as_array().expect("pivot");
+        let (px, py) = (c[0].as_f64().unwrap(), c[1].as_f64().unwrap());
+        let (rx, ry) = (1450.0 - px, 100.0 - py);
+        let mapped = [px - ry, py + rx];
+        assert!((mapped[0] - 7100.0).abs() < 1e-6 && (mapped[1] - 2200.0).abs() < 1e-6, "{ops:?}");
+    }
 }

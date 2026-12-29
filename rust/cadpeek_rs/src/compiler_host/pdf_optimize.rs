@@ -1,6 +1,6 @@
 //! Opt-in `OPTIMIZE` post-import geometry rectification for flattened vector PDFs:
 //! 1. Near-orthogonal snapping (length-weighted coordinate clustering within `angle_tol_deg`).
-//! 2. Endpoint micro-snap (`rstar` + `UnionFind`) closing sub-pixel PDF float jitter gaps.
+//! 2. Endpoint micro-snap (`rstar` + complete-linkage clustering) closing sub-pixel PDF float jitter gaps.
 //! 3. Collinear continuous solid `Line` merging (preserving dashed/center lines and distinct styles).
 
 use std::collections::{BTreeMap, HashSet};
@@ -8,7 +8,6 @@ use std::f64::consts::PI;
 
 use acadrust::{CadDocument, Color, EntityType, Handle, Vector3};
 use cad_kernel::ScaleContext;
-use petgraph::unionfind::UnionFind;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{PointDistance, RTree, AABB};
 use serde::Serialize;
@@ -208,24 +207,43 @@ fn collect_lines(doc: &CadDocument) -> (Vec<OptLine>, f64) {
     (lines, diag)
 }
 
+/// Complete-linkage 1D clustering: each `(idx, coord, weight)` maps to its cluster's
+/// length-weighted mean coordinate. Clusters merge closest-gap first and only while the merged
+/// cluster's whole span stays within `snap_tol`, so a run of densely packed parallel lines whose
+/// neighbor gaps are each below `snap_tol` is never chained onto one coordinate.
 fn cluster_axis_coords(items: &mut [(usize, f64, f64)], snap_tol: f64) -> Vec<(usize, f64)> {
-    items.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let mut out = Vec::with_capacity(items.len());
-    let mut start = 0usize;
-    while start < items.len() {
-        let mut end = start + 1;
-        let mut w_sum = items[start].2;
-        let mut c_sum = items[start].1 * items[start].2;
-        while end < items.len() && (items[end].1 - items[end - 1].1) <= snap_tol {
-            w_sum += items[end].2;
-            c_sum += items[end].1 * items[end].2;
-            end += 1;
+    items.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    let n = items.len();
+    // Clusters are contiguous runs of the sorted items: `start[k]` / `end[k]` bound the run
+    // that position `k` heads or closes.
+    let mut run_start: Vec<usize> = (0..n).collect();
+    let mut run_end: Vec<usize> = (0..n).collect();
+    let mut gaps: Vec<(f64, usize)> = (0..n.saturating_sub(1))
+        .map(|k| (items[k + 1].1 - items[k].1, k))
+        .filter(|(g, _)| *g <= snap_tol)
+        .collect();
+    gaps.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    for (_, k) in gaps {
+        // `k` closes the left run and `k + 1` heads the right one (runs stay contiguous).
+        let lo = run_start[k];
+        let hi = run_end[k + 1];
+        if items[hi].1 - items[lo].1 <= snap_tol {
+            run_end[lo] = hi;
+            run_start[hi] = lo;
         }
-        let target = if w_sum > 0.0 { c_sum / w_sum } else { items[start].1 };
-        for &(idx, _, _) in &items[start..end] {
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut k = 0usize;
+    while k < n {
+        let hi = run_end[k];
+        let (w_sum, c_sum) = items[k..=hi]
+            .iter()
+            .fold((0.0, 0.0), |(w, c), it| (w + it.2, c + it.1 * it.2));
+        let target = if w_sum > 0.0 { c_sum / w_sum } else { items[k].1 };
+        for &(idx, _, _) in &items[k..=hi] {
             out.push((idx, target));
         }
-        start = end;
+        k = hi + 1;
     }
     out
 }
@@ -273,58 +291,83 @@ fn snap_near_ortho(
     snapped
 }
 
+/// Endpoint micro-snap by complete linkage: endpoints within `snap_tol` merge closest pair
+/// first, a cluster only ever holds endpoints that are all pairwise within `snap_tol` (no
+/// transitive chaining), and never both endpoints of one line, so snapping can close jitter
+/// gaps but can never collapse a line onto a point.
 fn snap_endpoints_micro(lines: &mut [OptLine], snap_tol: f64, geom_eps: f64) -> usize {
     let n_pts = lines.len() * 2;
     if n_pts < 2 {
         return 0;
     }
-    let pts: Vec<EndPoint> = lines
-        .iter()
-        .enumerate()
-        .flat_map(|(i, l)| {
-            [
-                EndPoint { idx: i * 2, pt: l.p0 },
-                EndPoint { idx: i * 2 + 1, pt: l.p1 },
-            ]
-        })
+    let view: &[OptLine] = &*lines;
+    let endpoint = |ep: usize| if ep % 2 == 0 { view[ep / 2].p0 } else { view[ep / 2].p1 };
+    let pts: Vec<EndPoint> = (0..n_pts)
+        .map(|ep| EndPoint { idx: ep, pt: endpoint(ep) })
         .collect();
     let tree = RTree::bulk_load(pts);
-    let mut uf = UnionFind::new(n_pts);
     let r2 = snap_tol * snap_tol;
-    for (i, l) in lines.iter().enumerate() {
-        for (ep_idx, pt) in [(i * 2, l.p0), (i * 2 + 1, l.p1)] {
-            for hit in tree.locate_within_distance(pt, r2) {
-                if hit.idx > ep_idx {
-                    uf.union(ep_idx, hit.idx);
-                }
+    let d2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
+    let mut edges: Vec<(f64, usize, usize)> = Vec::new();
+    for ep in 0..n_pts {
+        let pt = endpoint(ep);
+        for hit in tree.locate_within_distance(pt, r2) {
+            if hit.idx > ep && hit.idx / 2 != ep / 2 {
+                edges.push((d2(pt, hit.pt), ep, hit.idx));
             }
         }
     }
-    let mut clusters: BTreeMap<usize, (f64, f64, usize)> = BTreeMap::new();
-    for (i, l) in lines.iter().enumerate() {
-        for (ep_idx, pt) in [(i * 2, l.p0), (i * 2 + 1, l.p1)] {
-            let root = uf.find(ep_idx);
-            let acc = clusters.entry(root).or_insert((0.0, 0.0, 0));
-            acc.0 += pt[0];
-            acc.1 += pt[1];
-            acc.2 += 1;
+    edges.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut owner: Vec<usize> = (0..n_pts).collect();
+    let mut members: Vec<Vec<usize>> = (0..n_pts).map(|ep| vec![ep]).collect();
+    for (_, a, b) in edges {
+        let (ca, cb) = (owner[a], owner[b]);
+        if ca == cb {
+            continue;
         }
+        let compatible = members[ca].iter().all(|&x| {
+            let px = endpoint(x);
+            members[cb]
+                .iter()
+                .all(|&y| x / 2 != y / 2 && d2(px, endpoint(y)) <= r2)
+        });
+        if !compatible {
+            continue;
+        }
+        let (keep, gone) = if members[ca].len() >= members[cb].len() { (ca, cb) } else { (cb, ca) };
+        let moved = std::mem::take(&mut members[gone]);
+        for &ep in &moved {
+            owner[ep] = keep;
+        }
+        members[keep].extend(moved);
     }
+    let centroid: Vec<Option<[f64; 2]>> = members
+        .iter()
+        .map(|m| {
+            (m.len() >= 2).then(|| {
+                let (sx, sy) = m.iter().fold((0.0, 0.0), |(sx, sy), &ep| {
+                    let p = endpoint(ep);
+                    (sx + p[0], sy + p[1])
+                });
+                [sx / m.len() as f64, sy / m.len() as f64]
+            })
+        })
+        .collect();
     let mut snapped = 0usize;
     for (i, l) in lines.iter_mut().enumerate() {
+        let new0 = centroid[owner[i * 2]].unwrap_or(l.p0);
+        let new1 = centroid[owner[i * 2 + 1]].unwrap_or(l.p1);
+        // Two different clusters still keep the line's ends apart; a line whose two snapped
+        // ends would still meet keeps its source endpoints rather than degenerate.
+        if (new1[0] - new0[0]).hypot(new1[1] - new0[1]) <= geom_eps {
+            continue;
+        }
         let mut changed = false;
-        for (ep_idx, slot) in [(i * 2, &mut l.p0), (i * 2 + 1, &mut l.p1)] {
-            let root = uf.find(ep_idx);
-            if let Some(&(sx, sy, cnt)) = clusters.get(&root) {
-                if cnt >= 2 {
-                    let cx = sx / cnt as f64;
-                    let cy = sy / cnt as f64;
-                    if (slot[0] - cx).hypot(slot[1] - cy) > geom_eps {
-                        *slot = [cx, cy];
-                        changed = true;
-                        snapped += 1;
-                    }
-                }
+        for (slot, target) in [(&mut l.p0, new0), (&mut l.p1, new1)] {
+            if (slot[0] - target[0]).hypot(slot[1] - target[1]) > geom_eps {
+                *slot = target;
+                changed = true;
+                snapped += 1;
             }
         }
         if changed {
@@ -529,4 +572,112 @@ pub(super) fn optimize_imported_pdf_geometry(
     }
     report.lines_removed = apply_line_updates(doc, &lines, removed);
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(h: u64, p0: [f64; 2], p1: [f64; 2]) -> OptLine {
+        OptLine {
+            handle: Handle::new(h),
+            p0,
+            p1,
+            layer: "0".to_owned(),
+            color_key: (0, 0, 0),
+            line_weight: 0,
+            mergeable: true,
+            dirty: false,
+        }
+    }
+
+    fn targets(items: &[(usize, f64, f64)], tol: f64) -> Vec<f64> {
+        let mut v = items.to_vec();
+        let mut out = cluster_axis_coords(&mut v, tol);
+        out.sort_by_key(|(idx, _)| *idx);
+        out.into_iter().map(|(_, t)| t).collect()
+    }
+
+    #[test]
+    fn axis_clusters_never_chain_dense_parallels_beyond_snap_tol() {
+        let tol = 1.0;
+        // Twenty equal-length parallels 0.6 * tol apart: every neighbor gap is below tol.
+        let items: Vec<(usize, f64, f64)> = (0..20).map(|i| (i, i as f64 * 0.6, 1.0)).collect();
+        let t = targets(&items, tol);
+        let mut members: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
+        for (i, &tgt) in t.iter().enumerate() {
+            members.entry(tgt.to_bits()).or_default().push(items[i].1);
+        }
+        for coords in members.values() {
+            let span = coords.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                - coords.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(span <= tol + 1e-12, "cluster span {span} exceeds snap_tol: {coords:?}");
+        }
+        // Each pairwise cluster moves a line by at most half the cluster span.
+        for (i, &tgt) in t.iter().enumerate() {
+            assert!((tgt - items[i].1).abs() <= 0.5 * tol + 1e-12);
+        }
+        assert!(members.len() >= 10, "dense parallels collapsed into {} coordinates", members.len());
+    }
+
+    #[test]
+    fn axis_clusters_fuse_jitter_and_keep_separated_lines() {
+        let tol = 1.0;
+        let items = [(0, 100.0, 2.0), (1, 100.2, 1.0), (2, 99.9, 1.0), (3, 105.0, 1.0)];
+        let t = targets(&items, tol);
+        let jitter = (100.0 * 2.0 + 100.2 + 99.9) / 4.0;
+        for v in &t[..3] {
+            assert!((v - jitter).abs() < 1e-12, "jitter not fused: {t:?}");
+        }
+        assert_eq!(t[3], 105.0);
+        // Boundary: a gap exactly at snap_tol still fuses, one just above it does not.
+        assert_eq!(targets(&[(0, 0.0, 1.0), (1, 1.0, 1.0)], tol), vec![0.5, 0.5]);
+        assert_eq!(targets(&[(0, 0.0, 1.0), (1, 1.0 + 1e-9, 1.0)], tol), vec![0.0, 1.0 + 1e-9]);
+        assert!(targets(&[], tol).is_empty());
+    }
+
+    #[test]
+    fn endpoint_snap_never_collapses_a_line_shorter_than_snap_tol() {
+        let tol = 1.0;
+        let eps = 1e-9;
+        // A lone 0.4-unit stub: both ends are within tol of each other but belong to one line.
+        let mut lines = vec![line(1, [0.0, 0.0], [0.4, 0.0])];
+        assert_eq!(snap_endpoints_micro(&mut lines, tol, eps), 0);
+        assert_eq!((lines[0].p0, lines[0].p1), ([0.0, 0.0], [0.4, 0.0]));
+        // The stub between two jittered neighbors: each end snaps to its own neighbor only.
+        let mut lines = vec![
+            line(1, [0.0, 0.0], [0.4, 0.0]),
+            line(2, [-10.0, 0.0], [-0.05, 0.02]),
+            line(3, [0.45, -0.02], [10.0, 0.0]),
+        ];
+        snap_endpoints_micro(&mut lines, tol, eps);
+        let len = (lines[0].p1[0] - lines[0].p0[0]).hypot(lines[0].p1[1] - lines[0].p0[1]);
+        assert!(len > 0.3, "short line degenerated to length {len}: {:?}", (lines[0].p0, lines[0].p1));
+        assert_eq!(lines[0].p0, lines[1].p1, "left jitter gap not closed");
+        assert_eq!(lines[0].p1, lines[2].p0, "right jitter gap not closed");
+    }
+
+    #[test]
+    fn endpoint_snap_clusters_are_bounded_not_transitive() {
+        let tol = 1.0;
+        let eps = 1e-9;
+        // Endpoints of separate lines chained 0.7 * tol apart along x: single linkage would
+        // fuse all five onto one point 2.8 * tol wide.
+        let mut lines: Vec<OptLine> = (0..5)
+            .map(|i| {
+                let x = i as f64 * 0.7;
+                line(i as u64 + 1, [x, 0.0], [x, 50.0 + i as f64 * 10.0])
+            })
+            .collect();
+        snap_endpoints_micro(&mut lines, tol, eps);
+        let mut clusters: Vec<[f64; 2]> = lines.iter().map(|l| l.p0).collect();
+        clusters.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        clusters.dedup();
+        assert!(clusters.len() >= 3, "chained endpoints fused into {clusters:?}");
+        for (i, l) in lines.iter().enumerate() {
+            let x = i as f64 * 0.7;
+            assert!((l.p0[0] - x).abs() <= 0.5 * tol + 1e-12, "endpoint {i} moved beyond its cluster: {:?}", l.p0);
+            assert_eq!(l.p1, [x, 50.0 + i as f64 * 10.0], "far endpoint {i} must not move");
+        }
+    }
 }

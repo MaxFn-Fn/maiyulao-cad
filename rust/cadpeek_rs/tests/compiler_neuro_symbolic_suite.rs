@@ -463,3 +463,297 @@ fn pdf_optimize_rectifies_micro_skew_merges_collinear_and_preserves_30deg_walls(
         imp["ai_handoff"]
     );
 }
+
+/// Double-line wall with a door opening at x=[1000, 1900]; `reversed` stores the right rail
+/// pieces before the left ones so the flank pair is found in reverse station order.
+fn door_wall_js(reversed: bool) -> String {
+    let left = r#"
+        base.line([0, 0], [1000, 0], { layer: "WALL" });
+        base.line([0, 200], [1000, 200], { layer: "WALL" });"#;
+    let right = r#"
+        base.line([1900, 0], [5000, 0], { layer: "WALL" });
+        base.line([1900, 200], [5000, 200], { layer: "WALL" });"#;
+    let (first, second) = if reversed { (right, left) } else { (left, right) };
+    format!(
+        r#"
+        const base = new cad.Drawing({{ units: "mm" }});
+        base.layer("WALL");
+        base.layer("DOOR");
+        {first}
+        {second}
+        base.line([1000, 0], [1000, 200], {{ layer: "WALL" }});
+        base.line([1900, 0], [1900, 200], {{ layer: "WALL" }});
+        base.line([5000, 0], [5000, 4000], {{ layer: "WALL" }});
+        base.line([5200, 0], [5200, 4000], {{ layer: "WALL" }});
+        // Hinge on the inner face at the opening's left jamb, quarter swing into the room.
+        base.line([1000, 200], [1000, 1100], {{ layer: "DOOR" }});
+        base.arc([1000, 200], 900, 0, 90, {{ layer: "DOOR" }});
+        base.save("door_room.dxf");
+        const doc = cad.open("door_room.dxf");
+        const doorHandles = doc.rawEntities({{ layer: "DOOR" }}).map(function (e) {{ return e.handle; }});
+        function bboxes(path, layer) {{
+            return cad.query(path, {{ layer: layer }}).entities
+                .map(function (e) {{ return e.bbox.map(function (v) {{ return Math.round(v); }}); }})
+                .sort(function (a, b) {{ return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3]; }});
+        }}
+        "#
+    )
+}
+
+fn bbox_rows(v: &Value) -> Vec<[i64; 4]> {
+    v.as_array()
+        .unwrap_or_else(|| panic!("expected bbox array: {v}"))
+        .iter()
+        .map(|b| {
+            let a = b.as_array().expect("bbox row");
+            [0, 1, 2, 3].map(|i| a[i].as_i64().expect("integer bbox"))
+        })
+        .collect()
+}
+
+#[test]
+fn guided_move_lands_door_on_opening_axis_and_heals_jambs_in_either_rail_order() {
+    for reversed in [false, true] {
+        let td = tempfile::tempdir().expect("tempdir");
+        let js = format!(
+            "{}{}",
+            door_wall_js(reversed),
+            r#"
+            const tx = doc.beginEdit();
+            tx.moveGuided(doorHandles, [3400, 100], { close_jambs: true });
+            const plan = tx._ops;
+            tx.commit("moved.dxf");
+            const txc = doc.beginEdit();
+            txc.copyGuided(doorHandles, [3400, 100], { close_jambs: true });
+            txc.commit("copied.dxf");
+            return { door: bboxes("moved.dxf", "DOOR"), wall: bboxes("moved.dxf", "WALL"), copied: bboxes("copied.dxf", "DOOR"), plan: plan };
+            "#
+        );
+        let out = eval_ok(td.path(), &js);
+        let r = &out["result"];
+        // The swing arc's bbox is its swept quadrant, so the opening's axis midpoint (1450, 100)
+        // maps onto (3400, 100): the hinge lands on the new left jamb's inner face (2950, 200).
+        assert_eq!(
+            bbox_rows(&r["door"]),
+            vec![[2950, 200, 2950, 1100], [2950, 200, 3850, 1100]],
+            "reversed={reversed}: door not seated in the new opening: {r}"
+        );
+        assert_eq!(
+            bbox_rows(&r["copied"]),
+            vec![
+                [1000, 200, 1000, 1100],
+                [1000, 200, 1900, 1100],
+                [2950, 200, 2950, 1100],
+                [2950, 200, 3850, 1100],
+            ],
+            "reversed={reversed}: copied door not seated in the new opening: {r}"
+        );
+        let wall = bbox_rows(&r["wall"]);
+        for x in [1000, 1900] {
+            assert!(
+                !wall.iter().any(|b| b[0] == x && b[2] == x),
+                "reversed={reversed}: old jamb cap at x={x} survived the heal: {wall:?}"
+            );
+        }
+        for x in [2950, 3850] {
+            assert!(
+                wall.contains(&[x, 0, x, 200]),
+                "reversed={reversed}: new jamb at x={x} missing: {wall:?}"
+            );
+        }
+        assert!(wall.contains(&[0, 0, 2950, 0]) && wall.contains(&[3850, 200, 5000, 200]), "{wall:?}");
+    }
+}
+
+#[test]
+fn guided_plan_reads_the_transactions_staged_ops() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let js = format!(
+        "{}{}",
+        door_wall_js(false),
+        r#"
+        // Negative: the only vertical host rail is deleted earlier in this transaction.
+        const right = cad.query("door_room.dxf", { layer: "WALL" }).entities.filter(function (e) {
+            const b = e.bbox;
+            return b[0] >= 4999 && b[2] <= 5201 && b[3] - b[1] > 3000;
+        }).map(function (e) { return e.handle_hex; });
+        const txDel = doc.beginEdit();
+        txDel.delete(right);
+        let staleCode = "";
+        try {
+            txDel.moveGuided(doorHandles, [5100, 2200], { close_jambs: true });
+        } catch (e) {
+            staleCode = e.code || String(e.message || e);
+        }
+        // Positive: a host rail staged earlier in this transaction is found and cut.
+        const txAdd = doc.beginEdit();
+        txAdd.line(7000, 0, 7000, 4000, { layer: "WALL" });
+        txAdd.line(7200, 0, 7200, 4000, { layer: "WALL" });
+        txAdd.moveGuided(doorHandles, [7100, 2200], { close_jambs: true });
+        txAdd.commit("staged_rail.dxf");
+        const staged = cad.query("staged_rail.dxf", { layer: "WALL" }).entities
+            .filter(function (e) { return e.bbox[0] >= 6999 && e.bbox[2] <= 7201; })
+            .map(function (e) { return e.bbox.map(function (v) { return Math.round(v); }); });
+        return { right: right.length, staleCode: staleCode, staged: staged, door: bboxes("staged_rail.dxf", "DOOR") };
+        "#
+    );
+    let out = eval_ok(td.path(), &js);
+    let r = &out["result"];
+    assert_eq!(r["right"], 2, "fixture must find the two vertical rail lines: {r}");
+    let code = r["staleCode"].as_str().unwrap_or("");
+    assert!(
+        code.contains("COACH_GUIDED_NO_HOST_RAIL"),
+        "planner used the on-disk rail that this transaction already deleted: {r}"
+    );
+    let staged = bbox_rows(&r["staged"]);
+    // Both staged rails are cut around the new opening (y = 2200 +- 450) and capped.
+    for x in [7000, 7200] {
+        assert!(staged.contains(&[x, 0, x, 1750]), "staged rail x={x} not cut: {staged:?}");
+        assert!(staged.contains(&[x, 2650, x, 4000]), "staged rail x={x} not cut: {staged:?}");
+    }
+    assert!(staged.contains(&[7000, 1750, 7200, 1750]) && staged.contains(&[7000, 2650, 7200, 2650]), "{staged:?}");
+    // Rotated 90 deg onto the staged vertical rail, the hinge lands on the opening's jamb.
+    assert_eq!(
+        bbox_rows(&r["door"]),
+        vec![[6100, 1750, 7000, 1750], [6100, 1750, 7000, 2650]],
+        "door not moved into the staged rail's opening: {r}"
+    );
+}
+
+#[test]
+fn verify_deliverable_zero_open_gaps_measures_contour_endpoints() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let out = eval_ok(
+        td.path(),
+        r#"
+        function rectLines(d, gap) {
+            d.line([0, 0], [4000, 0], { layer: "AREA" });
+            d.line([4000, 0], [4000, 3000], { layer: "AREA" });
+            d.line([4000, 3000], [0, 3000], { layer: "AREA" });
+            d.line([0, 3000], [0, gap], { layer: "AREA" });
+        }
+        const spec = { closed_loops: { layer: "AREA", zero_open_gaps: true } };
+
+        const closed = new cad.Drawing({ units: "mm" });
+        closed.layer("AREA");
+        rectLines(closed, 0);
+        // T-junction partition: both ends lie on the outer edges, so nothing is open.
+        closed.line([2000, 0], [2000, 3000], { layer: "AREA" });
+        // Open curves on another layer are out of scope for this layer's check.
+        closed.layer("NOTE");
+        closed.line([9000, 0], [9500, 0], { layer: "NOTE" });
+        closed.save("closed.dxf");
+
+        const gapped = new cad.Drawing({ units: "mm" });
+        gapped.layer("AREA");
+        rectLines(gapped, 300);
+        gapped.save("gapped.dxf");
+
+        const stub = new cad.Drawing({ units: "mm" });
+        stub.layer("AREA");
+        stub.polyline([[0, 0], [4000, 0], [4000, 3000], [0, 3000]], { closed: true, layer: "AREA" });
+        stub.line([2000, 0], [2000, 1200], { layer: "AREA" });
+        stub.save("stub.dxf");
+
+        const badTolRep = cad.verifyDeliverable("closed.dxf", { closed_loops: { layer: "AREA", zero_open_gaps: true, gap_tol: -1 } });
+        return {
+            closed: cad.verifyDeliverable("closed.dxf", spec),
+            gapped: cad.verifyDeliverable("gapped.dxf", spec),
+            bridged: cad.verifyDeliverable("gapped.dxf", { closed_loops: { layer: "AREA", zero_open_gaps: true, gap_tol: 400 } }),
+            stub: cad.verifyDeliverable("stub.dxf", spec),
+            badTolRep: badTolRep,
+        };
+        "#,
+    );
+    let r = &out["result"];
+    let codes = |v: &Value| -> Vec<String> {
+        v["failures"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|f| f["code"].as_str().map(str::to_owned)).collect())
+            .unwrap_or_default()
+    };
+    let open_count = |v: &Value| -> Option<u64> {
+        v["failures"].as_array()?.iter().find(|f| f["code"] == "OPEN_GAPS_DETECTED")?["open_endpoint_count"].as_u64()
+    };
+    assert_eq!(r["closed"]["passed"], true, "closed contour with T-junction reported open: {r}");
+    assert_eq!(r["gapped"]["passed"], false, "300 mm gap passed the zero_open_gaps gate: {r}");
+    assert_eq!(open_count(&r["gapped"]), Some(2), "a single gap leaves two open endpoints: {r}");
+    assert_eq!(r["bridged"]["passed"], true, "gap_tol above the gap must close it for both checks: {r}");
+    assert_eq!(open_count(&r["stub"]), Some(1), "a dangling stub has exactly one open end: {r}");
+    assert!(codes(&r["badTolRep"]).iter().any(|c| c == "INVALID_CHECK_SPEC"), "negative gap_tol accepted: {r}");
+}
+
+#[test]
+fn room_graph_unequal_rooms_share_one_wall_and_door_cuts_it() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let out = eval_ok(
+        td.path(),
+        r#"
+        function overlaps(ws) {
+            let n = 0;
+            for (let i = 0; i < ws.length; i++) for (let j = i + 1; j < ws.length; j++) {
+                const a = ws[i], b = ws[j];
+                const ah = Math.abs(a.from[1] - a.to[1]) < 1e-9, bh = Math.abs(b.from[1] - b.to[1]) < 1e-9;
+                if (ah !== bh) continue;
+                if (Math.abs((ah ? a.from[1] : a.from[0]) - (bh ? b.from[1] : b.from[0])) > 1e-6) continue;
+                const a0 = ah ? a.from[0] : a.from[1], a1 = ah ? a.to[0] : a.to[1];
+                const b0 = bh ? b.from[0] : b.from[1], b1 = bh ? b.to[0] : b.to[1];
+                if (Math.min(a1, b1) - Math.max(a0, b0) > 1e-6) n++;
+            }
+            return n;
+        }
+        function pip(pt, ring) {
+            let c = false;
+            for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+                const a = ring[i], b = ring[j];
+                if ((a[1] > pt[1]) !== (b[1] > pt[1]) && pt[0] < (b[0] - a[0]) * (pt[1] - a[1]) / (b[1] - a[1]) + a[0]) c = !c;
+            }
+            return c;
+        }
+        function solidAt(polys, pt) {
+            return polys.some(function (p) { return pip(pt, p.exterior) && !(p.holes || []).some(function (h) { return pip(pt, h); }); });
+        }
+        const cases = {
+            equal: [[0, 0, 4000, 3000], [4000, 0, 3000, 3000]],
+            taller: [[0, 0, 4000, 3000], [4000, 0, 3000, 5000]],
+            offset: [[0, 0, 4000, 3000], [4000, 1000, 3000, 5000]],
+            reversed: [[4000, -1000, 3000, 5000], [0, 0, 4000, 3000]],
+        };
+        const out = {};
+        const names = Object.keys(cases);
+        for (let k = 0; k < names.length; k++) {
+            const c = cases[names[k]];
+            const rg = cad.roomGraph({ thickness: 200 });
+            rg.addRoom("A", { x: c[0][0], y: c[0][1], w: c[0][2], h: c[0][3] });
+            rg.addRoom("B", { x: c[1][0], y: c[1][1], w: c[1][2], h: c[1][3] });
+            rg.connect("A", "B", { width: 900 });
+            rg.addWindow("B", "east", { width: 600 });
+            const wg = rg.toWallGraph();
+            const doors = wg._openings.filter(function (o) { return o.kind === "door"; });
+            const w = wg._wallById[doors[0].wall_id];
+            const mid = [w.from[0] + w.ux * (doors[0].offset + doors[0].width * 0.5), w.from[1] + w.uy * (doors[0].offset + doors[0].width * 0.5)];
+            const coversDoor = wg._walls.filter(function (x) {
+                if (Math.abs(x.from[0] - mid[0]) > 1e-6 || Math.abs(x.to[0] - mid[0]) > 1e-6) return false;
+                return Math.min(x.from[1], x.to[1]) <= mid[1] && Math.max(x.from[1], x.to[1]) >= mid[1];
+            }).length;
+            const built = wg.build();
+            out[names[k]] = { walls: wg._walls.length, overlaps: overlaps(wg._walls), mid: mid, coversDoor: coversDoor, blocked: solidAt(built.walls.polygons, mid) };
+            const d = new cad.Drawing({ units: "mm" });
+            rg.emitTo(d);
+            d.save(names[k] + ".dxf");
+        }
+        return out;
+        "#,
+    );
+    let r = &out["result"];
+    for (name, mid_y) in [("equal", 1500.0), ("taller", 1500.0), ("offset", 2000.0), ("reversed", 1500.0)] {
+        let c = &r[name];
+        assert_eq!(c["overlaps"], 0, "{name}: overlapping walls: {r}");
+        assert_eq!(c["walls"], 7, "{name}: two rectangles sharing one wall run need 7 walls: {r}");
+        assert_eq!(c["coversDoor"], 1, "{name}: door stretch must be covered by exactly its own wall: {r}");
+        assert_eq!(c["blocked"], false, "{name}: door opening is filled by wall: {r}");
+        assert_eq!(c["mid"][0].as_f64(), Some(4000.0), "{name}: {r}");
+        assert_eq!(c["mid"][1].as_f64(), Some(mid_y), "{name}: door not centered on the shared stretch: {r}");
+        assert!(td.path().join(format!("{name}.dxf")).is_file());
+    }
+}

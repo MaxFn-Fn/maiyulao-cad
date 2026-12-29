@@ -214,6 +214,102 @@ fn check_text_overlaps(
     (1, overlap_count)
 }
 
+/// Endpoints of open boundary curves that close against nothing within `tol`.
+///
+/// Uses the same curve set as the loop stitcher (open `LINE`/`ARC`/`LWPOLYLINE`/`POLYLINE`/
+/// `ELLIPSE`/`SPLINE` on visible, plotting, unmasked layers): an endpoint is closed when it meets
+/// another curve's endpoint (or the other end of the same multi-vertex curve) or lies on any
+/// in-scope curve segment other than its own incident one (a T-junction). Every remaining
+/// endpoint is a gap in the contour network.
+fn open_curve_endpoints(scene: &NormalizedScene, layer: Option<&str>, tol: f64) -> (usize, Vec<Value>) {
+    struct Curve<'a> {
+        handle: &'a str,
+        space: &'a str,
+        pts: &'a [[f64; 2]],
+        open: bool,
+    }
+    let curves: Vec<Curve<'_>> = scene
+        .entities
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.etype.as_str(),
+                "LINE" | "ARC" | "LWPOLYLINE" | "POLYLINE" | "ELLIPSE" | "SPLINE"
+            ) && e.points.len() >= 2
+                && e.points.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+                && !scene.is_layer_hidden(&e.layer)
+                && !e.occluded_by_wipeout
+                && !e.nonplot_in_source
+                && layer_matches(&e.layer, layer)
+        })
+        .map(|e| Curve {
+            handle: &e.handle_hex,
+            space: &e.space,
+            pts: &e.points,
+            open: !e.closed,
+        })
+        .collect();
+    let seg_tree = RTree::bulk_load(
+        curves
+            .iter()
+            .enumerate()
+            .flat_map(|(ci, c)| {
+                c.pts.windows(2).enumerate().map(move |(si, w)| {
+                    GeomWithData::new(Rectangle::from_corners(w[0], w[1]), (ci, si))
+                })
+            })
+            .collect::<Vec<_>>(),
+    );
+    let end_tree = RTree::bulk_load(
+        curves
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.open)
+            .flat_map(|(ci, c)| [(ci, 0usize, c.pts[0]), (ci, 1usize, c.pts[c.pts.len() - 1])])
+            .map(|(ci, end, p)| GeomWithData::new(p, (ci, end)))
+            .collect::<Vec<_>>(),
+    );
+    let tol2 = tol * tol;
+    let mut count = 0usize;
+    let mut samples = Vec::new();
+    for (ci, c) in curves.iter().enumerate().filter(|(_, c)| c.open) {
+        let last_seg = c.pts.len() - 2;
+        for (end, p) in [(0usize, c.pts[0]), (1usize, c.pts[c.pts.len() - 1])] {
+            let meets_end = end_tree.locate_within_distance(p, tol2).any(|hit| {
+                let (cj, other_end) = hit.data;
+                if cj == ci {
+                    // A curve closes on itself only through another vertex: a two-point LINE
+                    // shorter than `tol` is a stub, not a closed contour.
+                    other_end != end && c.pts.len() >= 3
+                } else {
+                    curves[cj].space == c.space
+                }
+            });
+            let on_segment = meets_end
+                || seg_tree
+                    .locate_in_envelope_intersecting(AABB::from_corners(
+                        [p[0] - tol, p[1] - tol],
+                        [p[0] + tol, p[1] + tol],
+                    ))
+                    .any(|hit| {
+                        let (cj, sj) = hit.data;
+                        let incident = cj == ci && sj == if end == 0 { 0 } else { last_seg };
+                        let other = &curves[cj];
+                        !incident
+                            && other.space == c.space
+                            && crate::geometry_core::dist_pt_seg(p, other.pts[sj], other.pts[sj + 1]) <= tol
+                    });
+            if !on_segment {
+                count += 1;
+                if samples.len() < 16 {
+                    samples.push(json!({ "handle": c.handle, "point": p }));
+                }
+            }
+        }
+    }
+    (count, samples)
+}
+
 fn check_closed_loops(
     ctx: &VerifyCtx<'_>,
     checks: &Map<String, Value>,
@@ -228,8 +324,41 @@ fn check_closed_loops(
     if !ctx.auto_rotate {
         mopts.insert("no_rotate".to_owned(), Value::Bool(true));
     }
-    if let Some(layer) = spec.get("layer").and_then(Value::as_str) {
+    let layer = spec.get("layer").and_then(Value::as_str);
+    if let Some(layer) = layer {
         mopts.insert("layer".to_owned(), Value::String(layer.to_owned()));
+    }
+    // An explicit `gap_tol` is the closing tolerance of both the loop stitcher and the
+    // open-endpoint check; without one the endpoint check uses the scale's junction snap radius.
+    let gap_tol = match spec.get("gap_tol") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_f64().filter(|t| t.is_finite() && *t > 0.0) {
+            Some(t) => Some(t),
+            None => {
+                failures.push(json!({
+                    "code": "INVALID_CHECK_SPEC",
+                    "message": "closed_loops.gap_tol must be a positive finite number",
+                }));
+                return (1, 0, 0.0);
+            }
+        },
+    };
+    if let Some(t) = gap_tol {
+        mopts.insert("gap_tol".to_owned(), json!(t));
+    }
+    let zero_open_gaps = spec.get("zero_open_gaps").and_then(Value::as_bool) == Some(true);
+    if zero_open_gaps {
+        let tol = gap_tol.unwrap_or_else(|| ctx.sctx.snap_tol());
+        let (open_count, samples) = open_curve_endpoints(ctx.scene, layer, tol);
+        if open_count > 0 {
+            failures.push(json!({
+                "code": "OPEN_GAPS_DETECTED",
+                "open_endpoint_count": open_count,
+                "gap_tol": tol,
+                "layer": layer,
+                "samples": samples,
+            }));
+        }
     }
     let mres = match super::call_measure_in_process(ctx.path, Some(&mopts)) {
         Ok(v) => v,
@@ -238,16 +367,27 @@ fn check_closed_loops(
             return (1, 0, 0.0);
         }
     };
-    let loop_count = mres
-        .get("total_closed_loops")
-        .or_else(|| mres.get("total"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let total_net_area = mres
-        .get("total_net_area")
-        .or_else(|| mres.get("total_net_area_cad"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let asserts_loops = ["min_count", "max_count", "expected_total_area"]
+        .iter()
+        .any(|k| spec.get(*k).is_some_and(|v| !v.is_null()));
+    if asserts_loops && mres.get("loops_incomplete").and_then(Value::as_bool) == Some(true) {
+        // A partial loop pass under-counts loops and area; it can prove nothing.
+        failures.push(json!({
+            "code": "LOOP_MEASURE_INCOMPLETE",
+            "degraded_reasons": mres.get("degraded_reasons").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    // `measure --loops` reports `total` (and `total_net_area` when areas are computable); a
+    // result without the count is a schema break that fails the gate, never zero loops.
+    let Some(loop_count) = mres.get("total").and_then(Value::as_u64).map(|n| n as usize) else {
+        failures.push(json!({
+            "code": "LOOP_MEASURE_FAILED",
+            "message": "measure --loops result lacks the loop count `total`",
+        }));
+        return (1, 0, 0.0);
+    };
+    let net_area = mres.get("total_net_area").and_then(Value::as_f64);
+    let total_net_area = net_area.unwrap_or(0.0);
     if let Some(min_c) = spec.get("min_count").and_then(Value::as_u64) {
         if (loop_count as u64) < min_c {
             failures.push(json!({
@@ -267,6 +407,13 @@ fn check_closed_loops(
         }
     }
     if let Some(exp_area) = spec.get("expected_total_area").and_then(Value::as_f64) {
+        let Some(total_net_area) = net_area else {
+            failures.push(json!({
+                "code": "CLOSED_LOOP_AREA_UNAVAILABLE",
+                "expected": exp_area,
+            }));
+            return (1, loop_count, 0.0);
+        };
         let ratio = spec
             .get("area_tol_ratio")
             .and_then(Value::as_f64)
@@ -280,26 +427,6 @@ fn check_closed_loops(
                 "actual": total_net_area,
                 "tol": tol,
             }));
-        }
-    }
-    if spec.get("zero_open_gaps").and_then(Value::as_bool) == Some(true) {
-        let mut aopts = Map::new();
-        aopts.insert("layout".to_owned(), Value::String(ctx.layout.to_owned()));
-        if let Ok(ares) = super::call_audit_in_process(ctx.path, Some(&aopts)) {
-            let gaps = ares
-                .get("gap_count")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| {
-                    ares.get("open_gaps")
-                        .and_then(Value::as_array)
-                        .map_or(0, |a| a.len() as u64)
-                });
-            if gaps > 0 {
-                failures.push(json!({
-                    "code": "OPEN_GAPS_DETECTED",
-                    "gap_count": gaps,
-                }));
-            }
         }
     }
     (1, loop_count, total_net_area)

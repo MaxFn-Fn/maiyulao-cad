@@ -842,7 +842,7 @@ declare namespace cad {
     no_dim_overrides?: boolean;
     expected_dims?: Array<{ value: number; tol?: number; layer?: string; label?: string }>;
     no_text_overlaps?: boolean | { layer?: string; max_overlaps?: number };
-    closed_loops?: { min_count?: number; max_count?: number; expected_total_area?: number; area_tol_ratio?: number; layer?: string; zero_open_gaps?: boolean };
+    closed_loops?: { min_count?: number; max_count?: number; expected_total_area?: number; area_tol_ratio?: number; layer?: string; zero_open_gaps?: boolean; gap_tol?: number };
     expected_blocks?: Array<{ name: string; count?: number; min_count?: number }>;
     expected_entities?: { min_total?: number; required_layers?: string[] };
     axis_span?: { axis?: "x" | "y"; expected: number; tol_ratio?: number };

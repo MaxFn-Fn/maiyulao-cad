@@ -2379,6 +2379,13 @@ class EditTransaction {
     };
     if (o.close_jambs !== undefined) req.close_jambs = !!o.close_jambs;
     if (o.preserve_hand !== undefined) req.preserve_hand = !!o.preserve_hand;
+    // Plan on this transaction's state: its snapshot plus every op it has staged so far.
+    req.snapshot_version = this._snapshotVersion;
+    if (this._hasStagedChanges()) {
+      const pending = this._stagedSpec();
+      pending.operations = this._ops.slice();
+      req.pending = pending;
+    }
     const plan = __native.planGuidedEdit(this._path, req);
     const self = this;
     return this._withStep(function () {
@@ -2389,6 +2396,22 @@ class EditTransaction {
       }
       return self;
     });
+  }
+
+  _hasStagedChanges() {
+    return this._ops.length > 0 || this._layers.length > 0 || this._blocks.length > 0 || this._textStyles.length > 0;
+  }
+
+  // The request body `commit` sends, minus its output flags: what this transaction has staged.
+  _stagedSpec() {
+    const tx = {
+      snapshot_version: this._snapshotVersion,
+      operations: this._ops,
+    };
+    if (this._layers.length > 0) tx.layers = this._layers;
+    if (this._blocks.length > 0) tx.blocks = this._blocks;
+    if (this._textStyles.length > 0) tx.text_styles = __cloneSpecValue(this._textStyles);
+    return tx;
   }
 
   moveGuided(targets, toPt, opts) { return this._guided("move", targets, toPt, opts); }
@@ -2430,13 +2453,7 @@ class EditTransaction {
         throw new CoachError("COACH_INVALID_OPTIONS", "commit." + key + " must be a positive integer");
       }
     }
-    const tx = {
-      snapshot_version: this._snapshotVersion,
-      operations: this._ops,
-    };
-    if (this._layers.length > 0) tx.layers = this._layers;
-    if (this._blocks.length > 0) tx.blocks = this._blocks;
-    if (this._textStyles.length > 0) tx.text_styles = __cloneSpecValue(this._textStyles);
+    const tx = this._stagedSpec();
     if (o.strict === true || o.strict_lossless === true) {
       tx.strict = true;
       tx.allow_lossy = false;
@@ -3494,6 +3511,20 @@ class WallGraph {
   }
 }
 
+// Coordinate tolerance (drawing units) RoomGraph uses to treat room sides as touching.
+const ROOM_GRAPH_EPS = 1e-3;
+
+// The wall run on support line (axis, c) whose interval contains [s0, s1].
+function __roomRunCovering(runs, axis, c, s0, s1, eps) {
+  const lo = Math.min(s0, s1);
+  const hi = Math.max(s0, s1);
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i];
+    if (r.axis === axis && Math.abs(r.c - c) <= eps && r.s0 <= lo + eps && r.s1 >= hi - eps) return r;
+  }
+  return null;
+}
+
 class RoomGraph {
   constructor(opts) {
     const o = opts || {};
@@ -3538,7 +3569,7 @@ class RoomGraph {
   }
 
   _sharedSegment(ra, rb) {
-    const eps = 1e-3;
+    const eps = ROOM_GRAPH_EPS;
     if (Math.abs((ra.x + ra.w) - rb.x) <= eps || Math.abs((rb.x + rb.w) - ra.x) <= eps) {
       const x = Math.abs((ra.x + ra.w) - rb.x) <= eps ? rb.x : ra.x;
       const y0 = Math.max(ra.y, rb.y);
@@ -3586,37 +3617,80 @@ class RoomGraph {
       throw new CoachError("COACH_ROOM_GRAPH_DISCONNECTED", "RoomGraph failed connectivity validation", conn);
     }
     const wg = new WallGraph({ thickness: this._thickness });
-    const edgeMap = {};
-    const addEdge = (a, b) => {
-      const key = a[0] < b[0] || (a[0] === b[0] && a[1] < b[1])
-        ? a[0].toFixed(2) + "," + a[1].toFixed(2) + "|" + b[0].toFixed(2) + "," + b[1].toFixed(2)
-        : b[0].toFixed(2) + "," + b[1].toFixed(2) + "|" + a[0].toFixed(2) + "," + a[1].toFixed(2);
-      if (edgeMap[key]) return edgeMap[key];
-      const wid = wg.addWall(a, b);
-      edgeMap[key] = wid;
-      return wid;
-    };
+    const eps = ROOM_GRAPH_EPS;
+    // Rooms are axis-aligned, so every room side lies on a horizontal or vertical support line.
+    // Sides of different rooms on one support line that overlap (equal or unequal room sizes)
+    // are one physical wall: build one wall per overlapping run of intervals, so no two walls
+    // ever cover the same stretch and a door cut in a shared stretch has no second wall
+    // running through it. Runs that only touch end to end stay separate walls.
+    const sides = [];
     for (let i = 0; i < this._rooms.length; i++) {
       const r = this._rooms[i];
-      const p00 = [r.x, r.y], p10 = [r.x + r.w, r.y], p11 = [r.x + r.w, r.y + r.h], p01 = [r.x, r.y + r.h];
-      r._south = addEdge(p00, p10);
-      r._east = addEdge(p10, p11);
-      r._north = addEdge(p01, p11);
-      r._west = addEdge(p00, p01);
+      sides.push({ room: r, side: "south", axis: "h", c: r.y, s0: r.x, s1: r.x + r.w });
+      sides.push({ room: r, side: "north", axis: "h", c: r.y + r.h, s0: r.x, s1: r.x + r.w });
+      sides.push({ room: r, side: "west", axis: "v", c: r.x, s0: r.y, s1: r.y + r.h });
+      sides.push({ room: r, side: "east", axis: "v", c: r.x + r.w, s0: r.y, s1: r.y + r.h });
+    }
+    sides.sort(function (a, b) {
+      if (a.axis !== b.axis) return a.axis < b.axis ? -1 : 1;
+      return a.c - b.c || a.s0 - b.s0 || a.s1 - b.s1;
+    });
+    // Support lines: a side joins the current line only within eps of the line's first
+    // coordinate (no chaining of near-equal coordinates across a long sorted run).
+    const lines = [];
+    for (let i = 0; i < sides.length; i++) {
+      const sd = sides[i];
+      const cur = lines.length > 0 ? lines[lines.length - 1] : null;
+      if (cur && cur.axis === sd.axis && Math.abs(sd.c - cur.c) <= eps) cur.sides.push(sd);
+      else lines.push({ axis: sd.axis, c: sd.c, sides: [sd] });
+    }
+    const runs = [];
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
+      const ss = line.sides.slice().sort(function (a, b) { return a.s0 - b.s0 || a.s1 - b.s1; });
+      let run = null;
+      for (let k = 0; k < ss.length; k++) {
+        const sd = ss[k];
+        if (run && sd.s0 < run.s1 - eps) {
+          if (sd.s1 > run.s1) run.s1 = sd.s1;
+          run.sides.push(sd);
+        } else {
+          run = { axis: line.axis, c: line.c, s0: sd.s0, s1: sd.s1, sides: [sd] };
+          runs.push(run);
+        }
+      }
+    }
+    const pt = function (axis, c, s) { return axis === "h" ? [s, c] : [c, s]; };
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i];
+      run.id = wg.addWall(pt(run.axis, run.c, run.s0), pt(run.axis, run.c, run.s1));
+      for (let k = 0; k < run.sides.length; k++) {
+        run.sides[k].room["_" + run.sides[k].side] = run;
+      }
     }
     for (let i = 0; i < this._doors.length; i++) {
       const d = this._doors[i];
       const seg = this._sharedSegment(this._roomById[d.a], this._roomById[d.b]);
-      if (seg) {
-        const wid = addEdge(seg.from, seg.to);
-        wg.placeOpening(wid, { kind: "door", width: d.width, offset: (seg.len - d.width) * 0.5, swing: d.swing });
+      if (!seg) continue;
+      const axis = Math.abs(seg.from[1] - seg.to[1]) <= eps ? "h" : "v";
+      const c = axis === "h" ? seg.from[1] : seg.from[0];
+      const s0 = axis === "h" ? seg.from[0] : seg.from[1];
+      const s1 = axis === "h" ? seg.to[0] : seg.to[1];
+      const run = __roomRunCovering(runs, axis, c, s0, s1, eps);
+      if (!run) {
+        throw new CoachError("COACH_INVALID_ROOM", "No wall covers the wall shared by " + d.a + " and " + d.b);
       }
+      wg.placeOpening(run.id, { kind: "door", width: d.width, offset: (s0 - run.s0) + (seg.len - d.width) * 0.5, swing: d.swing });
     }
     for (let i = 0; i < this._windows.length; i++) {
       const win = this._windows[i];
       const r = this._roomById[win.room];
-      const wid = win.side === "north" ? r._north : (win.side === "east" ? r._east : (win.side === "west" ? r._west : r._south));
-      wg.placeOpening(wid, { kind: "window", width: win.width });
+      const side = win.side === "north" || win.side === "east" || win.side === "west" ? win.side : "south";
+      const run = r["_" + side];
+      // Centered on the room's own side, which may be only part of the shared wall run.
+      const s0 = side === "north" || side === "south" ? r.x : r.y;
+      const sideLen = side === "north" || side === "south" ? r.w : r.h;
+      wg.placeOpening(run.id, { kind: "window", width: win.width, offset: (s0 - run.s0) + (sideLen - win.width) * 0.5 });
     }
     return wg;
   }

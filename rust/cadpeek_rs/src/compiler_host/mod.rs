@@ -698,7 +698,17 @@ impl CadCompilerHost {
         let raw_in = req_arg_str(args, 0, "planGuidedEdit(path, req)").map_err(crate::CadError::from)?;
         let req = args.get(1).ok_or_else(|| crate::CadError::invalid_args("planGuidedEdit requires request object"))?;
         let pi = self.resolve_str(raw_in).map_err(crate::CadError::from)?;
-        guided_edit::plan_guided_edit_in_process(&pi, req).map(HostReturn::Json)
+        // Plan against the snapshot the transaction was opened on, as `commitEdit` commits it.
+        let snapshot = req
+            .get("snapshot_version")
+            .or_else(|| req.get("pending").and_then(|p| p.get("snapshot_version")))
+            .and_then(Value::as_str);
+        let preloaded = self
+            .docs
+            .values()
+            .find(|d| d.path_str == pi && snapshot.is_some_and(|s| s == d.snapshot))
+            .map(|d| (std::sync::Arc::clone(&d.cached), d.version));
+        guided_edit::plan_guided_edit_in_process(&pi, req, preloaded).map(HostReturn::Json)
     }
 
     fn call_verify_deliverable(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
