@@ -2,7 +2,17 @@
 // Loaded once per VM execution on the same Heap via `CadVm::eval_with_module_bootstrap`.
 const __native = require("__cad_native");
 // Only a traced run asks which line of the script draws each entity.
-const __TRACE_LINES = __native.sourceLine() !== null;
+// Detected lazily on first draw so bootstrap stays pure and cacheable.
+let __TRACE_LINES = null;
+function __maybeTraceLine(arr) {
+  if (__TRACE_LINES === false) return;
+  const line = __native.sourceLine();
+  if (__TRACE_LINES === null) {
+    __TRACE_LINES = line !== null;
+    if (!__TRACE_LINES) return;
+  }
+  arr.push(line);
+}
 
 class CoachError extends Error {
   constructor(code, message, detail) {
@@ -713,7 +723,7 @@ class Drawing {
 
   _pushEntity(ent) {
     this._entities.push(ent);
-    if (__TRACE_LINES) this._entityLines.push(__native.sourceLine());
+    __maybeTraceLine(this._entityLines);
     if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
       this._flushChunk();
     }
@@ -840,7 +850,7 @@ class Drawing {
       const ent = { type: "line", from: [x1, y1], to: [x2, y2] };
       if (opts) this._applyCommon(ent, opts);
       this._entities.push(ent);
-      if (__TRACE_LINES) this._entityLines.push(__native.sourceLine());
+      __maybeTraceLine(this._entityLines);
       if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
         this._flushChunk();
       }
@@ -1586,7 +1596,7 @@ class Drawing {
   _pushDeriveOp(op) {
     this._assertUsable();
     this._operations.push(op);
-    if (__TRACE_LINES) this._operationLines.push(__native.sourceLine());
+    __maybeTraceLine(this._operationLines);
     return this;
   }
 

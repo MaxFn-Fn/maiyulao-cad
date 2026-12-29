@@ -513,8 +513,79 @@ impl CadVm {
                 return Err(vm_err);
             }
         };
-        let boot_program = match cached_bootstrap_program(bootstrap_js, &libs) {
-            Ok(prog) => prog,
+        let boot_snapshot = cached_bootstrap_snapshot(module_name, bootstrap_js, &libs);
+        let mut rt = match boot_snapshot {
+            Ok(Some((snapshot, boot_obj_id))) => {
+                telemetry.compile_us = elapsed_us(compile_start);
+                let mut cloned = (*snapshot).clone();
+                if let Err(err) = cloned.mount_user_on_bootstrap(
+                    module_name,
+                    boot_obj_id,
+                    user_program,
+                    &self.config,
+                ) {
+                    let mut vm_err = runtime_init_error(err);
+                    vm_err.telemetry = Some(telemetry);
+                    return Err(vm_err);
+                }
+                cloned
+            }
+            Ok(None) => {
+                let boot_program = match cached_bootstrap_program(bootstrap_js, &libs) {
+                    Ok(prog) => prog,
+                    Err(err) => {
+                        telemetry.compile_us = elapsed_us(compile_start);
+                        let mut vm_err = compile_error_to_vm_error(err, bootstrap_js);
+                        vm_err.telemetry = Some(telemetry);
+                        return Err(vm_err);
+                    }
+                };
+                telemetry.compile_us = elapsed_us(compile_start);
+                let mut rt =
+                    match Runtime::new_with_config(boot_program, ENTRY, Vec::new(), &self.config) {
+                        Ok(rt) => rt,
+                        Err(err) => {
+                            let mut vm_err = runtime_init_error(err);
+                            vm_err.telemetry = Some(telemetry);
+                            return Err(vm_err);
+                        }
+                    };
+                rt.set_skip_gc_on_suspend(true);
+                rt.set_retain_root_vm_value(true);
+                if let Err(mut err) = Self::drive_runtime(&mut rt, &libs, host) {
+                    err.logs = rt.logs().to_vec();
+                    err.telemetry = Some(telemetry);
+                    return Err(err);
+                }
+                let Some(boot_obj_id) = rt.take_root_vm_value_id() else {
+                    let raw = json!({
+                        "code": "BOOTSTRAP_ERROR",
+                        "name": "TypeError",
+                        "message": format!(
+                            "bootstrap script for module '{module_name}' must return an object"
+                        )
+                    });
+                    let mut err = runtime_json_to_vm_error(raw);
+                    err.telemetry = Some(telemetry);
+                    return Err(err);
+                };
+                if let Err(err) = rt
+                    .finalize_bootstrap_snapshot(module_name, boot_obj_id)
+                    .and_then(|()| {
+                        rt.mount_user_on_bootstrap(
+                            module_name,
+                            boot_obj_id,
+                            user_program,
+                            &self.config,
+                        )
+                    })
+                {
+                    let mut vm_err = runtime_init_error(err);
+                    vm_err.telemetry = Some(telemetry);
+                    return Err(vm_err);
+                }
+                rt
+            }
             Err(err) => {
                 telemetry.compile_us = elapsed_us(compile_start);
                 let mut vm_err = compile_error_to_vm_error(err, bootstrap_js);
@@ -522,47 +593,6 @@ impl CadVm {
                 return Err(vm_err);
             }
         };
-        telemetry.compile_us = elapsed_us(compile_start);
-
-        let mut rt = match Runtime::new_with_config(boot_program, ENTRY, Vec::new(), &self.config) {
-            Ok(rt) => rt,
-            Err(err) => {
-                let mut vm_err = runtime_init_error(err);
-                vm_err.telemetry = Some(telemetry);
-                return Err(vm_err);
-            }
-        };
-        rt.set_skip_gc_on_suspend(true);
-        rt.set_retain_root_vm_value(true);
-        if let Err(mut err) = Self::drive_runtime(&mut rt, &libs, host) {
-            err.logs = rt.logs().to_vec();
-            err.telemetry = Some(telemetry);
-            return Err(err);
-        }
-
-        let Some(boot_obj_id) = rt.take_root_vm_value_id() else {
-            let raw = json!({
-                "code": "BOOTSTRAP_ERROR",
-                "name": "TypeError",
-                "message": format!(
-                    "bootstrap script for module '{module_name}' must return an object"
-                )
-            });
-            let mut err = runtime_json_to_vm_error(raw);
-            err.telemetry = Some(telemetry);
-            return Err(err);
-        };
-
-        if let Err(err) = rt.install_bootstrap_and_load_user(
-            module_name,
-            boot_obj_id,
-            user_program,
-            &self.config,
-        ) {
-            let mut vm_err = runtime_init_error(err);
-            vm_err.telemetry = Some(telemetry);
-            return Err(vm_err);
-        }
 
         let exec_start = Instant::now();
         let value = match Self::drive_runtime(&mut rt, &libs, host) {
@@ -598,6 +628,93 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+fn bootstrap_cache_key(
+    module_name: &str,
+    bootstrap_js: &str,
+    libs: &libraries::Libraries,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(module_name.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(bootstrap_js.as_bytes());
+    for (module, methods) in libs {
+        hasher.update([0u8]);
+        hasher.update(module.as_bytes());
+        for (k, v) in methods {
+            hasher.update([1u8]);
+            hasher.update(k.as_bytes());
+            hasher.update([2u8]);
+            hasher.update(v.as_bytes());
+        }
+    }
+    hex_lower(&hasher.finalize())
+}
+
+/// Pre-warm pure bootstrap scripts (those that only `require(...)` registered
+/// libraries without issuing host tool/handle calls) into a reusable `Runtime`
+/// snapshot so each `eval_with_module_bootstrap` call clones the initialized
+/// heap instead of re-executing the entire stdlib.
+fn cached_bootstrap_snapshot(
+    module_name: &str,
+    bootstrap_js: &str,
+    libs: &libraries::Libraries,
+) -> anyhow::Result<Option<(std::sync::Arc<Runtime>, heap::HeapId)>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type SnapshotCache = BTreeMap<String, Option<(Arc<Runtime>, heap::HeapId)>>;
+    static CACHE: OnceLock<Mutex<SnapshotCache>> = OnceLock::new();
+
+    let key = bootstrap_cache_key(module_name, bootstrap_js, libs);
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+
+    let boot_program = cached_bootstrap_program(bootstrap_js, libs)?;
+    let cfg = CadVmConfig::default();
+    let mut rt = Runtime::new_with_config(boot_program, ENTRY, Vec::new(), &cfg)?;
+    rt.set_skip_gc_on_suspend(true);
+    rt.set_retain_root_vm_value(true);
+    let mut state = rt.start();
+    let snapshot = loop {
+        match state {
+            State::Returned(_) => {
+                let Some(boot_obj_id) = rt.take_root_vm_value_id() else {
+                    break None;
+                };
+                rt.finalize_bootstrap_snapshot(module_name, boot_obj_id)?;
+                break Some((Arc::new(rt), boot_obj_id));
+            }
+            State::Action(action) => match action.kind {
+                ActionKind::Require { library } => {
+                    if let Some(methods) = libs.get(&library) {
+                        state = rt.provide_library(&library, methods.clone());
+                    } else {
+                        break None;
+                    }
+                }
+                ActionKind::Tool { .. }
+                | ActionKind::HandleMethod { .. }
+                | ActionKind::Call { .. } => {
+                    // Bootstrap depends on stateful host calls; fall back to live execution.
+                    break None;
+                }
+            },
+            State::Failed(_) | State::Waiting => break None,
+        }
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(key, snapshot.clone());
+    }
+    Ok(snapshot)
 }
 
 fn cached_bootstrap_program(
@@ -944,7 +1061,7 @@ pub(crate) fn host_qualified_hint(_name: &str) -> Option<String> {
     None
 }
 
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 
 pub(crate) fn js_prototype_global(name: &str) -> bool {
     matches!(
@@ -1058,6 +1175,8 @@ pub struct Function {
     #[serde(default)]
     pub is_async: bool,
     #[serde(default)]
+    pub is_generator: bool,
+    #[serde(default)]
     pub lexical_this: bool,
     #[serde(default)]
     pub length: usize,
@@ -1096,6 +1215,13 @@ pub enum Op {
     Await {
         value: Expr,
         destination: String,
+    },
+    GeneratorStart,
+    Yield {
+        value: Expr,
+        destination: String,
+        return_target: usize,
+        delegated: bool,
     },
     Return(Expr),
     Branch(Expr, usize),

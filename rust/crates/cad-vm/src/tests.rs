@@ -798,3 +798,366 @@ fn array_elements_written_after_a_removal_are_visible() {
         assert_eq!(out.value, expected, "{script}");
     }
 }
+
+#[test]
+fn native_typescript_execution_covers_types_param_props_enums_namespaces_exports_and_suspend() {
+    let vm = CadVm::default();
+    let res = vm
+        .eval(
+            r#"
+            import type { Foo } from "cad";
+            declare const ambientUnused: number;
+            interface Point { x: number; y: number; label?: string; }
+            type Pair<T, U = T> = [T, U];
+            function wrap(v: number): string;
+            function wrap(v: string): string;
+            function wrap(v: number | string): string { return String(v); }
+            function identity<T>(this: unknown, value: T): T { return value; }
+            const p = { x: 3, y: 4 } satisfies Point;
+            const tuple: Pair<number> = [p.x as number, (<number>p.y)!];
+            const readonlyArr = [10, 20] as const;
+            const boxed = identity<number>(tuple[0] + tuple[1]);
+            const obj: { count?: number } = {};
+            (obj.count as number) = boxed + readonlyArr[1];
+            return { wrapped: [wrap(7), wrap("ok")], total: obj.count! };
+            "#,
+            &mut NoopHost,
+        )
+        .expect("TS types/generics/overloads/assertions must execute");
+    assert_eq!(res.value, json!({ "wrapped": ["7", "ok"], "total": 27 }));
+
+    let cls = vm
+        .eval(
+            r#"
+            interface Named { readonly name: string; }
+            abstract class Entity implements Named {
+                abstract describe(): string;
+                constructor(public readonly name: string, protected level: number = 1) {}
+            }
+            class Hero extends Entity {
+                override describe(): string {
+                    return `${this.name}:${this.level}:${this.role}:${this.power}`;
+                }
+                constructor(name: string, private readonly role: string, public power: number = 99) {
+                    super(name, 5);
+                }
+            }
+            const h = new Hero("Ada", "mage");
+            return [h.name, h.power, h.describe()];
+            "#,
+            &mut NoopHost,
+        )
+        .expect("TS parameter properties must work in base and derived classes");
+    assert_eq!(cls.value, json!(["Ada", 99, "Ada:5:mage:99"]));
+
+    let enums = vm
+        .eval(
+            r#"
+            enum Status { Idle, Running = 10, Done, Failed = -1 }
+            enum Dir { Up = "UP", Down = "DOWN" }
+            const enum Flags { Read = 1, Write = 2 }
+            namespace MathUtil {
+                export const factor: number = 3;
+                export function scale(v: number): number { return v * factor; }
+            }
+            return {
+                vals: [Status.Idle, Status.Running, Status.Done, Status.Failed],
+                rev: [Status[0], Status[10], Status[11], Status[-1]],
+                dir: [Dir.Up, Dir.Down],
+                flags: Flags.Read | Flags.Write,
+                scaled: MathUtil.scale(7),
+            };
+            "#,
+            &mut NoopHost,
+        )
+        .expect("TS enums and namespaces must execute");
+    assert_eq!(
+        enums.value,
+        json!({
+            "vals": [0, 10, 11, -1],
+            "rev": ["Idle", "Running", "Done", "Failed"],
+            "dir": ["UP", "DOWN"],
+            "flags": 3,
+            "scaled": 21,
+        })
+    );
+
+    let exported = vm
+        .eval(
+            r#"
+            export type UserId = string;
+            export interface User { id: UserId; name: string; }
+            export const version: number = 2;
+            export function greet(u: User): string { return `hi ${u.name}`; }
+            export enum Role { Admin = "admin" }
+            const hidden = 42;
+            export { hidden as answer };
+            export default function mainExport(): string { return greet({ id: "1", name: "QA" }); }
+            return {
+                version: exports.version,
+                greeted: exports.default(),
+                role: module.exports.Role.Admin,
+                answer: exports.answer,
+            };
+            "#,
+            &mut NoopHost,
+        )
+        .expect("ESM exports must populate CommonJS exports");
+    assert_eq!(
+        exported.value,
+        json!({ "version": 2, "greeted": "hi QA", "role": "admin", "answer": 42 })
+    );
+
+    // Verify suspend/snapshot/resume across host tool call preserves TS classes & types.
+    let ts_src = r#"
+        import { read } from "io";
+        interface Summary { path: string; bytes: number; }
+        class Report {
+            constructor(public readonly path: string, public readonly content: string) {}
+            toSummary(): Summary { return { path: this.path, bytes: this.content.length }; }
+        }
+        const raw = read({ path: "demo.ts" }) as string;
+        return new Report("demo.ts", raw).toSummary();
+    "#;
+    let prog = crate::compile_with_libraries(
+        ts_src,
+        BTreeMap::from([("io".to_owned(), BTreeMap::from([("read".to_owned(), "io.read".to_owned())]))]),
+    )
+    .expect("compile TS suspend script");
+    let mut rt = crate::Runtime::new(prog, crate::ENTRY, Vec::new()).expect("runtime init");
+    let _action = match rt.next() {
+        crate::State::Action(a) => a,
+        other => panic!("expected Action, got {other:?}"),
+    };
+    let snap = serde_json::to_string(&rt).expect("serialize suspended TS VM");
+    let mut restored: crate::Runtime =
+        serde_json::from_str(&snap).expect("restore suspended TS VM");
+    restored.resume(json!("hello ts"), false).expect("resume");
+    match restored.next() {
+        crate::State::Returned(v) => assert_eq!(v, json!({ "path": "demo.ts", "bytes": 8 })),
+        other => panic!("expected Returned, got {other:?}"),
+    }
+}
+
+#[test]
+fn generators_yield_star_finally_throw_and_async_generators_work() {
+    let vm = CadVm::default();
+    let sync_res = vm
+        .eval(
+            r#"
+            function* inner() {
+                yield 2;
+                yield 3;
+                return 99;
+            }
+            function* outer() {
+                yield 1;
+                const got = yield* inner();
+                yield got;
+            }
+            const values = [];
+            for (const v of outer()) values.push(v);
+
+            class Counter {
+                constructor(n) { this.n = n; }
+                *[Symbol.iterator]() {
+                    for (let i = 0; i < this.n; i++) yield i * 10;
+                }
+            }
+
+            let closed = false;
+            function* withFinally() {
+                try {
+                    yield "a";
+                    yield "b";
+                } finally {
+                    closed = true;
+                }
+            }
+            const f = withFinally();
+            const first = f.next();
+            const ret = f.return("stop");
+
+            function* catchThrow() {
+                try {
+                    yield "ready";
+                    yield "never";
+                } catch (e) {
+                    yield "caught:" + e;
+                }
+            }
+            const t = catchThrow();
+            t.next();
+            const afterThrow = t.throw("boom");
+
+            return {
+                values,
+                spread: [...new Counter(3)],
+                first,
+                ret,
+                closed,
+                afterThrow,
+            };
+            "#,
+            &mut NoopHost,
+        )
+        .expect("sync generators must succeed");
+    assert_eq!(
+        sync_res.value,
+        json!({
+            "values": [1, 2, 3, 99],
+            "spread": [0, 10, 20],
+            "first": { "value": "a", "done": false },
+            "ret": { "value": "stop", "done": true },
+            "closed": true,
+            "afterThrow": { "value": "caught:boom", "done": false },
+        })
+    );
+
+    let async_res = vm
+        .eval(
+            r#"
+            async function* stream() {
+                yield await Promise.resolve(10);
+                yield 20;
+                yield* [30, 40];
+            }
+            const out = [];
+            for await (const item of stream()) {
+                out.push(item);
+            }
+            return out;
+            "#,
+            &mut NoopHost,
+        )
+        .expect("async generators must succeed");
+    assert_eq!(async_res.value, json!([10, 20, 30, 40]));
+
+    let mut host = NativeBootstrapHost::new();
+    let boot_gen = vm
+        .eval_with_module_bootstrap(
+            "cad",
+            BOOTSTRAP_JS,
+            r#"
+            function* pairs(xs) {
+                for (let i = 0; i < xs.length; i++) yield [i, xs[i]];
+            }
+            return [...pairs(["a", "b"])];
+            "#,
+            &mut host,
+        )
+        .expect("generator inside eval_with_module_bootstrap must succeed");
+    assert_eq!(boot_gen.value, json!([[0, "a"], [1, "b"]]));
+}
+
+#[test]
+fn loop_guard_persists_across_host_tool_suspensions() {
+    let libs = BTreeMap::from([(
+        "sys".to_owned(),
+        BTreeMap::from([("ping".to_owned(), "sys.ping".to_owned())]),
+    )]);
+    let mut repl = crate::Runtime::new_repl(libs.clone()).expect("new repl");
+    let mut state = repl
+        .append_segment("while (true) { sys.ping(); }", libs.clone(), false)
+        .expect("append stuck loop");
+    let mut calls = 0usize;
+    let err = loop {
+        match state {
+            crate::State::Action(_) => {
+                calls += 1;
+                assert!(calls <= 5_000, "loop_guard failed to trip within 5000 calls");
+                state = repl.resume_and_next(json!(0), false);
+            }
+            crate::State::Failed(err) => break err,
+            other => panic!("expected INFINITE_LOOP_DETECTED, got {other:?}"),
+        }
+    };
+    assert_eq!(err["code"], "INFINITE_LOOP_DETECTED");
+    assert_eq!(err["reason"], "state_cycle");
+
+    let mut ok_repl = crate::Runtime::new_repl(libs.clone()).expect("new repl");
+    let mut ok_state = ok_repl
+        .append_segment(
+            "let i = 0; while (i < 5) { sys.ping(); i += 1; } return i;",
+            libs,
+            true,
+        )
+        .expect("append progressing loop");
+    let mut ok_calls = 0usize;
+    let val = loop {
+        match ok_state {
+            crate::State::Action(_) => {
+                ok_calls += 1;
+                ok_state = ok_repl.resume_and_next(json!(0), false);
+            }
+            crate::State::Returned(v) => break v,
+            other => panic!("expected Returned(5), got {other:?}"),
+        }
+    };
+    assert_eq!(val, json!(5));
+    assert_eq!(ok_calls, 5);
+}
+
+#[test]
+fn bootstrap_snapshot_isolates_runs_honors_per_call_config_and_falls_back_for_stateful_boot() {
+    let pure_boot = r#"
+        const __native = require("__cad_native");
+        return {
+            tag: "v1",
+            read: function (p) { return __native.open(p); },
+        };
+    "#;
+    let mut h1 = NativeBootstrapHost::new();
+    let r1 = CadVm::new(CadVmConfig {
+        fixed_now_ms: 1_700_000_000_000,
+        ..CadVmConfig::default()
+    })
+    .eval_with_module_bootstrap(
+        "cad",
+        pure_boot,
+        r#"
+        globalThis.leaked = 123;
+        cad.tag = "mutated";
+        return { now: Date.now(), tag: cad.tag, leaked: globalThis.leaked };
+        "#,
+        &mut h1,
+    )
+    .expect("first snapshot call");
+    assert_eq!(
+        r1.value,
+        json!({ "now": 1_700_000_000_000i64, "tag": "mutated", "leaked": 123 })
+    );
+
+    let mut h2 = NativeBootstrapHost::new();
+    let r2 = CadVm::new(CadVmConfig {
+        fixed_now_ms: 1_800_000_000_000,
+        max_instructions: 500_000,
+        ..CadVmConfig::default()
+    })
+    .eval_with_module_bootstrap(
+        "cad",
+        pure_boot,
+        r#"
+        return { now: Date.now(), tag: cad.tag, leaked: globalThis.leaked === undefined };
+        "#,
+        &mut h2,
+    )
+    .expect("second snapshot call");
+    assert_eq!(
+        r2.value,
+        json!({ "now": 1_800_000_000_000i64, "tag": "v1", "leaked": true })
+    );
+
+    // Stateful bootstrap calling a native tool during init falls back to live execution.
+    let stateful_boot = r#"
+        const __native = require("__cad_native");
+        const init = __native.open("seed.dwg");
+        return { seed: init };
+    "#;
+    let mut h3 = NativeBootstrapHost::new();
+    let r3 = CadVm::default()
+        .eval_with_module_bootstrap("cad", stateful_boot, "return cad.seed;", &mut h3)
+        .expect("stateful bootstrap must fall back cleanly");
+    assert_eq!(r3.value, json!({ "id": "doc-boot-1", "path": "seed.dwg" }));
+    assert_eq!(h3.opened, vec!["seed.dwg"]);
+}

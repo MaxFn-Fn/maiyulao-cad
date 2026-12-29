@@ -338,7 +338,11 @@ impl Runtime {
                 let mut next = true;
                 match &code[pc].op {
                     Op::Set(_, e) | Op::Declare(_, e) => expression(e, &mut live),
-                    Op::EnterScope(_) | Op::EnterFunctionBody | Op::LeaveScope | Op::CopyScope => {}
+                    Op::EnterScope(_) | Op::EnterFunctionBody | Op::LeaveScope | Op::CopyScope | Op::GeneratorStart => {}
+                    Op::Yield { value, return_target, delegated, .. } => {
+                        expression(value, &mut live);
+                        if !delegated { pending.push(*return_target); }
+                    }
                     Op::SetMember { object, key, value } => { expression(object, &mut live); expression(key, &mut live); expression(value, &mut live); }
                     Op::Await { value, .. } => expression(value, &mut live),
                     Op::Return(e) | Op::Throw(e) => {
@@ -439,7 +443,7 @@ impl Runtime {
         ensure!(program.prelude_hash == super::prelude::hash(), "program prelude changed");
         let mut heap = super::heap::Heap::default();
         super::js_functions::install(&mut heap)?;
-        for (id,function) in &program.functions {heap.register_function_length(id,function.length);heap.register_constructor(id,function.constructable);}
+        for (id,function) in &program.functions {heap.register_function_length(id,function.length);heap.register_constructor(id,function.constructable);heap.register_generator(id,function.is_generator,function.is_async);}
         heap.initialize_intrinsics()?;
         let inherited = if inherited_scope.is_empty() {
             None
@@ -551,15 +555,13 @@ impl Runtime {
     }
 
     /// Prefix all non-prelude functions from the completed bootstrap program,
-    /// register `boot_obj_id` both as `globalThis[module_name]` / outer global
-    /// binding and in the live `required` module cache, then mount `user_program`
-    /// onto the same `Heap` with independent 1-based source locations.
-    pub(crate) fn install_bootstrap_and_load_user(
+    /// register `boot_obj_id` in `required` and `globalThis[module_name]`, and
+    /// clear transient bootstrap state so the resulting `Runtime` can be
+    /// cloned across invocations.
+    pub(crate) fn finalize_bootstrap_snapshot(
         &mut self,
         module_name: &str,
         boot_obj_id: HeapId,
-        user_program: Program,
-        config: &crate::CadVmConfig,
     ) -> Result<()> {
         const BOOT_PREFIX: &str = "__boot$";
         let renamed: BTreeSet<String> = self
@@ -585,24 +587,7 @@ impl Runtime {
         }
         self.heap
             .rename_closures_and_metadata(&renamed, BOOT_PREFIX);
-
-        self.boot_source = Some(std::mem::replace(
-            &mut self.program.source,
-            user_program.source,
-        ));
-
-        let mut user_hoisted = Vec::new();
-        for (id, func) in user_program.functions {
-            if id.starts_with("$$") && self.program.functions.contains_key(&id) {
-                continue;
-            }
-            if !func.module && !id.contains('/') && !id.starts_with("$$") {
-                user_hoisted.push(id.clone());
-            }
-            self.heap.register_function_length(&id, func.length);
-            self.heap.register_constructor(&id, func.constructable);
-            self.program.functions.insert(id, func);
-        }
+        self.boot_source = Some(std::mem::take(&mut self.program.source));
 
         // 1. Live module cache: `require(module_name)` and `import ... from "<module_name>"`
         self.required.insert(module_name.to_owned(), boot_obj_id);
@@ -617,47 +602,8 @@ impl Runtime {
             )?;
         }
 
-        // 3. Outer global scope binding for bare `cad.*` / `new cad.Drawing()` that
-        //    user `const cad = require("cad")` or `import * as cad from "cad"` can shadow.
-        let mut global_bindings = BTreeMap::new();
-        if super::libraries::identifier(module_name) {
-            global_bindings.insert(module_name.to_owned(), VmValue::Reference(boot_obj_id));
-        }
-        let global_env = self
-            .heap
-            .new_environment(None, global_bindings, BTreeSet::new())?;
-
-        let entry_frame = Self::vm_frame(
-            &self.program,
-            &mut self.heap,
-            Some(global_env),
-            super::ENTRY,
-            Vec::new(),
-            None,
-        )?;
-        let user_module_env = entry_frame.env.context("entry frame has no scope")?;
-        // Hoist prelude `$$*` helpers alongside top-level user functions into
-        // `user_module_env` (matching `Runtime::new_with_scope`), because prelude
-        // frames invoked via `self.module_env` (e.g. `$$objectAssign` -> `$$toPropertyKey`
-        // -> `$$stringBuiltin` -> `$$stringConvert`) resolve sibling `$$*` closures here.
-        let prelude_hoisted: Vec<String> = self
-            .program
-            .functions
-            .iter()
-            .filter(|(id, func)| id.starts_with("$$") && !func.module && !id.contains('/'))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in prelude_hoisted.into_iter().chain(user_hoisted) {
-            let closure = self.heap.allocate(HeapNode::Closure {
-                function: id.clone(),
-                environment: user_module_env,
-            })?;
-            self.heap
-                .define_binding(user_module_env, &id, VmValue::Reference(closure))?;
-        }
-        self.module_env = Some(user_module_env);
-
-        self.frames = vec![entry_frame];
+        self.frames.clear();
+        self.module_env = None;
         self.retain_root_vm_value = false;
         self.last_root_vm_value = None;
         self.root_result = None;
@@ -682,10 +628,84 @@ impl Runtime {
         self.logs.clear();
         self.log_bytes = 0;
         self.rejected_console = None;
+        self.skip_gc_on_suspend = false;
+        Ok(())
+    }
+
+    /// Mount `user_program` onto a finalized (or freshly cloned) bootstrap
+    /// `Runtime` with independent 1-based source locations and per-call limits.
+    pub(crate) fn mount_user_on_bootstrap(
+        &mut self,
+        module_name: &str,
+        boot_obj_id: HeapId,
+        user_program: Program,
+        config: &crate::CadVmConfig,
+    ) -> Result<()> {
+        self.program.source = user_program.source;
+
+        let mut user_hoisted = Vec::new();
+        for (id, func) in user_program.functions {
+            if id.starts_with("$$") && self.program.functions.contains_key(&id) {
+                continue;
+            }
+            if !func.module && !id.contains('/') && !id.starts_with("$$") {
+                user_hoisted.push(id.clone());
+            }
+            self.heap.register_function_length(&id, func.length);
+            self.heap.register_constructor(&id, func.constructable);
+            self.heap
+                .register_generator(&id, func.is_generator, func.is_async);
+            self.program.functions.insert(id, func);
+        }
+
+        // Outer global scope binding for bare `cad.*` / `new cad.Drawing()` that
+        // user `const cad = require("cad")` or `import * as cad from "cad"` can shadow.
+        let mut global_bindings = BTreeMap::new();
+        if super::libraries::identifier(module_name) {
+            global_bindings.insert(module_name.to_owned(), VmValue::Reference(boot_obj_id));
+        }
+        let global_env = self
+            .heap
+            .new_environment(None, global_bindings, BTreeSet::new())?;
+
+        let entry_frame = Self::vm_frame(
+            &self.program,
+            &mut self.heap,
+            Some(global_env),
+            super::ENTRY,
+            Vec::new(),
+            None,
+        )?;
+        let user_module_env = entry_frame.env.context("entry frame has no scope")?;
+        // Hoist prelude `$$*` helpers alongside top-level user functions into
+        // `user_module_env` (matching `Runtime::new_with_scope`), because prelude
+        // frames invoked via `self.module_env` resolve sibling `$$*` closures here.
+        let prelude_hoisted: Vec<String> = self
+            .program
+            .functions
+            .iter()
+            .filter(|(id, func)| id.starts_with("$$") && !func.module && !id.contains('/'))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in prelude_hoisted.into_iter().chain(user_hoisted) {
+            let closure = self.heap.allocate(HeapNode::Closure {
+                function: id.clone(),
+                environment: user_module_env,
+            })?;
+            self.heap
+                .define_binding(user_module_env, &id, VmValue::Reference(closure))?;
+        }
+        self.module_env = Some(user_module_env);
+        self.frames = vec![entry_frame];
+        self.loop_guard.clear();
+        self.line_instructions.clear();
         self.fuel = config.max_instructions;
         self.segment_limit = config.max_instructions;
         self.total_instructions = 0;
+        self.heap
+            .set_limits(config.max_heap_bytes, config.random_seed, config.fixed_now_ms);
         self.heap.reset_gc_runs();
+        self.skip_gc_on_suspend = false;
         Ok(())
     }
 
@@ -887,6 +907,7 @@ impl Runtime {
             }
             self.heap.register_function_length(&id, fn_def.length);
             self.heap.register_constructor(&id, fn_def.constructable);
+            self.heap.register_generator(&id, fn_def.is_generator, fn_def.is_async);
             self.program.functions.insert(id, fn_def);
         }
 
@@ -950,6 +971,7 @@ impl Runtime {
         self.root_result = None;
         self.rejected_console = None;
         self.refresh_instruction_segment();
+        self.loop_guard.clear();
         self.next_segment = self.next_segment.saturating_add(1);
         self.active_segment_rollback = rollback;
         self.frames.push(Frame {
@@ -970,6 +992,8 @@ impl Runtime {
             work_origin: None,
             derived_env: None,
             super_env: None,
+            generator: None,
+            generator_function: None,
         });
         Ok(entry)
     }
@@ -1074,11 +1098,12 @@ fn rewrite_op_fn_ids(op: &mut Op, renamed: &BTreeSet<String>, prefix: &str) {
                 rewrite_expr_fn_ids(item, renamed, prefix);
             }
         }
-        Op::Await { value, .. } => rewrite_expr_fn_ids(value, renamed, prefix),
+        Op::Await { value, .. } | Op::Yield { value, .. } => rewrite_expr_fn_ids(value, renamed, prefix),
         Op::EnterScope(_)
         | Op::EnterFunctionBody
         | Op::LeaveScope
         | Op::CopyScope
+        | Op::GeneratorStart
         | Op::Jump(_)
         | Op::ForNext { .. }
         | Op::Catch { .. }

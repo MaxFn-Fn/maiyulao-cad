@@ -210,6 +210,7 @@ impl Runtime {
     }
     /// Unwind to the nearest catch handler with the thrown value itself.
     fn throw(&mut self, value: VmValue, at: &Location) {
+        if self.try_catch_generator_escape(&value, at) { return; }
         let boundary = self.frames.iter().rposition(|frame| frame.completion.is_some() || frame.executor.is_some()).unwrap_or(0);
         if !self.frames[boundary..].iter().any(|frame| !frame.handlers.is_empty()) {
             let target = self.frames.get(boundary).and_then(|frame| match (frame.executor, frame.completion) {

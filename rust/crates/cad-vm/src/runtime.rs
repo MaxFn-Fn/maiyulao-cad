@@ -3,6 +3,9 @@ use anyhow::{Context, Result, bail, ensure};
 use super::heap::{HeapId, HeapNode, VmValue, JsNumber};
 use super::vm_eval::{Locals, eval, is_temp};
 use std::collections::{BTreeSet, VecDeque};
+#[path = "runtime_generators.rs"]
+mod generators;
+pub(crate) use generators::Generator;
 
 /// Capture is program memory, bounded to prevent runaway console loops.
 pub const CONSOLE_CAPTURE_LIMIT_BYTES: usize = 2 * 1024 * 1024;
@@ -102,6 +105,11 @@ pub struct Frame {
     derived_env: Option<HeapId>,
     #[serde(default)]
     super_env: Option<HeapId>,
+    /// Root of a generator invocation, including call-time initialization.
+    #[serde(default)]
+    generator: Option<HeapId>,
+    #[serde(default)]
+    generator_function: Option<VmValue>,
 }
 impl Frame {
     fn locals(&self) -> Result<Locals<'_>> {
