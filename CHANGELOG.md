@@ -14,6 +14,11 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - **CLI PDF 转 DWG/DXF 严格选页且拒绝无法兑现的选项 (`#898`)**: `render <in>.pdf -o <out>.dwg|.dxf` 改由共享的 `RenderRequest::validate_and_route()` 解析为 `RenderRoute::PdfImport`，不再在公共 `--bbox`/`--norm` 解析与 `cli.exit` 之前提前返回；`--layout` 只接受 `auto`（第 1 页）、`Page N` 或 `N`（`N >= 1`），`Page 0`、`Page X`、`all`、`Model` 等不再静默回退第 1 页，而是在写入前以 `INVALID_ARGS`（退出码 2）拒绝；该路径整页转换、不裁剪，`--bbox`/`--norm`（含非法值）以及 `--layer`/`--grid`/`--format`/`--save-context` 等光栅专属选项一律报错且不落盘；`flow.trajectory` 新增 `pdf_import.select`（请求与解析出的页码）、`pdf_import.region`（整页策略）与 `pdf_import.write`（实际写出页/总页数与格式）三个阶段。
 - **PDF 导入按填充规则与子路径方向生成 `HATCH` (`#897`)**：`f`/`B`/`W` 的非零绕数与 `f*`/`B*`/`W*` 的奇偶规则不再在导入时丢失。同向嵌套环（如 `36 36 216 108 re 108 54 72 72 re f`）的内环绕数为 2，现按 ISO 32000-2 §8.5.3.3 实填，`hatch_area` 由 2258.06 mm² 恢复为 2903.22 mm²；奇偶规则、反向内环、相交环、自交单环、镜像与多个不相连环均按规则解析为互不重叠的外环与孔，图案/渐变填充与裁剪路径同样携带规则。
 
+### Web UI 算量复核
+
+- **清单条目 ↔ 图元证据契约与覆盖层重放引擎 (`#867`)**: 新增 `web/shared/takeoffLedger.ts`（`takeoff-ledger/v1` / `takeoff-review/v1`）：每行算量强制携带构成图元（`handle + bbox + contrib`），`checkLedger` 校验 `Σcontrib == quantity`、句柄重复计入与非法外包盒；人工增补 / 剔除 / 改归属 / 新建行以不改 DWG 的覆盖层记录，结果一律由基线 + 操作纯函数重放得出（重算即重放、撤销即弹出），重复归属与跨类型改归属被拒绝且不入覆盖层，图纸版本变化后引用已删除句柄的操作标记为待确认而非静默丢弃，未标定比例时拒绝凭空生成面积/长度；`rowsOf` 支持图元反查归属行。
+- **高亮不再静默截断 (`#867`)**: 移除 `Highlights.tsx` 的 `MAX_MARKS = 1500` 硬顶，改为按样式合并为单一路径全部绘制；Node 与内嵌 Rust Web 后端的 `/instances` 取消 2000 条上限；算量面板在块行高亮数少于计数时明确提示人工核对。
+
 ## [13.4.0] - 2026-12-28
 
 本版汇总 `v13.3.0` 之后的全部 47 项合入更新（含内嵌纯 Rust Web UI 演进、原生 Excel 算量与 QTO 桥接、RTree/HLOD 渲染加速、编译器/反编译器属性保真与多画图保存重构）：
