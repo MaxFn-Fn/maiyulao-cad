@@ -63,7 +63,7 @@ pub fn dimension_text_middle_wcs(d: &acadrust::entities::Dimension) -> Option<(f
 }
 
 /// Convert an ATTRIB entity's effective OCS anchor (alignment point when aligned, else
-/// insertion point) into WCS XY.
+/// insertion point; Aligned/Fit start at the insertion point like TEXT) into WCS XY.
 pub fn attrib_anchor_wcs(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
     attrib_anchor_xy(att)
 }
@@ -794,9 +794,32 @@ pub fn mtext_value_corners_2d(
     Some([(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| (ox + x * cr - y * sr, oy + x * sr + y * cr)))
 }
 
+/// Baseline length of an Aligned or Fit ATTRIB/ATTDEF, `None` for any other alignment.
+///
+/// Like TEXT, the glyphs of these alignments run from the insertion point to the alignment
+/// point, so the alignment point is the end of the text and never its anchor (#1165). An
+/// unset alignment point (the origin while the insertion point is not) gives a length of 0.
+pub fn attrib_fit_span(
+    h_align: acadrust::entities::HorizontalAlignment,
+    insertion: acadrust::types::Vector3,
+    alignment: acadrust::types::Vector3,
+) -> Option<f64> {
+    use acadrust::entities::HorizontalAlignment as H;
+    if !matches!(h_align, H::Aligned | H::Fit) {
+        return None;
+    }
+    let unset = alignment.x == 0.0
+        && alignment.y == 0.0
+        && (insertion.x != 0.0 || insertion.y != 0.0);
+    let span = (alignment.x - insertion.x).hypot(alignment.y - insertion.y);
+    Some(if unset || !span.is_finite() { 0.0 } else { span })
+}
+
 pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
-    let use_align = (att.horizontal_alignment != acadrust::entities::HorizontalAlignment::Left
-        || att.vertical_alignment != acadrust::entities::VerticalAlignment::Baseline)
+    let fit = attrib_fit_span(att.horizontal_alignment, att.insertion_point, att.alignment_point);
+    let use_align = fit.is_none()
+        && (att.horizontal_alignment != acadrust::entities::HorizontalAlignment::Left
+            || att.vertical_alignment != acadrust::entities::VerticalAlignment::Baseline)
         && att.alignment_point.x.is_finite()
         && att.alignment_point.y.is_finite();
     let pt = if use_align {
@@ -845,7 +868,13 @@ pub fn attrib_visual_corners_2d_with_font(
         return None;
     }
     let h = att.height.abs().max(1e-12);
-    let w = estimate_cad_text_width(trimmed, h, att.width_factor).max(h * 0.25);
+    let est_w = estimate_cad_text_width(trimmed, h, att.width_factor).max(h * 0.25);
+    // Aligned/Fit: left-anchored at the insertion point over the baseline span, as for TEXT.
+    let fit = attrib_fit_span(att.horizontal_alignment, att.insertion_point, att.alignment_point);
+    let w = match fit {
+        Some(span) if span > h * 0.05 => span,
+        _ => est_w,
+    };
     let align_x = match att.horizontal_alignment {
         acadrust::entities::HorizontalAlignment::Center
         | acadrust::entities::HorizontalAlignment::Middle => 0.5,
@@ -858,12 +887,14 @@ pub fn attrib_visual_corners_2d_with_font(
         _ => 0.0,
     };
     let (ox, oy) = attrib_anchor_xy(att);
+    // Same readable-baseline reversal as TEXT (#1086): a mirrored OCS swaps the baseline ends.
+    let mirrored = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(att.normal).is_mirrored_2d();
+    let align_x = if mirrored { 1.0 - align_x } else { align_x };
     let lx0 = -align_x * w;
     let lx1 = (1.0 - align_x) * w;
     let ly0 = -align_y * h;
     let ly1 = (1.0 - align_y) * h;
-    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(att.normal);
-    let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+    let mir = if mirrored { -1.0 } else { 1.0 };
     let (ux, uy) = cad_kernel::transform::ocs_to_wcs_2d(
         att.normal,
         att.rotation.cos(),
@@ -3526,5 +3557,134 @@ mod bbox_dict_contract_tests {
         let b = BBoxDict::from_bounds(-0.0, -0.0, 10.0, 10.0);
         assert_eq!(b.xmin.to_bits(), 0.0_f64.to_bits(), "no signed zero in JSON");
         assert_eq!(b.ymin.to_bits(), 0.0_f64.to_bits(), "no signed zero in JSON");
+    }
+}
+
+#[cfg(test)]
+mod attrib_fit_tests {
+    //! #1165: Aligned/Fit ATTRIBs start at the insertion point and span to the alignment point,
+    //! exactly like TEXT, instead of growing an estimated width past the alignment point.
+    use super::*;
+    use acadrust::entities::{
+        AttributeEntity, HorizontalAlignment as H, Text, TextHorizontalAlignment as TH,
+    };
+    use acadrust::types::Vector3;
+
+    fn x_range(c: [(f64, f64); 4]) -> (f64, f64) {
+        c.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(x, _)| (lo.min(x), hi.max(x)))
+    }
+
+    fn close(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9
+    }
+
+    fn attrib(h: H, ins: Vector3, ap: Vector3, nz: f64) -> AttributeEntity {
+        let mut att = AttributeEntity::default();
+        att.value = "ABC".to_string();
+        att.height = 2.5;
+        att.width_factor = 1.0;
+        att.horizontal_alignment = h;
+        att.insertion_point = ins;
+        att.alignment_point = ap;
+        att.normal = Vector3::new(0.0, 0.0, nz);
+        att
+    }
+
+    #[test]
+    fn aligned_and_fit_box_matches_text_and_spans_the_baseline() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let (p0, p1) = (Vector3::new(0.0, 0.0, 0.0), Vector3::new(100.0, 0.0, 0.0));
+        for (h, th) in [(H::Fit, TH::Fit), (H::Aligned, TH::Aligned)] {
+            for nz in [1.0, -1.0] {
+                let att = attrib(h, p0, p1, nz);
+                let mut t = Text::new();
+                t.value = att.value.clone();
+                t.height = att.height;
+                t.width_factor = 1.0;
+                t.horizontal_alignment = th;
+                t.insertion_point = p0;
+                t.alignment_point = Some(p1);
+                t.normal = att.normal;
+                let a = attrib_visual_corners_2d(&att, &decode).expect("attrib box");
+                let b = text_visual_corners_2d(&t, &decode).expect("text box");
+                for (pa, pb) in a.iter().zip(b.iter()) {
+                    assert!(close(*pa, *pb), "nz={nz}: ATTRIB {a:?} != TEXT {b:?}");
+                }
+                assert!(close(attrib_anchor_xy(&att), crate::text_decode::text_anchor_ocs(&t)));
+                let span = x_range(a);
+                assert!(((span.1 - span.0) - 100.0).abs() < 1e-9, "nz={nz}: {span:?}");
+                assert!(close(attrib_anchor_xy(&att), (0.0, 0.0)));
+                // -Z mirrors the OCS X axis, so the baseline runs to -100 (#1086 convention).
+                let want = if nz > 0.0 { (0.0, 100.0) } else { (-100.0, 0.0) };
+                assert!(close(span, want), "nz={nz}: {span:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unset_or_degenerate_span_falls_back_to_the_estimate_at_the_insertion_point() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let ins = Vector3::new(10.0, 5.0, 0.0);
+        for ap in [Vector3::new(0.0, 0.0, 0.0), ins] {
+            let att = attrib(H::Fit, ins, ap, 1.0);
+            assert_eq!(attrib_fit_span(att.horizontal_alignment, ins, ap), Some(0.0));
+            assert!(close(attrib_anchor_xy(&att), (10.0, 5.0)));
+            let (x0, x1) = x_range(attrib_visual_corners_2d(&att, &decode).expect("box"));
+            assert!((x0 - 10.0).abs() < 1e-9 && x1 > x0 && x1 - x0 < 100.0, "{x0} {x1}");
+        }
+        // Both points at the origin is a real (zero) span, not an unset point.
+        let o = Vector3::new(0.0, 0.0, 0.0);
+        assert_eq!(attrib_fit_span(H::Aligned, o, o), Some(0.0));
+    }
+
+    #[test]
+    fn left_center_and_right_keep_their_anchors() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let (ins, ap) = (Vector3::new(0.0, 0.0, 0.0), Vector3::new(100.0, 0.0, 0.0));
+        for h in [H::Left, H::Center, H::Right, H::Middle] {
+            assert_eq!(attrib_fit_span(h, ins, ap), None);
+        }
+        let left = attrib(H::Left, ins, ap, 1.0);
+        assert!(close(attrib_anchor_xy(&left), (0.0, 0.0)));
+        let (l0, _) = x_range(attrib_visual_corners_2d(&left, &decode).expect("left"));
+        assert!(l0.abs() < 1e-9);
+        let center = attrib(H::Center, ins, ap, 1.0);
+        assert!(close(attrib_anchor_xy(&center), (100.0, 0.0)));
+        let (c0, c1) = x_range(attrib_visual_corners_2d(&center, &decode).expect("center"));
+        assert!(((c0 + c1) / 2.0 - 100.0).abs() < 1e-9 && c1 - c0 < 100.0);
+        let right = attrib(H::Right, ins, ap, 1.0);
+        let (_, r1) = x_range(attrib_visual_corners_2d(&right, &decode).expect("right"));
+        assert!((r1 - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn every_alignment_matches_text_under_a_mirrored_ocs() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let (ins, ap) = (Vector3::new(10.0, 5.0, 0.0), Vector3::new(40.0, 5.0, 0.0));
+        let pairs = [
+            (H::Left, TH::Left),
+            (H::Center, TH::Center),
+            (H::Right, TH::Right),
+            (H::Fit, TH::Fit),
+            (H::Aligned, TH::Aligned),
+        ];
+        for (i, (h, th)) in pairs.into_iter().enumerate() {
+            for nz in [1.0, -1.0] {
+                let att = attrib(h, ins, ap, nz);
+                let mut t = Text::new();
+                t.value = att.value.clone();
+                t.height = att.height;
+                t.width_factor = 1.0;
+                t.horizontal_alignment = th;
+                t.insertion_point = ins;
+                t.alignment_point = Some(ap);
+                t.normal = att.normal;
+                let a = attrib_visual_corners_2d(&att, &decode).expect("attrib box");
+                let b = text_visual_corners_2d(&t, &decode).expect("text box");
+                for (pa, pb) in a.iter().zip(b.iter()) {
+                    assert!(close(*pa, *pb), "pair {i} nz={nz}: ATTRIB {a:?} != TEXT {b:?}");
+                }
+            }
+        }
     }
 }
