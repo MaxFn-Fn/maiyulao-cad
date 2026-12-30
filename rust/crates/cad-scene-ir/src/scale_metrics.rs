@@ -1068,6 +1068,7 @@ pub enum DegradedReasonKind {
     MemoryBudgetExceeded,
     DegradedSplineGeometry,
     SceneTruncated,
+    SkippedSceneInputs,
     LoopNodingBudgetExceeded,
     LoopCycleStepLimitReached,
     ConicOverlayPointBudget,
@@ -1093,6 +1094,8 @@ impl DegradedReasonKind {
             Self::MemoryBudgetExceeded
         } else if raw.contains("spline") {
             Self::DegradedSplineGeometry
+        } else if raw.starts_with("skipped_scene_inputs(") {
+            Self::SkippedSceneInputs
         } else if raw.contains("scene_entity_limit_truncated")
             || raw.contains("block_depth_truncated")
             || raw.starts_with("block_cycle_refs(")
@@ -1130,6 +1133,7 @@ impl DegradedReasonKind {
             Self::MemoryBudgetExceeded
             | Self::DegradedSplineGeometry
             | Self::SceneTruncated
+            | Self::SkippedSceneInputs
             | Self::LoopNodingBudgetExceeded
             | Self::LoopCycleStepLimitReached
             | Self::ConicOverlayPointBudget
@@ -1161,6 +1165,7 @@ impl DegradedReasonKind {
             Self::MemoryBudgetExceeded => Some("memory_budget_exceeded"),
             Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
             Self::SceneTruncated => Some("scene_truncated"),
+            Self::SkippedSceneInputs => Some("skipped_scene_inputs"),
             Self::LoopNodingBudgetExceeded => Some("loop_noding_budget_exceeded"),
             Self::LoopCycleStepLimitReached => Some("loop_cycle_step_limit_reached"),
             Self::ConicOverlayPointBudget => Some("conic_overlay_point_budget"),
@@ -1178,7 +1183,7 @@ impl DegradedReasonKind {
             Self::DwgSkippedUnknownObjects | Self::UnresolvedBlockRecords => 2,
             Self::MemoryBudgetExceeded => 3,
             Self::DegradedSplineGeometry => 4,
-            Self::SceneTruncated => 5,
+            Self::SceneTruncated | Self::SkippedSceneInputs => 5,
             Self::LoopNodingBudgetExceeded => 6,
             Self::LoopCycleStepLimitReached => 7,
             Self::ConicOverlayPointBudget => 8,
@@ -1195,6 +1200,7 @@ impl DegradedReasonKind {
             Self::DwgSkippedUnknownObjects => format!("dwg_skipped_unknown_objects({count})"),
             Self::UnresolvedBlockRecords => format!("unresolved_block_records({count})"),
             Self::SceneTruncated => format!("block_depth_truncated({count})"),
+            Self::SkippedSceneInputs => format!("skipped_scene_inputs({count})"),
             Self::NonPlanViewport => "non_plan_viewport".to_string(),
             Self::PerspectiveViewport => "perspective_viewport".to_string(),
             Self::LoopNodingBudgetExceeded => "loop_noding_budget_exceeded".to_string(),
