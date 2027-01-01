@@ -2055,10 +2055,14 @@ impl Similarity2D {
 
     #[inline]
     fn apply_pt(&self, x: f64, y: f64) -> (f64, f64) {
-        (
-            self.a * x - self.b * y + self.tx,
-            self.b * x + self.a * y + self.ty,
-        )
+        let (vx, vy) = self.apply_vec(x, y);
+        (vx + self.tx, vy + self.ty)
+    }
+
+    /// Linear part only: maps a displacement, so offsets stay free of the translation.
+    #[inline]
+    fn apply_vec(&self, x: f64, y: f64) -> (f64, f64) {
+        (self.a * x - self.b * y, self.b * x + self.a * y)
     }
 
     #[inline]
@@ -2675,14 +2679,24 @@ fn table_content_summary_and_hash(
     (parts.join("|"), h.digest())
 }
 
+/// Digest of an INSERT's visible attributes. Each anchor is hashed as its WCS offset from the
+/// INSERT's own WCS placement point, mapped by `q_offset` into the caller's comparison frame
+/// (rotation/scale only, never translation) and quantised there. The digest therefore follows the
+/// attribute's position relative to its block reference: a drawing moved as a whole keeps it,
+/// while an attribute dragged away from its INSERT still changes it.
 fn hash_insert_attributes(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     ins: &acadrust::entities::Insert,
     ins_eff_layer: &str,
     layer_states: &HashMap<String, crate::LayerState>,
-    q: impl Fn(f64) -> i64,
+    q_offset: impl Fn(f64, f64) -> (i64, i64),
 ) -> (String, u64) {
+    // Cheap exit before computing the placement; same result as the visible-rows check below.
+    if ins.attributes.is_empty() {
+        return (String::new(), 0);
+    }
+    let (ins_x, ins_y, _, _) = insert_ocs_wcs_placement(ins);
     let mut rows: Vec<(String, String, String, i64, i64)> = ins
         .attributes
         .iter()
@@ -2701,8 +2715,9 @@ fn hash_insert_attributes(
             }
             let tag = decode_ctx.decode_text(&a.tag, "").trim().to_string();
             let val = decode_ctx.extract_attrib_text(doc, a, "").trim().to_string();
-            let [ox, oy] = crate::wcs_view::attrib_anchor_wcs_2d(a);
-            Some((tag, val, eff_ly.to_string(), q(ox), q(oy)))
+            let [ax, ay] = crate::wcs_view::attrib_anchor_wcs_2d(a);
+            let (qx, qy) = q_offset(ax - ins_x, ay - ins_y);
+            Some((tag, val, eff_ly.to_string(), qx, qy))
         })
         .collect();
     // No attributes and no visible attributes describe the same placement.
@@ -3110,7 +3125,7 @@ fn hash_entity_local_content(
     max_sub_inserts: &mut usize,
     incomplete: &mut bool,
 ) -> u64 {
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize(v, q_step);
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     hash_str(&mut h, dxftype_name(e));
     hash_str(&mut h, eff_layer);
@@ -3277,8 +3292,9 @@ fn hash_entity_local_content(
                 );
                 *max_sub_inserts = (*max_sub_inserts).max(1 + sub_depth);
                 *incomplete |= sub_inc;
+                let q_att = att_offset_quantizer(None, None, q_step);
                 let (_att_sum, att_h) =
-                    hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q);
+                    hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q_att);
                 let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
                 let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
                 hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
@@ -3409,7 +3425,7 @@ fn compute_block_hash_rec(
     item_hashes.sort_unstable();
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let bp = cad_kernel::block_base_point(doc, block_name);
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize(v, q_step);
     hash_i64(&mut h, q(bp.x));
     hash_i64(&mut h, q(bp.y));
     hash_i64(&mut h, item_hashes.len() as i64);
@@ -3475,6 +3491,30 @@ fn probe_diff_scale_ctx(
     ))
 }
 
+/// The one quantisation step every diff digest uses, so coordinates and offsets bin alike.
+#[inline]
+fn quantize(v: f64, q_step: f64) -> i64 {
+    (v * q_step).round() as i64
+}
+
+/// Quantised ATTRIB offsets in the diff comparison frame: the linear part of the UCS de-rotation
+/// followed by the alignment similarity (the same frame `apply_r` maps points into), without
+/// their translation, so an offset is unaffected by where the drawing sits.
+fn att_offset_quantizer(
+    ucs: Option<(f64, f64)>,
+    align: Option<Similarity2D>,
+    q_step: f64,
+) -> impl Fn(f64, f64) -> (i64, i64) + Copy {
+    move |dx, dy| {
+        let (rx, ry) = match ucs {
+            Some((cos_a, sin_a)) => rot_xy(dx, dy, cos_a, sin_a),
+            None => (dx, dy),
+        };
+        let (x, y) = align.map_or((rx, ry), |sim| sim.apply_vec(rx, ry));
+        (quantize(x, q_step), quantize(y, q_step))
+    }
+}
+
 fn extract_diff_entities_aligned(
     doc: &CadDocument,
     source_path: Option<&Path>,
@@ -3525,7 +3565,8 @@ fn extract_diff_entities_aligned(
         }
     };
 
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize(v, q_step);
+    let q_att = att_offset_quantizer(do_rot.then_some((cos_a, sin_a)), align, q_step);
     for &e in &ents {
         if !entity_is_visible(e, &layer_states) {
             continue;
@@ -3558,7 +3599,7 @@ fn extract_diff_entities_aligned(
                 if let Some(ins) = cad_kernel::as_insert(other) {
                     let bname = decode_ctx.decode_text(&ins.block_name, "");
                     let (att_s, _) =
-                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, &q);
+                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q_att);
                     if att_s.is_empty() {
                         bname
                     } else {
@@ -3750,7 +3791,7 @@ fn extract_diff_entities_aligned(
                         .map(|c| c.digest)
                         .unwrap_or(0);
                     let (_att_s, att_h) =
-                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q);
+                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q_att);
                     let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
                     let eff_name = decode_ctx.decode_text(&eff_block, "");
                     let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
@@ -4544,6 +4585,42 @@ pub fn diff_impl_opts_with_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn att_offset_quantizer_maps_offsets_like_apply_r_without_translation() {
+        let q_step = 1000.0;
+        let rad = (-30f64).to_radians();
+        let (cos_a, sin_a) = (rad.cos(), rad.sin());
+        // Turns 90° and doubles, with a translation that must never reach an offset.
+        let sim = Similarity2D::from_ab_t(0.0, 2.0, 8500.0, -1234.5).unwrap();
+        // The point map `extract_diff_entities_aligned` builds as `apply_r`: UCS, then alignment.
+        let apply_r = |x: f64, y: f64| {
+            let (rx, ry) = rot_xy(x, y, cos_a, sin_a);
+            sim.apply_pt(rx, ry)
+        };
+        let q_att = att_offset_quantizer(Some((cos_a, sin_a)), Some(sim), q_step);
+        let (dx, dy) = (10.0, 20.0);
+        for (ox, oy) in [(100.0, 100.0), (12_345_678.9, -987_654.3)] {
+            let (px, py) = (ox + dx, oy + dy);
+            let (ax, ay) = sim.apply_pt(px, py);
+            let (bx, by) = sim.apply_pt(ox, oy);
+            let (vx, vy) = sim.apply_vec(dx, dy);
+            let near = (ax - bx - vx).abs() < 1e-6 && (ay - by - vy).abs() < 1e-6;
+            assert!(near, "apply_pt(p) - apply_pt(o) != apply_vec(p - o) at {ox},{oy}");
+            let (fp, fo) = (apply_r(px, py), apply_r(ox, oy));
+            assert_eq!(
+                q_att(dx, dy),
+                (quantize(fp.0 - fo.0, q_step), quantize(fp.1 - fo.1, q_step)),
+                "offset from {ox},{oy}"
+            );
+        }
+        assert_eq!(q_att(dx, dy), (-24_641, 37_321));
+        // The translation stays out: mapping the offset as a point would move it by (tx, ty).
+        let (tx, ty) = apply_r(dx, dy);
+        assert_ne!(q_att(dx, dy), (quantize(tx, q_step), quantize(ty, q_step)));
+        // Without UCS or alignment the offset is only quantised.
+        assert_eq!(att_offset_quantizer(None, None, q_step)(dx, dy), (10_000, 20_000));
+    }
 
     #[test]
     fn canonical_order_matches_exhaustive_rotations() {
