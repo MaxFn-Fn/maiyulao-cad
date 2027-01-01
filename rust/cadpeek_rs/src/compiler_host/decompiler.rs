@@ -278,14 +278,16 @@ impl EmitCtx {
         fmt_lineweight_opt(c.line_weight) + linetype.as_str()
     }
 
-    /// `width` / `widths` option of a wide LWPOLYLINE; empty for anything
-    /// else. Widths that cannot be written as stored are left out and counted
-    /// as `POLYLINE_WIDTH`.
+    /// `width` / `widths` option of a wide LWPOLYLINE or 2D POLYLINE; empty for
+    /// anything else and for a thin polyline. Widths that cannot be written as
+    /// stored are left out and counted as `POLYLINE_WIDTH`.
     fn polyline_width_opt(&mut self, e: &EntityType) -> String {
-        let EntityType::LwPolyline(lp) = e else {
-            return String::new();
+        let opt = match e {
+            EntityType::LwPolyline(lp) => super::decompiler_ext::lwpolyline_width_opt(lp),
+            EntityType::Polyline2D(p2) => super::decompiler_ext::polyline2d_width_opt(p2),
+            _ => return String::new(),
         };
-        super::decompiler_ext::lwpolyline_width_opt(lp).unwrap_or_else(|()| {
+        opt.unwrap_or_else(|()| {
             self.skip("POLYLINE_WIDTH");
             String::new()
         })

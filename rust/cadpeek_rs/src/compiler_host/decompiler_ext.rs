@@ -390,10 +390,48 @@ pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Resul
     }
     if cw.is_finite() && cw.abs() > crate::rich_ir::THIN_WIDTH {
         let w = finite_parameter(cw.abs()).ok_or(())?;
-        return Ok(format!(", width: {}", fmt_num(w)));
+        return Ok(fmt_polyline_width(&PolylineWidth::Uniform(w)));
     }
-    if lp.vertices.iter().all(|v| v.start_width.abs() <= crate::rich_ir::THIN_WIDTH && v.end_width.abs() <= crate::rich_ir::THIN_WIDTH) {
-        return Ok(String::new());
+    let form = match vertex_width_pairs(lp)? {
+        Some(pairs) => PolylineWidth::PerVertex(pairs),
+        None => PolylineWidth::None,
+    };
+    Ok(fmt_polyline_width(&form))
+}
+
+/// The width a wide polyline writes, the same in its code option and its
+/// `entities` record.
+enum PolylineWidth {
+    /// Thin polyline: nothing is written.
+    None,
+    /// One width for the whole polyline.
+    Uniform(f64),
+    /// Per-vertex `[start, end]` widths, in written vertex order.
+    PerVertex(Vec<[f64; 2]>),
+}
+
+fn fmt_polyline_width(width: &PolylineWidth) -> String {
+    match width {
+        PolylineWidth::None => String::new(),
+        PolylineWidth::Uniform(w) => format!(", width: {}", fmt_num(*w)),
+        PolylineWidth::PerVertex(pairs) => {
+            let body: Vec<String> = pairs
+                .iter()
+                .map(|[s, e]| format!("[{}, {}]", fmt_num(*s), fmt_num(*e)))
+                .collect();
+            format!(", widths: [{}]", body.join(", "))
+        }
+    }
+}
+
+/// Per-vertex `[start, end]` widths of a polyline, in the order its vertices are
+/// written. `Ok(None)` for a thin polyline. `Err` when they cannot be aligned
+/// with the written vertices: a non-finite width, or repeated vertices that
+/// `polyline` merges into one.
+fn vertex_width_pairs(lp: &acadrust::entities::LwPolyline) -> Result<Option<Vec<[f64; 2]>>, ()> {
+    const THIN: f64 = crate::rich_ir::THIN_WIDTH;
+    if lp.vertices.iter().all(|v| v.start_width.abs() <= THIN && v.end_width.abs() <= THIN) {
+        return Ok(None);
     }
     let pts: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.location.x, v.location.y]).collect();
     let bulges: Vec<f64> = lp.vertices.iter().map(|v| v.bulge).collect();
@@ -405,15 +443,84 @@ pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Resul
     for v in &lp.vertices {
         let s = finite_parameter(v.start_width.abs()).ok_or(())?;
         let e = finite_parameter(v.end_width.abs()).ok_or(())?;
-        pairs.push(format!("[{}, {}]", fmt_num(s), fmt_num(e)));
+        pairs.push([s, e]);
     }
-    Ok(format!(", widths: [{}]", pairs.join(", ")))
+    Ok(Some(pairs))
+}
+
+/// One uniform, non-thin width shared by every vertex of a wide 2D POLYLINE
+/// view: each vertex sets the same `start == end` width (the renderer's
+/// fallback to the polyline's default 40/41 already applied). `None` for a
+/// tapered or mixed polyline, which keeps its per-vertex pairs.
+fn uniform_polyline2d_width(lp: &acadrust::entities::LwPolyline) -> Option<f64> {
+    let first = lp.vertices.first()?;
+    let w = first.start_width.abs();
+    let uniform = w > crate::rich_ir::THIN_WIDTH
+        && first.end_width.abs() == w
+        && lp.vertices.iter().all(|v| v.start_width.abs() == w && v.end_width.abs() == w);
+    uniform.then_some(w)
+}
+
+/// Width of a 2D `POLYLINE`'s wide view: one uniform width as `width`, a
+/// tapered or mixed polyline as its per-vertex `widths`. `Err` when the widths
+/// cannot be written as stored, which the code side counts as `POLYLINE_WIDTH`.
+fn polyline2d_width_form(lp: &acadrust::entities::LwPolyline) -> Result<PolylineWidth, ()> {
+    if let Some(w) = uniform_polyline2d_width(lp) {
+        let w = finite_parameter(w).ok_or(())?;
+        return Ok(PolylineWidth::Uniform(w));
+    }
+    Ok(match vertex_width_pairs(lp)? {
+        Some(pairs) => PolylineWidth::PerVertex(pairs),
+        None => PolylineWidth::None,
+    })
+}
+
+/// `width` / `widths` option of a wide 2D `POLYLINE`. Its vertices are read
+/// through the renderer's own wide view (spline frame dropped, each vertex's
+/// `[start, end]` width, the polyline's default 40/41 when it sets none), so
+/// the decompiled code keeps the width the drawing shows. A single uniform
+/// width is written as `width`, anything tapered or mixed as `widths`. `Err`
+/// when the widths cannot be written as stored, so the caller counts the loss.
+pub(super) fn polyline2d_width_opt(p: &acadrust::entities::Polyline2D) -> Result<String, ()> {
+    let Some(lp) = crate::rich_ir::normalize::polyline2d_wide_view(p) else {
+        return Ok(String::new());
+    };
+    Ok(fmt_polyline_width(&polyline2d_width_form(&lp)?))
+}
+
+/// Width entry of an `entities` record: `width` for one uniform width, else
+/// the per-vertex `widths` pairs. Thin widths add nothing.
+fn record_lwpolyline_width(lp: &acadrust::entities::LwPolyline, rec: &mut Value) {
+    let cw = lp.constant_width;
+    let thin = crate::rich_ir::THIN_WIDTH;
+    if cw.is_finite() && cw.abs() > thin {
+        rec["width"] = json!(cw.abs());
+    } else if lp.vertices.iter().any(|v| v.start_width.abs() > thin || v.end_width.abs() > thin) {
+        let pairs: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.start_width.abs(), v.end_width.abs()]).collect();
+        rec["widths"] = json!(pairs);
+    }
+}
+
+/// Width entry of a wide 2D `POLYLINE`'s `entities` record, read the same way
+/// as its `width` / `widths` code option: the renderer's wide view, one
+/// uniform width as `width`, anything tapered or mixed as `widths`, and
+/// nothing for a width the code leaves out too.
+fn record_polyline2d_width(p: &acadrust::entities::Polyline2D, rec: &mut Value) {
+    let Some(lp) = crate::rich_ir::normalize::polyline2d_wide_view(p) else {
+        return;
+    };
+    match polyline2d_width_form(&lp) {
+        Ok(PolylineWidth::Uniform(w)) => rec["width"] = json!(w),
+        Ok(PolylineWidth::PerVertex(pairs)) => rec["widths"] = json!(pairs),
+        Ok(PolylineWidth::None) | Err(()) => {}
+    }
 }
 
 /// Write the stroke an object sets itself onto its `entities` record:
 /// `lineweight` (1/100 mm, or "ByBlock"), `linetype` (its stored name),
-/// `linetype_scale` when not 1, and a wide LWPOLYLINE's `width` or `widths`.
-/// ByLayer, a scale of 1 and a thin polyline add nothing, as in `code`.
+/// `linetype_scale` when not 1, and a wide LWPOLYLINE or 2D POLYLINE's `width`
+/// or `widths`. ByLayer, a scale of 1 and a thin polyline add nothing, as in
+/// `code`.
 pub(super) fn record_stroke(e: &EntityType, rec: &mut Value) {
     use acadrust::types::LineWeight;
     let c = e.common();
@@ -430,14 +537,10 @@ pub(super) fn record_stroke(e: &EntityType, rec: &mut Value) {
     if s.is_finite() && s > 0.0 && s != 1.0 {
         rec["linetype_scale"] = json!(s);
     }
-    let EntityType::LwPolyline(lp) = e else { return };
-    const THIN: f64 = 1e-6;
-    let cw = lp.constant_width;
-    if cw.is_finite() && cw.abs() > THIN {
-        rec["width"] = json!(cw.abs());
-    } else if lp.vertices.iter().any(|v| v.start_width.abs() > THIN || v.end_width.abs() > THIN) {
-        let pairs: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.start_width.abs(), v.end_width.abs()]).collect();
-        rec["widths"] = json!(pairs);
+    match e {
+        EntityType::LwPolyline(lp) => record_lwpolyline_width(lp, rec),
+        EntityType::Polyline2D(p2) => record_polyline2d_width(p2, rec),
+        _ => {}
     }
 }
 
