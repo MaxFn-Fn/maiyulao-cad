@@ -239,15 +239,62 @@ fn parse_nts_cue(raw: &str) -> bool {
     raw.contains("无比例") || raw.contains("不按比例") || scale_lex::has_nts_cue(raw)
 }
 
+/// ISO 216 A-series sheets `A0..=A4` as `(short, long)` side in millimetres.
+const ISO_A_SHEETS_MM: [(f64, f64); 5] =
+    [(841.0, 1189.0), (594.0, 841.0), (420.0, 594.0), (297.0, 420.0), (210.0, 297.0)];
+
+/// One printed-scale vote of a text line. `votable` marks whether it passes
+/// `PREFERRED_SCALE_DENOMS` (checked only after sheet-bound alternatives verify consistency and
+/// pick the current page's sheet).
+struct RatioVote {
+    ratio: f64,
+    votable: bool,
+    sheet: scale_lex::SheetQualifier,
+}
+
 fn extract_printed_scale_ratios(raw: &str, out: &mut Vec<f64>) {
-    for m in scale_lex::printed_ratio_denominators(raw) {
-        if let Ok(denom) = m.parse::<f64>() {
-            if PREFERRED_SCALE_DENOMS
-                .iter()
-                .any(|&p| (denom - p).abs() <= 1e-6)
-            {
-                out.push(denom);
+    // Drawing-text evidence keeps every preferred, sheet-bound alternative: it only needs one to fit.
+    let mut votes = Vec::new();
+    let _ = printed_ratio_votes(raw, false, &mut votes);
+    out.extend(votes.into_iter().filter(|v| v.votable).map(|v| v.ratio));
+}
+
+/// Pushes every printed-scale vote of `raw` into `out`. Returns `true` when `raw` also states a
+/// `1:N` / `N:1` ratio (or a directly tagged / comma-listed non-unit ratio such as
+/// `SCALE 1:100 SCALE 20:10` or `SCALE 1:50,20:10`) that cannot vote. Preferred-list filtering
+/// for sheet-bound alternatives is deferred to [`choose_sheet_votes`] so `1:100 @ A1 / 1:141 @ A2`
+/// can still validate consistency and vote `1:100` on an A1 page.
+fn printed_ratio_votes(raw: &str, allow_enlargement: bool, out: &mut Vec<RatioVote>) -> bool {
+    let mut unresolved = false;
+    // A full-width `１` still marks a scale (`比例 １:１００`); its fragment then cannot vote.
+    let one = |side: &str| side == "1" || side == "\u{ff11}";
+    for r in scale_lex::printed_ratios(raw) {
+        let directly_tagged = scale_lex::ends_with_scale_tag(r.before)
+            || r.before
+                .trim_end()
+                .trim_end_matches([':', '\u{ff1a}', '-'])
+                .trim_end()
+                .ends_with("比例");
+        if !one(r.left) && !one(r.right.as_ref()) {
+            if directly_tagged || (allow_enlargement && r.comma_listed) {
+                unresolved = true;
             }
+            continue;
+        }
+        let parse_pos = |side: &str| side.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0);
+        let vote = if r.fragment {
+            None
+        } else if r.left == "1" {
+            let right: &str = &r.right;
+            parse_pos(right).map(|n| (n, PREFERRED_SCALE_DENOMS.contains(&n)))
+        } else if allow_enlargement {
+            parse_pos(r.left).map(|n| (n.recip(), PREFERRED_SCALE_DENOMS.contains(&n)))
+        } else {
+            continue;
+        };
+        match vote {
+            Some((ratio, votable)) => out.push(RatioVote { ratio, votable, sheet: r.sheet }),
+            None => unresolved = true,
         }
     }
 
@@ -274,11 +321,116 @@ fn extract_printed_scale_ratios(raw: &str, out: &mut Vec<f64>) {
                 .iter()
                 .find(|&&p| (denom - p).abs() / p <= 1e-4)
             {
-                out.push(snapped);
+                out.push(RatioVote {
+                    ratio: snapped,
+                    votable: true,
+                    sheet: scale_lex::SheetQualifier::Absent,
+                });
             } else {
-                out.push(denom);
+                out.push(RatioVote {
+                    ratio: denom,
+                    votable: true,
+                    sheet: scale_lex::SheetQualifier::Absent,
+                });
             }
         }
+    }
+    unresolved
+}
+
+/// What one line's sheet-bound alternatives left to vote on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SheetChoice {
+    /// Every vote went out: the line has no alternatives, or the page picked one of them.
+    Voted,
+    /// The alternatives agree, but the page is none of their sheets or its size is unknown.
+    Unbound,
+    /// The alternatives contradict each other (`1:100 @ A1 / 1:50 @ A3`).
+    Conflict,
+}
+
+/// ISO 216 dimensional tolerance (mm) for trimmed A-series paper sizes:
+/// ±1.5 mm up to 150 mm, ±2.0 mm above 150 mm up to 600 mm, ±3.0 mm above 600 mm.
+fn iso_216_tol_mm(dim_mm: f64) -> f64 {
+    if dim_mm <= 150.0 {
+        1.5
+    } else if dim_mm <= 600.0 {
+        2.0
+    } else {
+        3.0
+    }
+}
+
+/// ISO A size of a page in either orientation within ISO 216 tolerances.
+fn iso_a_sheet(width_mm: f64, height_mm: f64) -> Option<u8> {
+    let (short, long) = (width_mm.min(height_mm), width_mm.max(height_mm));
+    let i = ISO_A_SHEETS_MM.iter().position(|&(s, l)| {
+        (short - s).abs() <= iso_216_tol_mm(s) && (long - l).abs() <= iso_216_tol_mm(l)
+    })?;
+    u8::try_from(i).ok()
+}
+
+/// `SCALE 1:100 @ A1` and `SCALE 1:100 @ A1 / 1:200 @ A3` bind each ratio to its named ISO 216
+/// sheet size. An unsupported sheet qualifier (`@ A5`, `@ A10`, `@ A1X`) abstains rather than
+/// falling through as a free vote. Multiple sheet-bound votes must describe the same real-world
+/// long side within ISO 216 dimensional tolerance intervals before preferred-list filtering is
+/// applied to the vote selected for the current page.
+fn choose_sheet_votes(
+    votes: Vec<RatioVote>,
+    sheet_mm: Option<(f64, f64)>,
+    out: &mut Vec<f64>,
+) -> SheetChoice {
+    use scale_lex::SheetQualifier;
+    let mut free_unvotable = false;
+    let mut has_unsupported = false;
+    let mut bound: Vec<(RatioVote, u8)> = Vec::new();
+    for v in votes {
+        match v.sheet {
+            SheetQualifier::Absent => {
+                if v.votable {
+                    out.push(v.ratio);
+                } else {
+                    free_unvotable = true;
+                }
+            }
+            SheetQualifier::Known(size) => bound.push((v, size)),
+            SheetQualifier::Unsupported => has_unsupported = true,
+        }
+    }
+    if has_unsupported {
+        return SheetChoice::Unbound;
+    }
+    if bound.is_empty() {
+        return if free_unvotable {
+            SheetChoice::Unbound
+        } else {
+            SheetChoice::Voted
+        };
+    }
+    let mut lo = f64::NEG_INFINITY;
+    let mut hi = f64::INFINITY;
+    for &(ref v, size) in &bound {
+        let Some(&(_, long)) = ISO_A_SHEETS_MM.get(usize::from(size)) else {
+            return SheetChoice::Unbound;
+        };
+        let tol = iso_216_tol_mm(long);
+        lo = lo.max(v.ratio * (long - tol));
+        hi = hi.min(v.ratio * (long + tol));
+    }
+    if lo > hi {
+        return SheetChoice::Conflict;
+    }
+    let page = sheet_mm.and_then(|(w, h)| iso_a_sheet(w, h));
+    match bound.iter().find(|&&(_, size)| page == Some(size)) {
+        Some((v, _)) if v.votable => {
+            out.push(v.ratio);
+            if free_unvotable {
+                SheetChoice::Unbound
+            } else {
+                SheetChoice::Voted
+            }
+        }
+        _ => SheetChoice::Unbound,
     }
 }
 
@@ -1179,11 +1331,22 @@ pub struct PdfScaleResolution {
 /// Resolve the physical scale ratio (`1:N`, real-world mm per paper mm) of a vector PDF sheet
 /// using the exact same graphic-scale-bar, NTS abstention, and printed-ratio primitives as DWG/DXF.
 pub fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleResolution {
+    resolve_pdf_paper_scale_on_sheet(texts, None)
+}
+
+/// [`resolve_pdf_paper_scale`] on a page of known size `(width_mm, height_mm)`, which picks the
+/// ratio of sheet-bound alternatives such as `SCALE 1:100 @ A1 / 1:200 @ A3`.
+pub fn resolve_pdf_paper_scale_on_sheet(
+    texts: &[PdfScaleText<'_>],
+    sheet_mm: Option<(f64, f64)>,
+) -> PdfScaleResolution {
     let mut is_nts = false;
     let mut ticks: Vec<ScaleTickToken> = Vec::new();
     let mut unit_tokens: Vec<StandaloneUnitToken> = Vec::new();
     let mut tagged_ratios: Vec<f64> = Vec::new();
-    let mut all_ratios: Vec<f64> = Vec::new();
+    let mut untagged_ratios: Vec<f64> = Vec::new();
+    let mut tagged_unresolved = false;
+    let mut sheet_conflict = false;
 
     for t in texts {
         let s = t.text.trim();
@@ -1208,13 +1371,14 @@ pub fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleResolution
                 cy: t.cy_mm,
             });
         }
-        let before = all_ratios.len();
-        extract_printed_scale_ratios(s, &mut all_ratios);
-        if all_ratios.len() > before {
-            let lower = s.to_ascii_lowercase();
-            if lower.contains("scale") || s.contains("比例") {
-                tagged_ratios.extend_from_slice(&all_ratios[before..]);
-            }
+        let tagged = scale_lex::has_scale_tag(s) || s.contains("比例");
+        let mut votes = Vec::new();
+        let unvotable = printed_ratio_votes(s, tagged, &mut votes);
+        let out = if tagged { &mut tagged_ratios } else { &mut untagged_ratios };
+        let choice = choose_sheet_votes(votes, sheet_mm, out);
+        if tagged {
+            tagged_unresolved |= unvotable || choice == SheetChoice::Unbound;
+            sheet_conflict |= choice == SheetChoice::Conflict;
         }
     }
 
@@ -1259,14 +1423,32 @@ pub fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleResolution
             None
         }
     };
-    let untagged_drawing_ratios: Vec<f64> = all_ratios
-        .iter()
-        .copied()
-        .filter(|&r| r > 5.0)
-        .collect();
-    if let Some(r) =
-        pick_consensus(&tagged_ratios).or_else(|| pick_consensus(&untagged_drawing_ratios))
-    {
+    // Never let the slope filter remove one side of an explicit conflict. In particular
+    // 1:100 + 1:5 and 20:1 + an imperial 1:48 sheet must not scale the whole page, and neither
+    // may a tagged ratio that cannot vote (`SCALE 1:37`, `SCALE 1/2:1`) be outvoted silently.
+    untagged_ratios.retain(|&r| r > 5.0);
+    let multi_scale = PdfScaleResolution {
+        ratio: None,
+        is_nts: false,
+        source: "multi_scale_pdf_uncalibrated",
+    };
+    if sheet_conflict {
+        return multi_scale;
+    }
+    let ratio = if tagged_unresolved {
+        if !tagged_ratios.is_empty() || !untagged_ratios.is_empty() {
+            return multi_scale;
+        }
+        None
+    } else if tagged_ratios.is_empty() {
+        pick_consensus(&untagged_ratios)
+    } else {
+        let Some(agreed) = pick_consensus(&tagged_ratios) else {
+            return multi_scale;
+        };
+        Some(agreed)
+    };
+    if let Some(r) = ratio {
         return PdfScaleResolution {
             ratio: Some(r),
             is_nts: false,
@@ -1751,6 +1933,209 @@ mod tests {
         assert_eq!(resolve_pdf_paper_scale(&slope_texts).ratio, None);
         let tagged_1to1 = [PdfScaleText { text: "SCALE 1:1", cx_mm: 50.0, cy_mm: 50.0, height_mm: 2.5 }];
         assert_eq!(resolve_pdf_paper_scale(&tagged_1to1).ratio, Some(1.0));
+    }
+
+    #[test]
+    fn pdf_scale_tag_needs_word_boundary_and_unvotable_tagged_ratios_conflict() {
+        let resolve = |lines: &[&str]| {
+            let texts: Vec<PdfScaleText<'_>> = lines
+                .iter()
+                .map(|&text| PdfScaleText { text, cx_mm: 50.0, cy_mm: 50.0, height_mm: 2.5 })
+                .collect();
+            let r = resolve_pdf_paper_scale(&texts);
+            (r.ratio, r.source)
+        };
+        let multi = (None, "multi_scale_pdf_uncalibrated");
+        let none = (None, "uncalibrated");
+        // Tag keyword: a whole word, case-insensitive, may run straight into digits or a colon.
+        assert!(scale_lex::has_scale_tag("Scale: 1:50"));
+        assert!(scale_lex::has_scale_tag("SCALE1:100"));
+        for text in ["GRAYSCALE 20:1", "UPSCALE 2:1", "SCALED 2:1", "SCALES_A 2:1", "GREYSCALE"] {
+            assert!(!scale_lex::has_scale_tag(text), "{text}");
+            assert_eq!(resolve(&[text]), none, "{text}");
+        }
+        // Words that only contain `scale` keep bare 1:N text on the untagged path.
+        assert_eq!(resolve(&["GRAYSCALE 20:1", "1:100"]), (Some(100.0), "printed_scale"));
+        // Fraction / decimal / chained fragments never vote, and on a tagged line they block
+        // calibration from any other vote instead of being skipped.
+        for text in ["SCALE 1/2:1", "SCALE 1:2/3", "SCALE 2.5:1", "SCALE 20:1:50", "SCALE 1:37"] {
+            assert_eq!(resolve(&[text]), none, "{text}");
+            assert_eq!(resolve(&[text, "1:100"]), multi, "{text} + untagged 1:100");
+            assert_eq!(resolve(&[text, "SCALE 1:100"]), multi, "{text} + SCALE 1:100");
+        }
+        assert_eq!(resolve(&["SCALE 1:100 1/2:1"]), multi);
+        assert_eq!(resolve(&["SCALE 1:100", "SCALE 3:1"]), multi);
+        assert_eq!(resolve(&["SCALE 1:50, 1:100"]), multi);
+        // Legitimate tagged scales still calibrate.
+        assert_eq!(resolve(&["SCALE1:100"]), (Some(100.0), "printed_scale"));
+        assert_eq!(resolve(&["SCALE:1:50"]), (Some(50.0), "printed_scale"));
+        assert_eq!(resolve(&["比例 1：100"]), (Some(100.0), "printed_scale"));
+        assert_eq!(resolve(&["图纸比例 5:1"]), (Some(0.2), "printed_scale"));
+        let a1_timestamp = [PdfScaleText {
+            text: "SCALE 1:50 @ A1 12:30",
+            cx_mm: 50.0,
+            cy_mm: 50.0,
+            height_mm: 2.5,
+        }];
+        assert_eq!(resolve_pdf_paper_scale_on_sheet(&a1_timestamp, Some((841.0, 594.0))).ratio, Some(50.0));
+        assert_eq!(resolve(&["SCALE 1:50 @ A1 12:30"]), none);
+        // DWG/DXF bare-ratio extraction ignores the same fragments.
+        let mut ratios = Vec::new();
+        extract_printed_scale_ratios("1:100 1/2:1 1:2/3 GRAYSCALE 20:1", &mut ratios);
+        assert_eq!(ratios, vec![100.0]);
+    }
+
+    #[test]
+    fn pdf_sheet_bound_alternatives_thousands_groups_and_hyphenated_labels() {
+        let resolve = |lines: &[&str], sheet: Option<(f64, f64)>| {
+            let texts: Vec<PdfScaleText<'_>> = lines
+                .iter()
+                .map(|&text| PdfScaleText { text, cx_mm: 50.0, cy_mm: 50.0, height_mm: 2.5 })
+                .collect();
+            let r = resolve_pdf_paper_scale_on_sheet(&texts, sheet);
+            (r.ratio, r.source)
+        };
+        let printed = |ratio: f64| (Some(ratio), "printed_scale");
+        let multi = (None, "multi_scale_pdf_uncalibrated");
+        let none = (None, "uncalibrated");
+        let (a1, a3, a4) = (Some((841.0, 594.0)), Some((297.0, 420.0)), Some((210.0, 297.0)));
+        // One drawing listed per plot size: the page picks its own ratio, whatever the spacing.
+        for line in [
+            "SCALE 1:100 @ A1 / 1:200 @ A3",
+            "SCALE 1:100 @A1/1:200 @A3",
+            "比例 1:100@A1 1:200@A3",
+            "1:100 @ A1 / 1:200 @ A3",
+        ] {
+            assert_eq!(resolve(&[line], a1), printed(100.0), "{line} on A1");
+            assert_eq!(resolve(&[line], a3), printed(200.0), "{line} on A3");
+        }
+        // The picked ratio still has to agree with every other tagged vote.
+        let tagged = "SCALE 1:100 @ A1 / 1:200 @ A3";
+        assert_eq!(resolve(&[tagged, "SCALE 1:100"], a1), printed(100.0));
+        assert_eq!(resolve(&[tagged, "SCALE 1:100"], a3), multi);
+        // A page that is none of the listed sheets, or of unknown size, cannot pick one.
+        assert_eq!(resolve(&[tagged], a4), none);
+        assert_eq!(resolve(&[tagged], None), none);
+        assert_eq!(resolve(&[tagged, "SCALE 1:100"], None), multi);
+        let no_page = [PdfScaleText { text: tagged, cx_mm: 0.0, cy_mm: 0.0, height_mm: 2.5 }];
+        assert_eq!(resolve_pdf_paper_scale(&no_page).source, "uncalibrated");
+        // Alternatives that describe different drawings contradict each other.
+        assert_eq!(resolve(&["SCALE 1:100 @ A1 / 1:50 @ A3"], a1), multi);
+        assert_eq!(resolve(&["SCALE 1:100 @ A1 / 1:50 @ A3"], None), multi);
+        // A single sheet-bound ratio still binds to its named sheet and never votes on another
+        // or unknown page size; drawing-text evidence keeps every vote.
+        assert_eq!(resolve(&["SCALE 1:50 @ A1"], a1), printed(50.0));
+        assert_eq!(resolve(&["SCALE 1:100 @ A1"], a3), none);
+        assert_eq!(resolve(&["SCALE 1:100 @ A1"], None), none);
+        assert_eq!(resolve(&["SCALE 1:100 @ A1", "SCALE 1:100"], a3), multi);
+        let mut ratios = Vec::new();
+        extract_printed_scale_ratios("1:100 @A1/1:200 @A3", &mut ratios);
+        assert_eq!(ratios, vec![100.0, 200.0]);
+        // Non-unit ratios directly tagged by SCALE/比例 or inside a tagged comma list conflict
+        // instead of being skipped; a dot between digits is never treated as a list separator.
+        assert_eq!(resolve(&["SCALE 1:100 SCALE 20:10"], None), multi);
+        assert_eq!(resolve(&["SCALE 20:10"], None), none);
+        assert_eq!(resolve(&["SCALE 1:100 SCALE 2:1"], None), multi);
+        assert_eq!(resolve(&["比例 1:100 比例 20:10"], None), multi);
+        assert_eq!(resolve(&["SCALE 1:50,20:10"], None), multi);
+        assert_eq!(resolve(&["SCALE 1:50, 20:10"], None), multi);
+        assert_eq!(resolve(&["SCALE 1:50.20:10"], None), none);
+        // Unsupported sheet qualifiers abstain instead of degrading into free votes.
+        for line in [
+            "SCALE 1:100 @ A5",
+            "SCALE 1:100 @ A10",
+            "SCALE 1:100 @ A1X",
+            "SCALE 1:100 @ A1.5",
+            "SCALE 1:100 @ A1..5",
+            "SCALE 1:100 @ A1+",
+            "SCALE 1:100 @ A1-ext",
+            "SCALE 1:100 @ Letter",
+        ] {
+            assert_eq!(resolve(&[line], a1), none, "{line}");
+            assert_eq!(resolve(&[line, "SCALE 1:100"], a1), multi, "{line} + 1:100");
+        }
+        assert_eq!(resolve(&["SCALE 1:100 @ A1."], a1), printed(100.0));
+        // Deferred preferred-list check: A1×100 [83800, 84400] overlaps A2×141 [83472, 84036].
+        let a2 = Some((420.0, 594.0));
+        assert_eq!(resolve(&["SCALE 1:100 @ A1 / 1:141 @ A2"], a1), printed(100.0));
+        assert_eq!(resolve(&["SCALE 1:100 @ A1 / 1:141 @ A2"], a2), none);
+        assert_eq!(resolve(&["SCALE 1:100 @ A1 / 1:141 @ A2"], a3), none);
+        // ISO 216 sheet tolerance rejects pages well outside standard tolerances (e.g. 1.5% off A1).
+        assert_eq!(iso_a_sheet(841.0, 594.0), Some(1));
+        assert_eq!(iso_a_sheet(854.0, 594.0), None);
+        assert_eq!(iso_a_sheet(420.16, 297.04), Some(3));
+        assert_eq!(resolve(&["SCALE 1:100 @ A1 / 1:50 @ A1"], a1), multi);
+
+        // ISO 80000-1 §7.2.1: thin/non-breaking spaces join thousands groups cleanly.
+        for line in [
+            "SCALE 1:1\u{202f}000",
+            "SCALE 1:1\u{a0}000",
+            "SCALE 1:1\u{2009}000",
+            "比例 1：1\u{a0}000",
+        ] {
+            assert_eq!(resolve(&[line], None), printed(1000.0), "{line}");
+        }
+        // ISO 80000-1 §7.2.2: both `.` and `,` are decimal markers across locales, so `1:2.500`
+        // and `1:1,000` abstain instead of guessing 2500/1000 or truncating to 1:1/1:2.
+        for line in [
+            "SCALE 1:2.500",
+            "SCALE 1:1,000",
+            "SCALE 1:1,5",
+            "SCALE 1:1,00",
+            "SCALE 1:1,0000",
+            "SCALE 1:1 000,000",
+            "SCALE 1,2:1",
+            "SCALE 1.2:1",
+            "SCALE 1,000:1",
+            "SCALE .5:1",
+            "SCALE ,5:1",
+        ] {
+            assert_eq!(resolve(&[line], None), none, "{line}");
+            assert_eq!(resolve(&[line, "SCALE 1:1000"], None), multi, "{line} + 1:1000");
+        }
+        assert_eq!(resolve(&["1:1,000"], None), none);
+        // An ordinary space also ends a ratio before the next number, so three digits after it
+        // read both ways (`1:1 250` is `1:1` or `1:1250`, `1:50 100` is `1:50` or `50100`).
+        // The ratio cannot vote, and on a tagged line it blocks every other vote.
+        for line in ["SCALE 1:1 000", "SCALE 1:1 250", "SCALE 1:50 100", "比例 1：1 000", "SCALE 1:1 250 @ A1"] {
+            assert_eq!(resolve(&[line], None), none, "{line}");
+            assert_eq!(resolve(&[line, "SCALE 1:1250"], None), multi, "{line} + 1:1250");
+            assert_eq!(resolve(&[line, "1:100"], None), multi, "{line} + untagged 1:100");
+        }
+        // Digits that are no three-digit number of their own leave the ratio alone.
+        for line in ["SCALE 1:100 250mm", "SCALE 1:100 2F PLAN", "SCALE 1:100 2000", "SCALE 1:100 12:30"] {
+            assert_eq!(resolve(&[line], None), printed(100.0), "{line}");
+        }
+        // Three digits that open the next ratio are not a group, nor is a comma-separated list.
+        assert_eq!(resolve(&["SCALE 1:5 100:1"], None), multi);
+        assert_eq!(resolve(&["SCALE 1:50, 1:50"], None), printed(50.0));
+        assert_eq!(resolve(&["SCALE 1:50,1:50"], None), printed(50.0));
+        assert_eq!(resolve(&["SCALE,1:50"], None), printed(50.0));
+        assert_eq!(resolve(&["No.1:50"], None), printed(50.0));
+        let mut ratios = Vec::new();
+        extract_printed_scale_ratios("1:1\u{a0}000 1:1,000 1:1 000 1:2.500 1:1 250", &mut ratios);
+        assert_eq!(ratios, vec![1000.0]);
+
+        // Full-width digits are recognised as a ratio that cannot vote: a tagged `比例 １:１００`
+        // abstains and blocks other votes instead of being skipped silently.
+        for line in ["比例 １:１００", "比例 １：１００", "SCALE 1:１００", "SCALE １:100", "比例 １２:３０"] {
+            assert_eq!(resolve(&[line], None), none, "{line}");
+            assert_eq!(resolve(&[line, "1:100"], None), multi, "{line} + untagged 1:100");
+        }
+        let mut ratios = Vec::new();
+        extract_printed_scale_ratios("１:１００ 1:50", &mut ratios);
+        assert_eq!(ratios, vec![50.0]);
+
+        // A hyphen after a letter joins a label; after a digit or on its own it is a sign.
+        let mut ratios = Vec::new();
+        extract_printed_scale_ratios("DETAIL A-1:50", &mut ratios);
+        extract_printed_scale_ratios("SECTION b-1:20", &mut ratios);
+        assert_eq!(ratios, vec![50.0, 20.0]);
+        assert_eq!(resolve(&["SCALE-1:50"], None), printed(50.0));
+        assert_eq!(resolve(&["DETAIL A-1:50 SCALE"], None), printed(50.0));
+        for line in ["SCALE -1:50", "SCALE 2-1:50", "SCALE +1:50"] {
+            assert_eq!(resolve(&[line], None), none, "{line}");
+        }
     }
 
     #[test]
