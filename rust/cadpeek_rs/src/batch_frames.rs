@@ -82,6 +82,8 @@ pub struct FrameInfo {
     pub design_notes: Vec<DesignNoteBlock>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub design_note_indices: Vec<usize>,
+    #[serde(flatten)]
+    pub design_note_counts: DesignNoteCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferred_scale: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -92,6 +94,35 @@ pub struct FrameInfo {
     pub total_sub_views_detected: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_block: Option<TitleBlockInfo>,
+}
+
+/// A frame's own note and index counts before any output cap, so a `--fields frames`
+/// reader can tell a short list from a cut one. Detection records the totals, so every
+/// consumer of [`FramesOutput`] (CLI, MCP, PyO3, in-process) reports the same counts;
+/// the inspect output cap only sets the `*_truncated` flags.
+#[derive(Serialize, Clone, Default)]
+pub struct DesignNoteCounts {
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub design_notes_total: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub design_notes_truncated: bool,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub design_note_indices_total: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub design_note_indices_truncated: bool,
+}
+
+impl DesignNoteCounts {
+    /// Totals of a frame's lists as detected, with nothing cut yet. Every `FrameInfo`
+    /// constructor records them, so no consumer (detection, the smart-bbox fallback,
+    /// split-frame export) can publish a list without its total.
+    fn uncapped(notes: &[DesignNoteBlock], indices: &[usize]) -> Self {
+        Self {
+            design_notes_total: notes.len(),
+            design_note_indices_total: indices.len(),
+            ..Self::default()
+        }
+    }
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -2605,6 +2636,7 @@ pub fn detect_frames_from_loaded(
         let _ = (&frame_dims, &excl);
         let cand_bbox = cand.bbox;
         let (bbox, width, height) = published_frame_geometry(cand.bbox);
+        let design_note_counts = DesignNoteCounts::uncapped(&frame_notes, &design_note_indices);
         let frame_info = FrameInfo {
             index: 0,
             bbox,
@@ -2628,6 +2660,7 @@ pub fn detect_frames_from_loaded(
             table_indices,
             design_notes: frame_notes,
             design_note_indices,
+            design_note_counts,
             inferred_scale: frame_inferred_scale,
             sub_views: Vec::new(),
             sub_views_truncated: false,
@@ -2883,6 +2916,8 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
     let fallback_table_indices: Vec<usize> =
         (0..(inspect.native_tables.len() + inspect.grid_tables.len())).collect();
     let fallback_note_indices: Vec<usize> = (0..inspect.design_notes.len()).collect();
+    let fallback_note_counts =
+        DesignNoteCounts::uncapped(&inspect.design_notes, &fallback_note_indices);
     let dim_refs: Vec<&DimItem> = inspect.dims.iter().collect();
     let fallback_scale = infer_subview_scale(&dim_refs);
     let mut table_titles: Vec<String> = inspect
@@ -2935,6 +2970,7 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
             table_indices: fallback_table_indices,
             design_notes: inspect.design_notes.clone(),
             design_note_indices: fallback_note_indices,
+            design_note_counts: fallback_note_counts,
             inferred_scale: fallback_scale,
             sub_views: sv_res.sub_views,
             sub_views_truncated: sv_res.truncated,
