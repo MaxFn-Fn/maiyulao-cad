@@ -560,10 +560,10 @@ pub fn detect_ucs_deg(
             return;
         }
         let eff_layer = cad_kernel::effective_child_layer(&e.common().layer, parent_layer, depth);
-        if !crate::doc_loader::get_ascii_ci(layer_states, eff_layer)
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-        {
+        // An insert on a layer that is off still shows its children on visible layers (#1452).
+        if crate::doc_loader::get_ascii_ci(layer_states, eff_layer).is_some_and(|ls| {
+            !ls.visible && (!cad_kernel::is_insert(e) || cad_kernel::expander::layer_blocks_container(ls))
+        }) {
             return;
         }
         match e {
@@ -1627,31 +1627,6 @@ pub fn effective_xref_layer_states(
         }
     }
     merged
-}
-
-// Layer zero / empty layer inherits the already-visible INSERT layer inside a block definition
-// via canonical `cad_kernel::effective_child_layer`.
-pub fn child_visible_with_layers(
-    doc: &CadDocument,
-    common: &acadrust::entities::EntityCommon,
-    layer_states: Option<&HashMap<String, LayerState>>,
-) -> bool {
-    const VISIBLE_PARENT_SENTINEL: &str = "\x00__visible_parent__";
-    if common.invisible {
-        return false;
-    }
-    let eff = cad_kernel::effective_child_layer(&common.layer, VISIBLE_PARENT_SENTINEL, 1);
-    if eff == VISIBLE_PARENT_SENTINEL {
-        return true;
-    }
-    if let Some(ls_map) = layer_states {
-        return crate::doc_loader::get_ascii_ci(ls_map, eff)
-            .map(|ls| ls.visible)
-            .unwrap_or(true);
-    }
-    doc.layers
-        .get(eff)
-        .is_none_or(|ly| ly.is_visible() && !ly.is_frozen() && !ly.is_off())
 }
 
 /// How a block child shows when its placing `INSERT` hands an OFF layer to layer-`"0"`
@@ -3209,8 +3184,8 @@ pub fn exact_insert_bbox_mat4_with_clips(
     if overflowed {
         return ExactInsertBbox::Fallback;
     }
-
-    // Attached ATTRIB coordinates already live in the parent frame.
+    // Attached ATTRIB coordinates already live in the parent frame; their layer follows the
+    // block-child rule, so layer "0" inherits an off insert layer via `ins_off` (#1452).
     for att in &ins.attributes {
         if !attrib_display_visible(att, doc.header.attribute_visibility)
             || block_child_shown(doc, &att.common, false, layer_states, ins_off).is_none()
@@ -3539,6 +3514,57 @@ mod leaf_bbox_tests {
     }
 
     #[test]
+    fn exact_insert_attached_attributes_follow_block_child_layers_1452() {
+        use acadrust::entities::{AttributeEntity, Insert};
+        use acadrust::tables::Layer;
+        // Placed by an owner that hands an off layer down (`parent_off`), a layer-"0" insert and its
+        // layer-"0" ATTRIB inherit that layer and drop out, while one on its own visible layer still
+        // reaches the bounds.
+        for (att_layer, parent_off, shown) in [
+            ("0", false, true),
+            ("0", true, false),
+            ("", true, false),
+            ("ON", true, true),
+            ("OFF", false, false),
+        ] {
+            let mut doc = CadDocument::new();
+            for name in ["ON", "OFF"] {
+                let mut layer = Layer::new(name);
+                layer.flags.off = name == "OFF";
+                doc.layers.add(layer).unwrap();
+            }
+            let mut line = Line::from_coords(10.0, 10.0, 0.0, 20.0, 20.0, 0.0);
+            line.common.layer = "ON".to_owned();
+            let line = doc.add_entity(EntityType::Line(line)).unwrap();
+            let mut br = BlockRecord::new("STAMP");
+            br.entity_handles.push(line);
+            doc.block_records.add(br).unwrap();
+            let mut ins = Insert::new("STAMP", Vector3::ZERO);
+            let mut att = AttributeEntity::new("REF".into(), "C34".into());
+            att.insertion_point = Vector3::new(50.0, 50.0, 0.0);
+            att.height = 2.5;
+            att.common.layer = att_layer.to_owned();
+            ins.attributes.push(att);
+            let layers = build_layer_states(&doc);
+            let mut budget = 8;
+            let exact = exact_insert_bbox_mat4_with_clips(
+                &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
+                &[], &mut Vec::new(), &mut budget, 0, parent_off,
+            );
+            let tag = format!("layer={att_layer:?} parent_off={parent_off}");
+            let ExactInsertBbox::Computed(Some((x0, y0, x1, y1))) = exact else {
+                panic!("{tag}: {exact:?}");
+            };
+            assert_eq!((x0, y0), (10.0, 10.0), "{tag}");
+            if shown {
+                assert!(x1 > 50.0 && y1 >= 52.5 - 1e-9, "{tag}: {x1} {y1}");
+            } else {
+                assert_eq!((x1, y1), (20.0, 20.0), "{tag}");
+            }
+        }
+    }
+
+    #[test]
     fn block_member_layout_limit_survives_constant_attdef_bounds() {
         use acadrust::entities::{AttributeDefinition, Insert, MText};
         let styled = |runs: usize| {
@@ -3714,6 +3740,145 @@ mod leaf_bbox_tests {
         assert!((bb.1 - 200_000.0).abs() < 1e-9, "ymin pulled toward origin: {bb:?}");
         assert!((bb.2 - 500_120.0).abs() < 1e-9);
         assert!((bb.3 - 200_080.0).abs() < 1e-9);
+    }
+
+    /// Visible PARENT holding an ON line and MARK placed on `inner`; MARK holds a far layer-0
+    /// line and an ON line (#1452). An off `inner` hides only what inherits it, a frozen one
+    /// hides the whole reference, so every bounds path agrees with the drawn lines.
+    fn nested_hidden_insert_doc(inner_frozen: bool, parent_line: bool) -> CadDocument {
+        use acadrust::entities::Insert;
+        use acadrust::tables::Layer;
+        let mut doc = CadDocument::new();
+        for name in ["ON", "INNER"] {
+            let mut layer = Layer::new(name);
+            layer.flags.off = name == "INNER" && !inner_frozen;
+            layer.flags.frozen = name == "INNER" && inner_frozen;
+            doc.layers.add(layer).expect("add layer");
+        }
+        let line = |x0: f64, y0: f64, x1: f64, y1: f64, layer: &str| {
+            let mut l = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            l.common.layer = layer.to_owned();
+            EntityType::Line(l)
+        };
+        let mut mark = BlockRecord::new("MARK");
+        for e in [line(-50_000.0, 0.0, -50_000.0, 100.0, "0"), line(0.0, 0.0, 900.0, 300.0, "ON")] {
+            mark.entity_handles.push(doc.add_entity(e).expect("add mark line"));
+        }
+        doc.block_records.add(mark).expect("add MARK");
+        let mut parent = BlockRecord::new("PARENT");
+        if parent_line {
+            let h = doc.add_entity(line(0.0, 0.0, 1000.0, 1000.0, "ON")).expect("add parent line");
+            parent.entity_handles.push(h);
+        }
+        let mut inner = Insert::new("MARK", Vector3::new(2000.0, 0.0, 0.0));
+        inner.common.layer = "INNER".to_owned();
+        parent.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("add inner insert"));
+        doc.block_records.add(parent).expect("add PARENT");
+        doc
+    }
+
+    #[test]
+    fn block_bounds_keep_visible_children_of_inserts_on_off_layers_1452() {
+        use acadrust::entities::Insert;
+        let cases = [
+            (false, true, Some((0.0, 0.0, 2900.0, 1000.0))),
+            (false, false, Some((2000.0, 0.0, 2900.0, 300.0))),
+            (true, true, Some((0.0, 0.0, 1000.0, 1000.0))),
+            (true, false, None),
+        ];
+        for (frozen, parent_line, expected) in cases {
+            let doc = nested_hidden_insert_doc(frozen, parent_line);
+            let layer_states = build_layer_states(&doc);
+            let label = format!("frozen={frozen} parent_line={parent_line}");
+            assert_eq!(compute_block_bboxes(&doc, &layer_states).get("PARENT").copied(), expected, "{label}");
+
+            let mut top = Insert::new("PARENT", Vector3::new(0.0, 0.0, 0.0));
+            top.common.layer = "ON".to_owned();
+            let exact = exact_insert_bbox_mat4_with_clips(
+                &doc,
+                &top,
+                &crate::transform::Mat4::IDENTITY,
+                Some(&layer_states),
+                None,
+                &[],
+                &mut Vec::new(),
+                &mut 2048,
+                0,
+                false,
+            );
+            assert_eq!(exact, ExactInsertBbox::Computed(expected), "{label}");
+
+            let mut boxes = Vec::new();
+            expand_insert_boxes_for_smart_bbox(&doc, &top, &layer_states, 1.0, 0.0, false, 0, &mut boxes);
+            let union = boxes.iter().copied().reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)));
+            assert_eq!(union, expected, "{label}");
+        }
+    }
+
+    /// Layer "0" inside a reference on an off layer resolves to that layer, while an explicit
+    /// layer keeps its own state; an insert stays expandable unless its layer is frozen.
+    #[test]
+    fn block_child_shown_follows_autocad_inheritance_1452() {
+        let doc = nested_hidden_insert_doc(false, true);
+        let ls = build_layer_states(&doc);
+        let common = |layer: &str| {
+            let mut l = Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+            l.common.layer = layer.to_owned();
+            l.common
+        };
+        let effect = |layer: &str, container: bool, parent_off: bool| {
+            block_child_shown(&doc, &common(layer), container, Some(&ls), parent_off)
+        };
+        assert_eq!(effect("ON", false, true), Some(false));
+        assert_eq!(effect("0", false, false), Some(false));
+        assert_eq!(effect("0", false, true), None);
+        assert_eq!(effect("0", true, true), Some(true));
+        assert_eq!(effect("INNER", false, false), None);
+        assert_eq!(effect("INNER", true, false), Some(true));
+        assert_eq!(effect("ON", true, true), Some(false));
+        let frozen = nested_hidden_insert_doc(true, true);
+        let fls = build_layer_states(&frozen);
+        assert_eq!(block_child_shown(&frozen, &common("INNER"), true, Some(&fls), false), None);
+        // Without a layer table the document's own layer flags decide the same way.
+        assert_eq!(block_child_shown(&doc, &common("INNER"), true, None, false), Some(true));
+        assert_eq!(block_child_shown(&frozen, &common("INNER"), true, None, false), None);
+    }
+
+    /// UCS votes come from the text an insert on an off layer still draws (#1452): its text on a
+    /// visible layer votes, its layer-0 text inherits the off layer and does not, and a frozen
+    /// layer hides the whole reference.
+    #[test]
+    fn detect_ucs_counts_visible_text_inside_inserts_on_off_layers_1452() {
+        use acadrust::entities::{Insert, Text};
+        use acadrust::tables::Layer;
+        let ucs = |inner_off: bool, inner_frozen: bool| {
+            let mut doc = CadDocument::new();
+            let a = 30_f64.to_radians();
+            doc.header.model_space_ucs_x_axis = Vector3::new(a.cos(), a.sin(), 0.0);
+            for name in ["ON", "INNER"] {
+                let mut layer = Layer::new(name);
+                layer.flags.off = name == "INNER" && inner_off;
+                layer.flags.frozen = name == "INNER" && inner_frozen;
+                doc.layers.add(layer).expect("add layer");
+            }
+            // Three ON texts along the UCS, outvoted by four layer-0 texts at 0 deg when shown.
+            let texts = [("ON", a), ("ON", a), ("ON", a), ("0", 0.0), ("0", 0.0), ("0", 0.0), ("0", 0.0)];
+            let mut notes = BlockRecord::new("NOTES");
+            for (i, (layer, rotation)) in texts.into_iter().enumerate() {
+                let mut t = Text::with_value("A", Vector3::new(i as f64 * 10.0, 0.0, 0.0)).with_height(1.0);
+                t.rotation = rotation;
+                t.common.layer = layer.to_owned();
+                notes.entity_handles.push(doc.add_entity(EntityType::Text(t)).expect("add text"));
+            }
+            doc.block_records.add(notes).expect("add NOTES");
+            let mut ins = Insert::new("NOTES", Vector3::new(0.0, 0.0, 0.0));
+            ins.common.layer = "INNER".to_owned();
+            let ins = EntityType::Insert(ins);
+            detect_ucs_deg(&doc, "Model", &[&ins], &build_layer_states(&doc))
+        };
+        assert_eq!(ucs(true, false), 30.0, "off: only the ON-layer texts vote");
+        assert_eq!(ucs(false, false), 0.0, "visible: the layer-0 texts outvote the UCS");
+        assert_eq!(ucs(false, true), 0.0, "frozen: no text votes");
     }
 
     #[test]
