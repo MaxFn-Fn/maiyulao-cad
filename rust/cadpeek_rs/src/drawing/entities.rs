@@ -3,7 +3,7 @@ use super::{
 };
 use crate::expander::{insert_entity, resolve_block_record};
 use acadrust::{
-    entities::multileader::{MultiLeader, TextAlignmentType, TextAttachmentPointType},
+    entities::multileader::{MultiLeader, TextAlignmentType, TextAttachmentPointType, TextAttachmentType},
     tables::BlockRecord, CadDocument, EntityType, Handle, LwPolyline, Vector2, Vector3,
 };
 
@@ -40,10 +40,19 @@ fn text_beside_lines(ml: &mut MultiLeader, on_left: bool) {
     };
     // AutoCAD draws the text from this corner. The builder leaves it at the center.
     (ml.text_attachment_point, ml.text_alignment) = (corner, align);
+    // The builder attaches the lines to the middle of the whole text. With more than one line,
+    // AutoCAD would put that middle at the lines and move the text down. The middle of the first
+    // line is where they end below, for one line as well, where both are the same place, as in
+    // AutoCAD's Standard style. So the place never depends on the first words, and `set` with
+    // `value` can give any new leader more lines or fewer.
+    let at = TextAttachmentType::MiddleOfTopLine;
+    (ml.text_left_attachment, ml.text_right_attachment) = (at, at);
+    (ml.context.text_left_attachment, ml.context.text_right_attachment) = (at, at);
     let c = &mut ml.context;
     (c.text_attachment_point, c.text_alignment) = (corner, align);
     c.landing_gap = c.text_height * TEXT_GAP;
-    // Attached at its middle, so the top of the text is half its height above the lines.
+    // Attached at the middle of its first line, so the top of the text is half the height of a
+    // line above the lines.
     let by = Vector3::new(side * c.landing_gap, c.text_height * 0.5, 0.);
     c.text_location = c.content_base_point + by;
     for root in &mut c.leader_roots {
@@ -674,17 +683,16 @@ pub(super) fn add_item(
             height,
             arrow_size,
         } => {
-            super::properties::check_text(&value)?;
-            if !(1..=32).contains(&points.len())
-                || points.contains(&at)
-                || value.contains(['\\', '{', '}'])
-            {
-                return Err("expected 1..32 tips and plain multileader text".into());
+            // The text is MTEXT content, so it takes the same plain text as `mtext`: a line break
+            // is written as `\P`, and `\`, `{`, `}` are escaped, as `set` with `value` does.
+            let content = encode_mtext_content(&value)?;
+            if !(1..=32).contains(&points.len()) || points.contains(&at) {
+                return Err("expected 1..32 tips apart from the text point".into());
             }
             // A line that ends inside the gap on the right does not reach a text on the right.
             let on_left = points.iter().all(|tip| tip[0] - at[0] > height * TEXT_GAP);
             let mut builder = acadrust::entities::MultiLeaderBuilder::new()
-                .text(&value, point(at))
+                .text(&content, point(at))
                 .text_height(positive(height, "height")?)
                 .arrowhead_size(positive(arrow_size.unwrap_or(height), "arrow_size")?)
                 .landing(false)

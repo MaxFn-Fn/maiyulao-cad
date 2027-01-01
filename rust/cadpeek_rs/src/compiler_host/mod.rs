@@ -3915,6 +3915,7 @@ return dec;
         let script = r#"
 const d = new cad.Drawing({ units: "mm" });
 d.mtext(10, 30, "Line 1\nLine 2 {x} C:\\tmp", { height: 3, width: 40 });
+d.multileader([[0, 0]], [60, 30], "Line 1\nLine 2 {x} C:\\tmp", { height: 3 });
 d.save("mtext.dxf");
 const doc = cad.open("mtext.dxf", { layout: "Model", auto_rotate: false });
 const dec = doc.decompile();
@@ -3924,6 +3925,10 @@ return dec.code;
         let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
         let code = out["result"].as_str().expect("decompiled code").to_owned();
         assert!(code.contains(r#"d.mtext(10, 30, "Line 1\nLine 2 {x} C:\\tmp", "#), "MTEXT must come back as written: {code}");
+        assert!(
+            code.contains(r#"d.multileader([[0, 0]], [60, 30], "Line 1\nLine 2 {x} C:\\tmp", "#),
+            "MULTILEADER must come back as written, like MTEXT (#1338): {code}"
+        );
         let replay = format!(
             "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
         );
@@ -4957,6 +4962,10 @@ return ins.map(i => ({ attrs: i.attrs, entries: i.attrib_entries || null }));
                 ])
                 .build();
             ml.context.leader_roots[0].connection_point = acadrust::Vector3::new(100.0, 50.0, 0.0);
+            // As AutoCAD stores a leader with more than one line: at the middle of the first.
+            let top = acadrust::entities::multileader::TextAttachmentType::MiddleOfTopLine;
+            (ml.text_left_attachment, ml.text_right_attachment) = (top, top);
+            (ml.context.text_left_attachment, ml.context.text_right_attachment) = (top, top);
             doc.add_entity(acadrust::EntityType::MultiLeader(Box::new(ml)))
                 .expect("add multileader");
 
@@ -4996,17 +5005,37 @@ return d;
         )
         .unwrap_or_else(|e| panic!("decompile failed: {e}"));
         let code = dec["result"]["code"].as_str().expect("code");
-        assert!(code.contains("MULTILEADER TEST 123"), "{code}");
+        // The `\P` line breaks come back as lines, not as spaces (#1338).
+        assert!(code.contains(r#""MULTILEADER\nTEST\n123""#), "{code}");
+        assert!(!code.contains("MULTILEADER TEST 123"), "{code}");
         assert_eq!(dec["result"]["loss_report"]["lossy"], json!(false), "{}", dec["result"]);
         let rep = eval_cad_script(
             &format!(
                 r#"{code}
-return d.save("mleader_spline_replay.dwg");"#
+return d.save("mleader_spline_replay.dxf");"#
             ),
             &opts,
         )
         .unwrap_or_else(|e| panic!("replay failed: {e}\nCODE:\n{code}"));
         assert_eq!(rep["result"]["ok"], json!(true), "{rep}");
+        let replayed = acadrust::DxfReader::from_file(dir.join("mleader_spline_replay.dxf"))
+            .expect("open replay")
+            .read()
+            .expect("read replay");
+        let texts: Vec<_> = replayed
+            .entities()
+            .filter_map(|e| match e {
+                acadrust::EntityType::MultiLeader(ml) => Some((
+                    ml.context.text_string.clone(),
+                    [ml.text_left_attachment, ml.text_right_attachment],
+                    [ml.context.text_left_attachment, ml.context.text_right_attachment],
+                )),
+                _ => None,
+            })
+            .collect();
+        // The replay keeps the lines and where the leader lines meet them, so "not lossy" holds.
+        let top = acadrust::entities::multileader::TextAttachmentType::MiddleOfTopLine;
+        assert_eq!(texts, vec![(r"MULTILEADER\PTEST\P123".to_owned(), [top, top], [top, top])]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
