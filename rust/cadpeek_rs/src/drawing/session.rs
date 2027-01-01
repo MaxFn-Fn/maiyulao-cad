@@ -389,6 +389,13 @@ fn visit_extent_entity(
     if !matches!(ent, EntityType::Point(_)) {
         acc.any_non_point = true;
     }
+    if let EntityType::AttributeDefinition(def) = ent {
+        // A cached block also uses the identity matrix. Only depth distinguishes
+        // its empty constant defaults and variable templates from standalone tags.
+        if depth > 0 && cad_scene_ir::scene_ir::attdef_instance_value(def).is_none() {
+            return Ok(());
+        }
+    }
     if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx).map_err(|e| e.to_string())? {
         union_bbox(&mut acc.bbox, b);
     }
