@@ -3477,6 +3477,7 @@ fn finalize_split_frames_manifest(
             font_path: opts.font_path,
             ctb_path: opts.ctb_path,
             shx_dir: opts.shx_dir,
+            coord_grid: opts.grid,
         }) {
             Ok(outcome) => {
                 pdf_missing_glyphs = outcome.missing_glyphs.clone();
@@ -3673,6 +3674,8 @@ struct UnifiedPdfCtx<'a> {
     /// custom combined PDF resolves the same compiled fonts and reports the
     /// same `missing_shx_fonts(N)` diagnostics as `frames_all.pdf`.
     shx_dir: Option<&'a str>,
+    /// `--grid`, drawn on the combined PDF exactly as on the per-frame JPG/PDF of the same run.
+    grid: bool,
 }
 
 impl UnifiedPdfCtx<'_> {
@@ -3694,6 +3697,7 @@ impl UnifiedPdfCtx<'_> {
             font_path: self.font_path,
             ctb_path: self.ctb_path,
             shx_dir: self.shx_dir,
+            coord_grid: self.grid,
         })?;
         Ok(Some((
             custom_pdf.to_string(),
@@ -3738,6 +3742,7 @@ pub fn export_frames_unified_rs(
         ctb_path,
         font_path,
         shx_dir,
+        grid,
     };
     if let Some(dir) = export_dir.filter(|s| !s.trim().is_empty()) {
         // A caller asking for a custom combined PDF does not require the
