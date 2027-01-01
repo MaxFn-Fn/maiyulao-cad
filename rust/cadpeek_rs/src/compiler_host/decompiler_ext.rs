@@ -11,7 +11,7 @@ use super::decompiler::{
     fmt_num, fmt_num_roundtrip, js_str, finite_parameter, ocs_mirrored, sanitize_single_line_text, wrap_deg,
     Appearance,
 };
-use crate::drawing::{accepts_hatch_boundary, accepts_hatch_style};
+use crate::drawing::{accepts_hatch_boundary, accepts_hatch_style, accepts_table_grid};
 
 fn fmt_pt(x: f64, y: f64) -> Option<String> {
     let qx = finite_parameter(x)?;
@@ -869,6 +869,11 @@ pub(super) fn try_emit_extended(
             let ncols = tb.columns.len();
             if nrows == 0 || ncols == 0 {
                 return Err("Table(empty)");
+            }
+            // `table_cells` builds exactly nrows × ncols cells (padding unstored ones), the shape
+            // `d.table` checks on replay, so both sides ask one question before any allocation.
+            if !accepts_table_grid(nrows, ncols) {
+                return Err("Table(too_many_cells)");
             }
             let mut cells = table_cells(doc, tb, &mut losses)?;
             // `d.table` replays exact per-column widths and per-row heights; any size it cannot
