@@ -1756,6 +1756,7 @@ struct RichBuildCtx<'a> {
     hatch_limits: super::HatchLimits,
     depth_truncated_count: usize,
     cycle_refs_count: usize,
+    unresolved_block_refs: usize,
     hidden_layer_entity_count: usize,
     hidden_by_layer: std::collections::BTreeMap<String, usize>,
     /// Cumulative non-solid HATCH pattern segments emitted across the entire sheet (OOM cap).
@@ -3379,6 +3380,7 @@ impl<'a> RichBuildCtx<'a> {
         }
 
         let Some(br) = br_opt else {
+            self.unresolved_block_refs += 1;
             return skip_block("unresolved_block");
         };
         if br.entity_handles.is_empty() {
@@ -6468,6 +6470,7 @@ fn normalize_layout<'a>(
         hatch_limits: Default::default(),
         depth_truncated_count: 0,
         cycle_refs_count: 0,
+        unresolved_block_refs: 0,
         hidden_layer_entity_count: 0,
         hidden_by_layer: std::collections::BTreeMap::new(),
         hatch_segments_total: 0,
@@ -6564,6 +6567,7 @@ fn normalize_layout<'a>(
         hatch_limits: ctx.hatch_limits,
         depth_truncated_count: ctx.depth_truncated_count,
         cycle_refs_count: ctx.cycle_refs_count,
+        unresolved_block_refs: ctx.unresolved_block_refs,
         hidden_layer_entity_count: ctx.hidden_layer_entity_count,
         hidden_by_layer: ctx.hidden_by_layer,
         cached_canonical: Default::default(),
@@ -7969,7 +7973,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 "block_cycle"
             }
             WalkSkipReason::EmptyBlockName => "empty_block_name",
-            WalkSkipReason::UnresolvedBlock => "unresolved_block",
+            WalkSkipReason::UnresolvedBlock => {
+                self.ctx.unresolved_block_refs += 1;
+                "unresolved_block"
+            }
             WalkSkipReason::BlockEntityCapExceeded
             | WalkSkipReason::VisitBudgetExhausted
             | WalkSkipReason::EntityBudgetExhausted => {
@@ -8182,6 +8189,7 @@ mod tests {
             hatch_limits: Default::default(),
             depth_truncated_count: 0,
             cycle_refs_count: 0,
+            unresolved_block_refs: 0,
             hidden_layer_entity_count: 0,
             hidden_by_layer: std::collections::BTreeMap::new(),
             hatch_segments_total: 0,
