@@ -12,6 +12,7 @@
 
 #[cfg(test)]
 mod annotations;
+mod room_name;
 
 use crate::domains::aec::AxisGrid;
 use crate::domains::aec_rooms_bridges::{
@@ -217,6 +218,7 @@ struct DoorArc {
 #[derive(Clone)]
 struct RoomText {
     text: String,
+    name_end: usize,
     name_score: i32,
     xy: [f64; 2],
 }
@@ -290,6 +292,8 @@ fn is_room_name_candidate(s: &str) -> i32 {
     room_label_score(s, LabelUse::Name(None))
 }
 
+const EXPLICIT_NAME_SCORE: i32 = 100;
+
 enum LabelUse<'a> {
     Name(Option<&'a cad_plugin_api::RoomLabelRules>),
     PlanEvidence,
@@ -307,7 +311,7 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
     // Never use a name preference to admit or discard room geometry.
     if let LabelUse::Name(Some(rules)) = usage {
         if let Some(prefer) = rules.name_preference(t) {
-            return if prefer { 100 } else { -5 };
+            return if prefer { EXPLICIT_NAME_SCORE } else { -5 };
         }
     }
     // Reject pure numbers, dimensions, area strings like "12.5m2", or axis single letters
@@ -340,7 +344,7 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
         ];
         if cn_specific.iter().any(|k| t.contains(k)) {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
-            return 100;
+            return EXPLICIT_NAME_SCORE;
         }
         // Generic single-char room nouns must terminate the room name (allowing only trailing
         // ASCII qualifiers or parenthetical tags like "(男)" / "（大）"), never matching mid-word
@@ -359,7 +363,7 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
         });
         if matches_generic_suffix {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
-            return 100;
+            return EXPLICIT_NAME_SCORE;
         }
         let en_keys = [
             "BEDROOM", "LIVING", "KITCHEN", "BATH", "TOILET", "WC", "OFFICE", "MEETING", "CONF",
@@ -368,7 +372,7 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
         ];
         if en_keys.iter().any(|k| up.contains(k)) {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
-            return 100;
+            return EXPLICIT_NAME_SCORE;
         }
         // Prevent bare single-char generic nouns followed by non-ASCII words (e.g. "空间净高度",
         // "房间类型") from leaking through the structural fallback below.
@@ -1409,7 +1413,7 @@ fn bind_room_texts_in_poly(
         inside.push((rt, sc, dist));
     }
     inside.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
-    let name = inside.first().filter(|t| t.1 > 0).map(|t| t.0.text.clone());
+    let name = inside.first().filter(|t| t.1 > 0).map(|t| t.0.name().to_owned());
     let mut labels = Vec::new();
     let mut seen = HashSet::new();
     for (rt, _, _) in &inside {
@@ -2181,8 +2185,7 @@ fn extract_rooms_on_layers_with_budget(
                 };
                 if !is_segment_in_excluded_box(xy, xy, excluded_table_bboxes) {
                     let rules = pack.and_then(|p| p.takeoff.room_labels.as_ref());
-                    let name_score = room_label_score(txt, LabelUse::Name(rules));
-                    room_texts.push(RoomText { text: txt.to_string(), name_score, xy });
+                    room_texts.push(RoomText::from_label(txt, e.etype == "MTEXT", rules, xy));
                 }
             }
             continue;
@@ -4545,14 +4548,14 @@ fn extract_rooms_on_layers_with_budget(
         // Distance to a single component cannot resolve competing names for a compound face.
         let name = inside_texts.first().filter(|t| t.1 > 0).and_then(|best| {
             if canonical_polygons.len() > 1 && inside_texts.iter()
-                .any(|other| other.1 == best.1 && other.0.text.trim() != best.0.text.trim())
+                .any(|other| other.1 == best.1 && other.0.name() != best.0.name())
             {
                 ambiguous_groups += 1;
                 crate::cad_trace!("rooms.ambiguous_name", "face" => kr.face_index,
                     "components" => kr.net.polygons.len(), "area" => kr.net_area);
                 None
             } else {
-                Some(best.0.text.clone())
+                Some(best.0.name().to_owned())
             }
         });
         let mut labels: Vec<String> = Vec::new();
@@ -5642,6 +5645,37 @@ mod tests {
         for note in notes {
             let room = report.virtual_rooms.iter().find(|room| room.labels == [note]).unwrap();
             assert_eq!(room.name, None, "{note}");
+        }
+    }
+
+    #[test]
+    fn multiline_mtext_room_name_preserves_evidence_and_area() {
+        for (value, label) in [
+            (r"{\fSimSun|b0|i0|c134;主卧室}\P24㎡", "主卧室\n24㎡"),
+            (r"主卧室\P面积：24平米\P层高3.0m", "主卧室\n面积：24平米\n层高3.0m"),
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let border =
+                |d: f64| [(-d, -d), (6000. + d, -d), (6000. + d, 4000. + d), (-d, 4000. + d)];
+            add_poly(&mut doc, &border(0.), true, "WALL");
+            add_poly(&mut doc, &border(240.), true, "WALL");
+            // `MText::new` defaults to a 10-unit wrap box, which wraps a 250-high label
+            // one glyph per line and hangs it below the room. A drawing's room label is
+            // unwrapped, as DXF writes it when group 41 is absent or zero.
+            let mut mt = acadrust::entities::MText::with_value(
+                value.to_owned(),
+                Vector3::new(3000., 2000., 0.),
+            ).with_height(250.).with_width(0.);
+            mt.common.layer = "TEXT".into();
+            doc.add_entity(EntityType::MText(Box::new(mt))).expect("add room label");
+            let report = extract_virtual_rooms_from_doc(&doc, "room.dxf", "Model", false, None)
+                .expect("extract the synthetic room");
+            assert_eq!(report.virtual_rooms.len(), 1, "{value}");
+            let room = &report.virtual_rooms[0];
+            assert_eq!(room.labels, [label]);
+            assert_eq!(room.name.as_deref(), Some("主卧室"), "{value}");
+            assert_eq!(room.area_m2, Some(24.), "{value}");
         }
     }
 
