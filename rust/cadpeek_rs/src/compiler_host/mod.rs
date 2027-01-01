@@ -1632,8 +1632,19 @@ pub(super) fn call_audit_in_process(
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
     let max_files = count_option(opts, "max_files")?;
+    let spec = match opts.and_then(|o| o.get("spec")) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(crate::CadError::invalid_args("audit: spec must be a boolean").into())
+        }
+    };
     let p = Path::new(path);
     if p.is_dir() || crate::project_audit::is_dst_path(p) {
+        if spec {
+            let err = crate::CadError::invalid_args("audit: spec requires a single drawing");
+            return Err(err.into());
+        }
         let has_bbox = opts.and_then(|o| o.get("bbox")).is_some_and(|v| !v.is_null());
         let has_norm = opts.and_then(|o| o.get("norm")).is_some_and(|v| !v.is_null());
         crate::project_audit::validate_project_audit_region(has_bbox, has_norm)
@@ -1667,11 +1678,18 @@ pub(super) fn call_audit_in_process(
         &layers,
         gap_tol,
     )?;
-    Ok(json!({
+    let body = json!({
         "ok": true,
         "audit": audit,
         "health": health,
-    }))
+    });
+    if !spec {
+        return Ok(body);
+    }
+    // Keep the typed error's own prefix so the host bridge classifies it the same way the CLI does.
+    let checked = crate::command_dispatch::with_drawing_spec(body, p, spec)?;
+    serde_json::to_value(checked)
+        .map_err(|e| crate::CadError::runtime(format!("serializing audit: {e}")).into())
 }
 
 pub(super) fn call_diff_in_process(
