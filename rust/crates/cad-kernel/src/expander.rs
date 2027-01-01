@@ -13,8 +13,10 @@
 use crate::mat2d::KernelMat2D;
 use crate::transform::Mat4;
 use acadrust::entities::{EntityType, Insert};
+use acadrust::objects::{DynamicBlockData, DynamicBlockObject, ObjectType};
 use acadrust::tables::BlockRecord;
 use acadrust::types::Vector3;
+use acadrust::xdata::XDataValue;
 use acadrust::CadDocument;
 use std::collections::{HashMap, HashSet};
 
@@ -241,6 +243,90 @@ pub fn resolve_dynamic_block_definition(
     } else {
         doc.is_dynamic_block(block).then_some(block)
     }
+}
+
+/// Canonical block-definition handle for an `INSERT`: the single authority used by both the
+/// scene IR name resolution and the dynamic-block enablers.
+///
+/// Recovers the parent definition of an anonymous `*U...` instance from every source
+/// `acadrust` recognises: (1) `CadDocument::dynamic_definition_for_insert` (walks
+/// `AcDbBlockRepresentationData`); (2) a `DynamicBlockData::Representation` entry inside the
+/// INSERT's own extension dictionary; (3) the INSERT's `AcDbBlockRepBTag` XData. Falls back to
+/// the referenced block record (or its resolved dynamic definition) for ordinary static inserts.
+pub fn resolve_canonical_definition_handle(
+    doc: &CadDocument,
+    insert: &Insert,
+) -> Option<acadrust::Handle> {
+    // 1. Native `CadDocument::dynamic_definition_for_insert` (walks AcDbBlockRepresentationData)
+    let native = doc.dynamic_definition_for_insert(insert.common.handle);
+    if let Some(def_h) = native {
+        if let Some(resolved) = resolve_dynamic_block_definition(doc, def_h) {
+            return Some(resolved);
+        }
+        // Check if insert's own block record differs from def_h (anonymous *U -> parent)
+        let raw_h = resolve_insert_block(doc, insert).map(|r| r.handle);
+        if raw_h != Some(def_h) {
+            return Some(def_h);
+        }
+    }
+
+    // 2. Check `DynamicBlockData::Representation` explicitly inside INSERT extension dictionary
+    if let Some(xdict) = insert
+        .common
+        .xdictionary_handle
+        .or_else(|| doc.extension_dictionary_handle(insert.common.handle))
+    {
+        if let Some(rep_block) = find_representation_block_in_tree(doc, xdict, 0) {
+            return Some(rep_block);
+        }
+    }
+
+    // 3. Native `doc.dynamic_block_definition` (since acadrust #1153, reads BOTH DWG
+    //    `eed_by_handle` and in-memory `object_xdata` `AcDbBlockRepBTag`) + INSERT XData fallback.
+    if let Some(h) = extract_block_rep_btag_handle(&insert.common.extended_data) {
+        if doc.block_records.iter().any(|r| r.handle == h) {
+            return Some(h);
+        }
+    }
+    // If step 1 reached here with a handle, it was the raw block and already missed.
+    if native.is_some() {
+        return native;
+    }
+    let raw = resolve_insert_block(doc, insert)?.handle;
+    Some(resolve_dynamic_block_definition(doc, raw).unwrap_or(raw))
+}
+
+fn find_representation_block_in_tree(
+    doc: &CadDocument,
+    dict_handle: acadrust::Handle,
+    depth: usize,
+) -> Option<acadrust::Handle> {
+    if depth > 8 {
+        return None;
+    }
+    match doc.objects.get(&dict_handle)? {
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            data: DynamicBlockData::Representation(rep),
+            ..
+        }) if !rep.block.is_null() => Some(rep.block),
+        ObjectType::Dictionary(d) => d
+            .entries
+            .iter()
+            .find_map(|(_, h)| find_representation_block_in_tree(doc, *h, depth + 1)),
+        ObjectType::DictionaryWithDefault(d) => d
+            .entries
+            .iter()
+            .find_map(|(_, h)| find_representation_block_in_tree(doc, *h, depth + 1)),
+        _ => None,
+    }
+}
+
+fn extract_block_rep_btag_handle(xdata: &acadrust::xdata::ExtendedData) -> Option<acadrust::Handle> {
+    let record = xdata.get_record("AcDbBlockRepBTag")?;
+    record.values.iter().find_map(|v| match v {
+        XDataValue::Handle(h) if !h.is_null() => Some(*h),
+        _ => None,
+    })
 }
 
 /// Canonical block `base_point` lookup (`Vector3::ZERO` when block is missing).

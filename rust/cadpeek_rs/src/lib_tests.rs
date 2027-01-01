@@ -3674,3 +3674,234 @@ fn measure_insert_handles_follow_the_counted_block_scope() {
     assert!(handles(&[], None, true, Some("NO_SUCH_BLOCK")).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// #1614: an anonymous `*U...` instance must report one canonical parent block name across
+/// scene IR, `query --instances`, `measure` by_block and the dynamic-block enablers, whichever
+/// source holds the parent relationship (INSERT extension dictionary Representation, INSERT
+/// XData `AcDbBlockRepBTag`, or the native representation map when the block name index misses).
+/// Unresolved anonymous instances keep `canonical_block = None` and static blocks stay static.
+#[test]
+fn test_issue1614_anonymous_dynamic_block_canonical_name_parity() {
+    use acadrust::entities::{EntityType, Insert};
+    use acadrust::objects::{
+        BlockRepresentationData, Dictionary, DynamicBlockData, DynamicBlockObject, XRecord,
+    };
+    use acadrust::tables::{AppId, BlockRecord};
+    use acadrust::types::Vector3;
+    use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+    use acadrust::DxfWriter;
+
+    const PARENT: &str = "DOOR_DYN";
+
+    fn add_block(doc: &mut CadDocument, name: &str, anonymous: bool) -> Handle {
+        let handle = doc.allocate_handle();
+        let mut rec = BlockRecord::new(name);
+        rec.handle = handle;
+        rec.flags.anonymous = anonymous;
+        doc.block_records.add(rec).unwrap();
+        handle
+    }
+
+    /// Dynamic definition: block record + extension dictionary carrying an evaluation graph.
+    fn add_dynamic_parent(doc: &mut CadDocument) -> Handle {
+        let def = add_block(doc, PARENT, false);
+        let dict_h = doc.allocate_handle();
+        let graph_h = doc.allocate_handle();
+        let mut dict = Dictionary::new();
+        dict.handle = dict_h;
+        dict.owner = def;
+        dict.add_entry("ACAD_ENHANCEDBLOCK", graph_h);
+        doc.objects.insert(dict_h, ObjectType::Dictionary(dict));
+        doc.objects.insert(
+            graph_h,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle: graph_h,
+                owner: dict_h,
+                dxf_name: "ACAD_EVALUATION_GRAPH".to_string(),
+                cpp_class_name: "AcDbEvalGraph".to_string(),
+                data: DynamicBlockData::EvaluationGraph(Default::default()),
+                ..Default::default()
+            }),
+        );
+        def
+    }
+
+    /// Parent only in the INSERT extension dictionary's `DynamicBlockData::Representation`.
+    fn with_xdict_representation() -> (CadDocument, Handle) {
+        let mut doc = CadDocument::new();
+        let parent = add_dynamic_parent(&mut doc);
+        add_block(&mut doc, "*U1", true);
+        let xdict_h = doc.allocate_handle();
+        let rep_h = doc.allocate_handle();
+        let mut ins = Insert::new("*U1", Vector3::ZERO);
+        ins.common.xdictionary_handle = Some(xdict_h);
+        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let mut xdict = Dictionary::new();
+        xdict.handle = xdict_h;
+        xdict.owner = ins_h;
+        xdict.add_entry("AcDbBlockRepresentation", rep_h);
+        doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+        doc.objects.insert(
+            rep_h,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle: rep_h,
+                owner: xdict_h,
+                dxf_name: "ACDB_BLOCKREPRESENTATION_DATA".to_string(),
+                cpp_class_name: "AcDbBlockRepresentationData".to_string(),
+                data: DynamicBlockData::Representation(BlockRepresentationData {
+                    flags: 0,
+                    block: parent,
+                }),
+                ..Default::default()
+            }),
+        );
+        (doc, ins_h)
+    }
+
+    /// Parent only in the INSERT's own `AcDbBlockRepBTag` XData record.
+    fn with_insert_xdata_tag() -> (CadDocument, Handle) {
+        let mut doc = CadDocument::new();
+        let parent = add_dynamic_parent(&mut doc);
+        add_block(&mut doc, "*U2", true);
+        let mut app = AppId::new("AcDbBlockRepBTag");
+        app.handle = doc.allocate_handle();
+        doc.app_ids.add(app).unwrap();
+        let mut ins = Insert::new("*U2", Vector3::ZERO);
+        ins.common.extended_data.add_record(ExtendedDataRecord {
+            application_name: "AcDbBlockRepBTag".to_string(),
+            values: vec![XDataValue::Handle(parent)],
+        });
+        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        (doc, ins_h)
+    }
+
+    /// Parent only through the native representation map (`block_representations`), which the
+    /// INSERT reaches by handle rather than by a typed Representation object.
+    fn with_native_representation_by_handle() -> (CadDocument, Handle) {
+        let mut doc = CadDocument::new();
+        let parent = add_dynamic_parent(&mut doc);
+        add_block(&mut doc, "*U3", true);
+        let xdict_h = doc.allocate_handle();
+        let rep_h = doc.allocate_handle();
+        let mut ins = Insert::new("*U3", Vector3::ZERO);
+        ins.common.xdictionary_handle = Some(xdict_h);
+        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let mut xdict = Dictionary::new();
+        xdict.handle = xdict_h;
+        xdict.owner = ins_h;
+        xdict.add_entry("AcDbBlockRepresentation", rep_h);
+        doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+        let mut xrec = XRecord::default();
+        xrec.handle = rep_h;
+        xrec.owner = xdict_h;
+        doc.objects.insert(rep_h, ObjectType::XRecord(xrec));
+        doc.block_representations.insert(rep_h, parent);
+        (doc, ins_h)
+    }
+
+    /// Plain anonymous `*U4` with no representation or tag anywhere.
+    fn with_unresolved_anonymous() -> (CadDocument, Handle) {
+        let mut doc = CadDocument::new();
+        add_block(&mut doc, "*U4", true);
+        let ins_h = doc
+            .add_entity(EntityType::Insert(Insert::new("*U4", Vector3::ZERO)))
+            .unwrap();
+        (doc, ins_h)
+    }
+
+    fn with_static_block() -> (CadDocument, Handle) {
+        let mut doc = CadDocument::new();
+        add_block(&mut doc, "STATIC_BLK", false);
+        let ins_h = doc
+            .add_entity(EntityType::Insert(Insert::new("STATIC_BLK", Vector3::ZERO)))
+            .unwrap();
+        (doc, ins_h)
+    }
+
+    let dir = std::env::temp_dir().join(format!("cadpeek_1614_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // The native `block_representations` map is in-memory only (it is not DXF round-tripped),
+    // so only the two DXF-persisted sources are also checked through `measure` on disk.
+    let positives = [
+        ("xdict representation", with_xdict_representation(), "*U1", true),
+        ("insert xdata tag", with_insert_xdata_tag(), "*U2", true),
+        ("native rep by handle", with_native_representation_by_handle(), "*U3", false),
+    ];
+    for (i, (label, (doc, ins_h), raw, file_roundtrip)) in positives.into_iter().enumerate() {
+        // Scene IR block instances.
+        let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).expect("scene");
+        assert_eq!(scene.block_instances.len(), 1, "{label}: one placement");
+        let row = &scene.block_instances[0];
+        assert_eq!(row.block_name, PARENT, "{label}: scene block_name");
+        assert_eq!(row.canonical_block.as_deref(), Some(PARENT), "{label}: scene canonical_block");
+        assert_eq!(row.raw_block_name, raw, "{label}: scene raw_block_name");
+        assert!(row.is_dynamic_block, "{label}: scene is_dynamic_block");
+
+        // `query --instances` view of the same rows.
+        let page = crate::scene_ir::list_block_instances_in_scene(&scene, None, None, None, 0);
+        assert_eq!(page.instances.len(), 1, "{label}: query rows");
+        assert_eq!(page.instances[0].block_name, PARENT, "{label}: query block_name");
+        assert_eq!(page.instances[0].canonical_block.as_deref(), Some(PARENT), "{label}: query canonical_block");
+
+        // Dynamic-block enablers see the same canonical name.
+        let Some(EntityType::Insert(insert)) = doc.get_entity(ins_h) else {
+            panic!("{label}: insert missing");
+        };
+        let info = cad_enablers::extract_dynamic_block_instance(&doc, insert);
+        assert_eq!(info.canonical_block_name, PARENT, "{label}: enablers canonical_block_name");
+        assert!(info.is_dynamic, "{label}: enablers is_dynamic");
+
+        // `measure` by_block groups the placement under the parent name.
+        if file_roundtrip {
+            let path = dir.join(format!("positive_{i}.dxf"));
+            DxfWriter::new(&doc).write_to_file(&path).unwrap();
+            let st = stats_impl(path.to_str().unwrap(), "Model", false, None, None).expect("stats");
+            let b = st
+                .by_block
+                .iter()
+                .find(|b| b.block == PARENT)
+                .unwrap_or_else(|| panic!("{label}: no by_block row for {PARENT}: {:?}", st.by_block));
+            assert_eq!(b.canonical_block.as_deref(), Some(PARENT), "{label}: measure canonical_block");
+            assert_eq!(b.dynamic_count, 1, "{label}: measure dynamic_count");
+            assert_eq!(b.count, 1, "{label}: measure count");
+        }
+    }
+
+    // Negative: an unresolved anonymous instance keeps the raw name and no canonical block.
+    let (doc, _) = with_unresolved_anonymous();
+    let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).expect("scene");
+    let row = &scene.block_instances[0];
+    assert_eq!(row.block_name, "*U4");
+    assert_eq!(row.canonical_block, None, "unresolved *U must not be a canonical name");
+    assert!(row.is_dynamic_block);
+    let page = crate::scene_ir::list_block_instances_in_scene(&scene, None, None, None, 0);
+    assert_eq!(page.instances[0].canonical_block, None);
+    let path = dir.join("negative_anon.dxf");
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    let st = stats_impl(path.to_str().unwrap(), "Model", false, None, None).expect("stats");
+    let b = st.by_block.iter().find(|b| b.block == "*U4").expect("unresolved row");
+    assert_eq!(b.canonical_block, None);
+
+    // Negative: a static block is never reported as dynamic.
+    let (doc, ins_h) = with_static_block();
+    let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).expect("scene");
+    let row = &scene.block_instances[0];
+    assert_eq!(row.block_name, "STATIC_BLK");
+    assert_eq!(row.canonical_block, None);
+    assert!(!row.is_dynamic_block, "static block must not be marked dynamic");
+    let Some(EntityType::Insert(insert)) = doc.get_entity(ins_h) else {
+        panic!("static insert missing");
+    };
+    let info = cad_enablers::extract_dynamic_block_instance(&doc, insert);
+    assert!(!info.is_dynamic, "enablers must not mark a static block dynamic");
+    let path = dir.join("negative_static.dxf");
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    let st = stats_impl(path.to_str().unwrap(), "Model", false, None, None).expect("stats");
+    let b = st.by_block.iter().find(|b| b.block == "STATIC_BLK").expect("static row");
+    assert_eq!(b.canonical_block, None);
+    assert_eq!(b.dynamic_count, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
