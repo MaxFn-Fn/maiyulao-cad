@@ -72,6 +72,16 @@ pub struct DimensionGeometry {
     pub graphics: Option<DimensionGraphics>,
 }
 
+impl DimensionGeometry {
+    /// True when this dimension measures an angle (degrees) rather than a length.
+    ///
+    /// An angle is dimensionless under uniform scaling: its shown value over its
+    /// measured value is a constant ratio with no CAD-unit-to-metre information.
+    pub fn is_angular(&self) -> bool {
+        matches!(self.dimension_type, "angular_2ln" | "angular_3pt")
+    }
+}
+
 /// Where the text of a dimension sits by default, in WCS: on its dimension line or arc.
 fn default_text_point(d: &Dimension) -> Vector3 {
     // Middle of the dimension line: the span `a`-`b` projected onto the line through `on`.
@@ -694,6 +704,7 @@ mod tests {
             },
         );
         assert_eq!(geom.dimension_type, "linear");
+        assert!(!geom.is_angular());
         assert_eq!(geom.text_middle_point, Some([25.0, 5.0]));
         assert_eq!(geom.dimlfac, Some(1.0));
         let g = geom.graphics.expect("graphics");
@@ -743,6 +754,7 @@ mod tests {
             |_, _| None,
         );
         assert_eq!(ang_geom.dimension_type, "angular_2ln");
+        assert!(ang_geom.is_angular());
         assert_eq!(ang_geom.dimlfac, None);
         assert_eq!(ang_geom.angle_deg, Some(90.0));
         assert_eq!(ang_geom.angle_vertex, Some([1.0, 2.0]));
@@ -765,6 +777,7 @@ mod tests {
             |_, _| None,
         );
         assert_eq!(ang3_geom.dimension_type, "angular_3pt");
+        assert!(ang3_geom.is_angular());
         assert_eq!(ang3_geom.angle_vertex, Some([13.0, 0.0]));
         assert_eq!(ang3_geom.defpoint3, None);
         assert_eq!(ang3_geom.style_name.as_deref(), Some("Standard"));
