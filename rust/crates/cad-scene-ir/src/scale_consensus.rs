@@ -797,8 +797,9 @@ impl SceneScaleEvidence {
             }
 
             // 3. Inspect DIMENSION entities (override witness + imperial/metric format cues).
+            // Only length-bearing subtypes may witness a linear scale (fail closed).
             if let Some(ref dim) = e.dimension {
-                if !dim.is_angular() {
+                if dim.bears_length() {
                     if let Some(ref shown) = e.text {
                         if shown.contains('\'') || shown.contains('"') {
                             ev.has_imperial_dim_format = true;
@@ -2471,30 +2472,35 @@ mod tests {
 
     #[test]
     fn angular_dimensions_never_enter_override_pairs_1713() {
-        let mut ents = vec![SceneEntity {
-            etype: "TEXT".to_string(),
-            text: Some("NOT TO SCALE".to_string()),
-            ..Default::default()
-        }];
-        for (shown, measured) in [("30", 30.0), ("60", 60.0), ("90", 90.0)] {
-            ents.push(scale_dim("angular_3pt", shown, shown, measured));
+        for subtype in ["angular_3pt", "angular_2ln"] {
+            let mut ents = vec![SceneEntity {
+                etype: "TEXT".to_string(),
+                text: Some("NOT TO SCALE".to_string()),
+                ..Default::default()
+            }];
+            for (shown, measured) in [("30", 30.0), ("60", 60.0), ("90", 90.0)] {
+                ents.push(scale_dim(subtype, shown, shown, measured));
+            }
+            let ev = SceneScaleEvidence::extract(&ents, None, true, false);
+            assert!(ev.is_nts);
+            assert!(
+                ev.override_dim_consensus.is_none(),
+                "{subtype} dims voted: {:?}",
+                ev.override_dim_consensus
+            );
+            assert!(!ev.has_metric_range_dims, "{subtype} counted as metric dim");
         }
-        let ev = SceneScaleEvidence::extract(&ents, None, true, false);
-        assert!(ev.is_nts);
-        assert!(
-            ev.override_dim_consensus.is_none(),
-            "angular dims voted: {:?}",
-            ev.override_dim_consensus
-        );
 
         // Positive control: length-bearing overrides still form consensus.
-        let linear: Vec<SceneEntity> = [("200", 100.0), ("300", 150.0), ("400", 200.0)]
-            .into_iter()
-            .map(|(ov, meas)| scale_dim("linear", ov, ov, meas))
-            .collect();
-        let ev = SceneScaleEvidence::extract(&linear, None, true, false);
-        let ov = ev.override_dim_consensus.expect("linear overrides must still vote");
-        assert_eq!(ov.support, 3);
-        assert!((ov.ratio - 2.0).abs() < 1e-9);
+        for subtype in ["linear", "aligned"] {
+            let linear: Vec<SceneEntity> = [("200", 100.0), ("300", 150.0), ("400", 200.0)]
+                .into_iter()
+                .map(|(ov, meas)| scale_dim(subtype, ov, ov, meas))
+                .collect();
+            let ev = SceneScaleEvidence::extract(&linear, None, true, false);
+            let ov = ev.override_dim_consensus.expect("length overrides must still vote");
+            assert_eq!(ov.support, 3, "{subtype}");
+            assert!((ov.ratio - 2.0).abs() < 1e-9, "{subtype}");
+        }
     }
 }
